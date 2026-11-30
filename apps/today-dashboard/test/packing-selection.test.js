@@ -17,6 +17,41 @@ function monitorTrade() {
   const t={tradeId:'demo',contractStatus:'예약',setupDone:false,returnDone:false,equipments:[device('monitor','포트키 BM7')]};
   t.packing=step(t,{action:'start'},now);return t;
 }
+test('TVLogic model names resolve to the exact Korean model without guessing another monitor',()=>{
+  const {templateFor}=load('packingCatalog');
+  for(const model of ['F-7HS','LVM-074W']) {
+    assert.equal(templateFor(`TVLogic ${model}`).length,2);
+    assert.deepEqual(templateFor(`TVLogic ${model}`),templateFor(`티비로직 ${model}`));
+  }
+  assert.equal(templateFor('TVLogic unknown').length,0);
+});
+test('replacing Nucleus M with N2 survives repeated reservation refresh without duplicating defaults',()=>{
+  const t={tradeId:'demo',contractStatus:'예약',setupDone:false,returnDone:false,equipments:[device('focus','뉴클-M','무선세트(7인치)')]};
+  t.packing=step(t,{action:'start'},now);
+  t.equipments[0].name='뉴클-N2';
+  t.packing=step(t,{action:'reconcile',ownerId:'focus',name:'뉴클-N2'},now);
+  const original=t.packing.entries.filter(e=>e.qty>0).map(e=>({...e,checked:true}));
+  t.packing=step(t,{action:'save',entries:t.packing.entries.map(e=>original.find(x=>x.id===e.id)??e),note:''},now);
+  for(let i=0;i<3;i++) {
+    t.packing=step(t,{action:'refresh'},now);
+    const rows=t.packing.entries.filter(e=>e.qty>0);
+    assert.equal(rows.length,6);
+    assert.equal(rows.filter(e=>e.name==='뉴클-N2용 기어링').length,1);
+    assert.equal(rows.reduce((sum,e)=>sum+e.qty,0),6);
+    assert(rows.every(e=>e.checked));
+  }
+});
+test('manual replacement of one default with a second controller keeps both distinct rows through refresh',()=>{
+  const t={tradeId:'demo',contractStatus:'예약',setupDone:false,returnDone:false,equipments:[device('focus','뉴클-N2')]};
+  t.packing=step(t,{action:'start'},now);
+  const controller=t.packing.entries.find(e=>e.name==='뉴클-N2용 컨트롤러');
+  t.packing=step(t,{action:'save',entries:t.packing.entries.map(e=>e.name==='뉴클-N2용 모터'?{...e,name:controller.name,partId:controller.partId}:e),note:''},now);
+  t.packing=step(t,{action:'refresh'},now);
+  assert.equal(t.packing.entries.length,6);
+  assert.equal(new Set(t.packing.entries.map(e=>e.id)).size,6);
+  assert.equal(t.packing.entries.filter(e=>e.name===controller.name).length,2);
+  assert.doesNotThrow(()=>save(t));
+});
 test('every monitor replacement produces a manifest that can select, check, save and reload',()=>{
   for (const name of MONITOR_MODELS) {
     const t=monitorTrade(); t.equipments[0].name=name;

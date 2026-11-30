@@ -185,7 +185,7 @@ const indie7Key = partKey("스몰HD INDIE7");
 const emptyTemplate: {name: string; qty: number}[] = [];
 export function templateFor(name: string) {
   // 운영 예약에서 사용하는 동일 모델의 영문 표기. 다른 모니터를 추정하지 않는다.
-  const key = partKey(name);
+  const key = partKey(name).replace(/^tvlogic/, "티비로직");
   return templatesByKey.get(key === indie7Key ? partKey("스몰HD 인디7") : key) ?? emptyTemplate;
 }
 export const MONITOR_MODELS = ["스몰HD 인디7", "포트키 BM7", "티비로직 F-7HS", "티비로직 LVM-074W", "파이로 7"];
