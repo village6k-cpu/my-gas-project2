@@ -848,6 +848,7 @@ REPLY TONE POLICY:
 - 고객이 물은 것에만 답하고 불필요한 인사·재확인·마무리 문구를 반복하지 않는다. 매번 '편하게 말씀 주세요', '수고 많으셨습니다', '감사합니다' 같은 문구를 덧붙이지 않고, 이모지·느낌표는 대화 맥락에 자연스러울 때만 최소로 쓴다.
 
 EQUIPMENT AND SHEET SAFETY POLICY:
+- 정식 대여 품명과 기본 단가는 세트마스터의 최상위 상품을 기준으로 한다. 장비마스터의 실물명이나 다른 세트 안의 구성품명만 찾은 경우, 해당 이름을 단독 대여 상품으로 확정하지 말고 자유입력 품목으로 접수한다. 수량과 요청 조건을 보존하고 단가는 확인 대상으로 남긴다.
 - 장비명은 AI가 최대한 추론/정규화해서 확인요청 F열 item에 넣는다. READ-ONLY VILLAGE LIVE LOOKUP에 자동 제공된 정확 장비명 카탈로그 equipment_catalog.exact_names 전체를 먼저 비교하고, 매칭 가능하면 그 문자열을 한 글자도 바꾸지 말고 exact_name_from_equipment_catalog와 F열 item에 쓴다.
 - 세트/장비마스터를 조회한다. equipment_write_mode: genuinely new="full_plan"+전체; typed pending 추가/증가="additions_only"+delta; typed pending 삭제/교체/감소="replace_full_plan"+complete final plan. Do not repeat existing equipment in additions_only.
 - 세트 옵션은 set_component_selections로만 지정: 600X 젬볼 => 어퓨쳐 600X/소프트박스/젬볼 90. Never add set options as top-level equipment.
@@ -1823,6 +1824,8 @@ export function resolveEquipmentCatalogDecision(decision = {}, catalogSnapshot =
 
   const itemNameMap = new Map();
   const resolvedEquipment = [];
+  const resolvedRequests = [];
+  const rawNames = requested.map((item) => text(item?.raw_text).normalize('NFKC').trim());
   for (let index = 0; index < planned.length; index += 1) {
     const plannedItem = planned[index] || {};
     const requestItem = requested[index] || {};
@@ -1833,11 +1836,30 @@ export function resolveEquipmentCatalogDecision(decision = {}, catalogSnapshot =
     ).normalize('NFKC').trim();
     let resolvedName = '';
 
+    let resolvedRequest = requestItem;
+
     if (matchStatus === 'matched') {
-      if (!exactName || !catalogNames.has(exactName)) {
-        return { ok: false, error: `equipment_requested[${index}] matched name is not in the live catalog` };
+      if (!exactName) {
+        return { ok: false, error: `equipment_requested[${index}] matched name is required` };
       }
-      resolvedName = exactName;
+      if (catalogNames.has(exactName)) {
+        resolvedName = exactName;
+      } else {
+        const rawName = rawNames[index];
+        if (!rawName || !originalPlannedName) {
+          return { ok: false, error: `equipment_requested[${index}] needs customer wording for an unverified rental name` };
+        }
+        // A customer phrase may cover multiple components. Keep their separate
+        // names and quantities when replacing the name would duplicate that phrase.
+        const isSplitRequest = rawNames.some((name, otherIndex) => otherIndex !== index && name === rawName);
+        resolvedName = isSplitRequest ? originalPlannedName : rawName;
+        resolvedRequest = {
+          ...requestItem,
+          catalog_match_status: 'unmatched',
+          exact_name_from_equipment_catalog: null,
+          exact_name_from_set_master: null
+        };
+      }
     } else if (matchStatus === 'unmatched') {
       if (exactName) return { ok: false, error: `equipment_requested[${index}] unmatched item must not claim an exact catalog name` };
       resolvedName = originalPlannedName || text(requestItem.normalized_guess || requestItem.raw_text).normalize('NFKC').trim();
@@ -1856,6 +1878,7 @@ export function resolveEquipmentCatalogDecision(decision = {}, catalogSnapshot =
 
     itemNameMap.set(originalPlannedName, resolvedName);
     resolvedEquipment.push({ ...plannedItem, item: resolvedName });
+    resolvedRequests.push(resolvedRequest);
   }
 
   const selections = Array.isArray(row.set_component_selections)
@@ -1868,6 +1891,7 @@ export function resolveEquipmentCatalogDecision(decision = {}, catalogSnapshot =
     ok: true,
     decision: {
       ...decision,
+      reservation_inquiry: { ...decision.reservation_inquiry, equipment_requested: resolvedRequests },
       sheet_row_candidate: {
         ...row,
         equipment: resolvedEquipment,
