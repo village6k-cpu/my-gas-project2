@@ -6,7 +6,7 @@ const vm = require('node:vm');
 const ts = require('typescript');
 const root = path.resolve(__dirname, '..');
 
-function harness() {
+function harness(initialTrade, ownerId) {
   const slots = [], requests = [], modules = new Map();
   let cursor = 0, context;
   const react = {
@@ -46,7 +46,7 @@ function harness() {
   }
   const domain = load(path.join(root, 'lib/domain/packing.ts'));
   const ui = load(path.join(root, 'components/PackingChecklist.tsx'));
-  let trade = { tradeId: '991231-997', contractStatus: '예약', setupDone: false, returnDone: false,
+  let trade = initialTrade ?? { tradeId: '991231-997', contractStatus: '예약', setupDone: false, returnDone: false,
     equipments: [{ scheduleId: 'line', name: '스몰HD용 SDI 연선', qty: 1, setName: 'BURANO', isComponent: true, checkoutState: 'pending' }] };
   trade.packing = domain.transitionPacking(trade, { action: 'start' }, '2026-11-27T09:00:00Z');
   function find(tree, predicate) {
@@ -58,9 +58,9 @@ function harness() {
     cursor = 0;
     const tree = ui.PackingChecklist({ trade, phase: 'checkout' });
     context.current = tree.props.value;
-    const device = ui.PackingDevice({});
+    const device = ui.PackingDevice({ownerId});
     const checks = find(device, n => n.type === 'button' && /준비 확인$/.test(n.props['aria-label'] || ''));
-    return { checks, alerts: find(tree, n => n.props?.role === 'alert') };
+    return { checks, device, nodes: find(device, () => true), alerts: find(tree, n => n.props?.role === 'alert') };
   }
   function confirm(index) {
     const r = requests[index];
@@ -68,7 +68,7 @@ function harness() {
       entries: trade.packing.entries.map(e => e.id === r.entryId ? { ...e, checked: r.checked } : e) } };
     r.resolve();
   }
-  return { render, requests, confirm, get trade() { return trade; } };
+  return { render, requests, confirm, apply(command) { trade={...trade,packing:domain.transitionPacking(trade,command,'2026-11-30T00:00:00Z')}; }, get trade() { return trade; } };
 }
 
 test('a component check responds immediately while its save waits behind another command', async () => {
@@ -100,4 +100,43 @@ test('a rejected check removes only its unconfirmed display and keeps the server
   assert.equal(h.render().checks[0].props['aria-pressed'], false);
   assert.equal(h.trade.packing.entries[0].checked, false);
   assert.equal(h.render().alerts.length, 1);
+});
+
+function focusFixture() { return {tradeId:'991231-997',contractStatus:'예약',setupDone:false,returnDone:false,
+  equipments:[{scheduleId:'focus',name:'뉴클-M',qty:1,isComponent:true,setName:'무선세트(7인치)',checkoutState:'pending'}]}; }
+function renderedText(node) {
+  if(Array.isArray(node)) return node.map(renderedText).join(' ');
+  if(typeof node==='string'||typeof node==='number') return String(node);
+  return node?.props ? renderedText(node.props.children) : '';
+}
+test('a replacement preview shows only the new kit instead of crossed-out old components',()=>{
+  const h=harness(focusFixture(),'focus');h.trade.equipments[0].name='뉴클-N2';
+  const text=renderedText(h.render().device);
+  assert.doesNotMatch(text,/뉴클-M/);
+  assert.match(text,/뉴클-N2용 모터/);assert.match(text,/뉴클-N2용 기어링/);
+});
+test('a saved replacement removes retired rows from both the working list and restore controls',()=>{
+  const h=harness(focusFixture(),'focus');h.trade.equipments[0].name='뉴클-N2';
+  h.apply({action:'reconcile',ownerId:'focus',name:'뉴클-N2'});
+  assert.doesNotMatch(renderedText(h.render().device),/뉴클-M/);
+  assert.equal(h.render().checks.length,6);
+  assert(h.trade.packing.entries.some(e=>e.qty===0&&e.name.includes('뉴클-M')),'history remains stored');
+});
+test('an intentional exclusion of a current component stays restorable in a closed section',()=>{
+  const h=harness(focusFixture(),'focus');h.trade.equipments[0].name='뉴클-N2';
+  h.apply({action:'reconcile',ownerId:'focus',name:'뉴클-N2'});
+  const motor=h.trade.packing.entries.find(e=>e.name==='뉴클-N2용 모터');
+  h.apply({action:'save',entries:h.trade.packing.entries.map(e=>e.id===motor.id?{...e,qty:0}:e),note:''});
+  const excluded=h.render().nodes.find(n=>n.type==='details');
+  assert.ok(excluded);assert.equal(!!excluded.props.open,false);
+  assert.match(renderedText(excluded),/뉴클-N2용 모터/);
+  assert.doesNotMatch(renderedText(excluded),/뉴클-M/);
+});
+test('a staff-selected replacement remains restorable when excluded without changing the device',()=>{
+  const t=focusFixture();t.equipments[0].name='스몰HD 인디7';
+  const h=harness(t,'focus'),power=h.trade.packing.entries.find(e=>e.partId==='smallhd-9v');
+  h.apply({action:'save',entries:h.trade.packing.entries.map(e=>e.id===power.id?{...e,name:'스몰HD용 더미 모델A',partId:'smallhd-dummy',qty:0}:e),note:''});
+  const excluded=h.render().nodes.find(n=>n.type==='details');
+  assert.ok(excluded);assert.match(renderedText(excluded),/더미/);
+  assert.equal(h.trade.packing.entries.find(e=>e.id===power.id).retired,undefined);
 });

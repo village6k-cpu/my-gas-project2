@@ -14,6 +14,7 @@ export interface PackingEntry {
   ownerId?: string;
   unresolved?: boolean;
   modelDefault?: boolean;
+  retired?: true; // 본체 교체로 종료된 이전 자동 구성품. 현재 장비에서 복원하지 않는다.
   custom?: boolean; // 이 예약의 해당 행에서만 집계하는 직접 입력 품목
 }
 export interface PackingManifest {
@@ -162,7 +163,8 @@ export function packingReplacementEntries(t: Trade, ownerId: string): PackingEnt
       checked: false, unresolved: !part || CHOICE.test(row.name), modelDefault: true };
   });
   return [...old.filter(e => !desired.some(d => d.id === e.id)).map(e => ({ ...e, device,
-    qty: !e.modelDefault && !e.sourceId ? e.qty : 0, checked: false })), ...desired];
+    qty: !e.modelDefault && !e.sourceId ? e.qty : 0, checked: false,
+    ...(e.modelDefault || e.sourceId ? { retired: true as const } : {}) })), ...desired];
 }
 export function packingSourceIds(p?: PackingManifest | null): Set<string> {
   return new Set(p?.sources.filter(s=>!s.device).map(s => s.id) ?? []);
@@ -405,9 +407,14 @@ function buildPackingTransition(t: Trade, command: PackingCommand, now: string):
     const reusedEntries = new Set<string>();
     fresh.entries = fresh.entries.map(e => {
       const reparsed = !!e.sourceId && reparsedSources.has(e.sourceId);
+      // reconcile uses a physical-part ID, while initial defaults use an index.
+      // Reuse the reconciled row (including a selected SDI/HDMI and quantity)
+      // instead of recreating a second default during an unrelated refresh.
+      const reconciled = e.modelDefault ? prev.entries.find(x => x.ownerId === e.ownerId && x.modelDefault &&
+        x.id === `replacement:${e.ownerId}:${canonicalPart(e.name).id}` && !absorbedDefaults.has(x.id)) : undefined;
       const old = reparsed
         ? prev.entries.find(x=>x.sourceId===e.sourceId && x.partId===e.partId && x.ownerId===e.ownerId && !reusedEntries.has(x.id))
-        : prev.entries.find(x=>x.id===e.id);
+        : reconciled ?? prev.entries.find(x=>x.id===e.id);
       if (old && reparsed) {
         reusedEntries.add(old.id);
         return old.ownerId && !currentOwners.has(old.ownerId)
@@ -422,7 +429,10 @@ function buildPackingTransition(t: Trade, command: PackingCommand, now: string):
       if (old?.modelDefault && old.ownerId===e.ownerId) {
         const priorOwner=prev.sources.find(s=>s.device && s.id===old.ownerId);
         const nextOwner=fresh.sources.find(s=>s.device && s.id===e.ownerId);
-        if (priorOwner && nextOwner && priorOwner.name===nextOwner.name && (priorOwner.qty===nextOwner.qty || old.qty===0)) return old;
+        if (priorOwner && nextOwner && priorOwner.name===nextOwner.name && (priorOwner.qty===nextOwner.qty || old.qty===0)) {
+          if (reconciled) absorbedDefaults.add(old.id);
+          return old;
+        }
       }
       // 기존 묶음을 새로 인식하면 자동 생성했던 동일 구성품을 원본 행에 연결한다.
       // 직원의 확인/교체/수량 변경은 옮겨 담고, 자동 행을 다시 더하지 않는다.
@@ -497,6 +507,7 @@ function buildPackingTransition(t: Trade, command: PackingCommand, now: string):
         return { ...old, checked: raw.checked };
       }
       if (!Number.isSafeInteger(raw.qty) || raw.qty < 0 || raw.qty > 99) throw new Error("수량은 0~99개로 입력해주세요");
+      if (old?.retired && raw.qty > 0) throw new Error("교체 전 구성품입니다. 현재 장비의 구성품에서 추가해주세요");
       const direct = raw.custom === true;
       const directName = direct ? validText(raw.name, "구성품 이름", 100) : "";
       if (direct && raw.partId !== `custom:${id}`) throw new Error("직접 입력 구성품 ID를 확인해주세요");
@@ -511,7 +522,8 @@ function buildPackingTransition(t: Trade, command: PackingCommand, now: string):
       const device = owner ? prev.deviceModels?.[owner.scheduleId] ?? owner.name : old?.device ?? validText(raw.device,"사용 장비");
       const entry: PackingEntry = { id, sourceId: old?.sourceId, ownerId, device, name,
         partId: part?.id ?? (direct ? `custom:${id}` : old!.partId), qty: raw.qty, checked: raw.checked === true,
-        unresolved: !part && !direct, modelDefault: old?.modelDefault, ...(direct && !part ? {custom:true} : {}) };
+        unresolved: !part && !direct, modelDefault: old?.modelDefault,
+        ...(old?.retired ? {retired:true} : {}), ...(direct && !part ? {custom:true} : {}) };
       if (entry.qty > 0 && entry.checked && entry.unresolved) throw new Error("등록된 실제 종류를 선택한 뒤 확인해주세요");
       if (old && (old.name !== entry.name || old.qty !== entry.qty || old.device !== entry.device || old.partId !== entry.partId || old.ownerId !== entry.ownerId)) entry.checked = false;
       return entry;
