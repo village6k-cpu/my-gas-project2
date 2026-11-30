@@ -5216,45 +5216,64 @@ test('executeVillageConfirmationRequest writes AI-selected live catalog names in
   ]);
 });
 
-test('executeVillageConfirmationRequest blocks an unverified alias before any GAS write', async () => {
+test('confirmation intake keeps inventory-only components as free entry and registers the rest of the request', async () => {
+  const matched = (raw, name, priceName = null) => ({
+    raw_text: raw,
+    normalized_guess: name,
+    exact_name_from_equipment_catalog: name,
+    exact_name_from_set_master: priceName,
+    catalog_match_status: 'matched',
+    quantity: 1,
+    confidence: 'high'
+  });
   const decision = completeSheetDecision({
     reservation_inquiry: {
       is_reservation_inquiry: true,
       already_registered: false,
-      equipment_requested: [{
-        raw_text: 'AX700 * 1대',
-        normalized_guess: 'AX700',
-        exact_name_from_equipment_catalog: 'AX700',
-        exact_name_from_set_master: null,
-        catalog_match_status: 'matched',
-        quantity: 1,
-        confidence: 'high'
-      }]
+      equipment_requested: [
+        matched('FX6', '소니 FX6 바디세트', '소니 FX6 바디세트'),
+        matched('스탠드 암헤드만', '그립암'),
+        matched('스탠드 암헤드만', '그립헤드'),
+        matched('현장 입력 액세서리', '다른 세트 구성품')
+      ]
     },
-    sheet_row_candidate: { equipment: [{ item: 'AX700', quantity: 1 }] }
+    sheet_row_candidate: {
+      equipment: ['FX6', '그립암', '그립헤드', '다른 세트 구성품'].map((item) => ({ item, quantity: 1 }))
+    }
   });
-  let writes = 0;
+  const snapshot = { status: 'ok', source_sheets: ['세트마스터'], exact_names: ['소니 FX6 바디세트'], error: null };
+  const resolution = workerModule.resolveEquipmentCatalogDecision(decision, snapshot);
+  assert.equal(resolution.ok, true);
+  assert.deepEqual(resolution.decision.reservation_inquiry.equipment_requested.map((item) => item.catalog_match_status),
+    ['matched', 'unmatched', 'unmatched', 'unmatched']);
+  assert.deepEqual(resolution.decision.reservation_inquiry.equipment_requested.slice(1).map((item) => item.exact_name_from_equipment_catalog),
+    [null, null, null]);
 
+  let writes = 0;
   const receipt = await workerModule.executeVillageConfirmationRequest({
     config: { sheetApiKey: 'internal-key' },
-    job: { jobId: 'job-catalog-reject', roomKey: 'room-catalog-reject', roomRevision: 1 },
+    job: { jobId: 'job-catalog-fallback', roomKey: 'room-catalog-fallback', roomRevision: 1 },
     roomRevision: 1,
     decision,
     dependencies: {
       freshnessGuard: confirmationFreshnessGuard(),
-      fetchEquipmentCatalogSnapshot: async () => ({
-        status: 'ok',
-        source_sheets: ['장비마스터', '세트마스터'],
-        exact_names: ['소니 캠 AX-700'],
-        error: null
-      }),
-      appendToSheet: async () => { writes += 1; return { success: true }; }
+      fetchEquipmentCatalogSnapshot: async () => snapshot,
+      enrichSheetPayloadWithCustomerDbDiscount: async (_config, payload) => ({ payload }),
+      appendToSheet: async (_config, payload) => {
+        writes += 1;
+        assert.equal(payload.args.장비명원문보존, true);
+        assert.deepEqual(payload.args.장비, [
+          { 이름: '소니 FX6 바디세트', 수량: 1 },
+          { 이름: '그립암', 수량: 1 },
+          { 이름: '그립헤드', 수량: 1 },
+          { 이름: '현장 입력 액세서리', 수량: 1 }
+        ]);
+        return { success: true, reqID: 'RQ-260824-099', results: [] };
+      }
     }
   });
-
-  assert.equal(writes, 0);
-  assert.equal(receipt.status, 'failed');
-  assert.equal(receipt.error.type, 'equipment_catalog_verification_failed');
+  assert.equal(writes, 1);
+  assert.equal(receipt.status, 'ok');
 });
 
 test('executeVillageConfirmationRequest does not treat a missing catalog decision as an unmatched original', async () => {
@@ -14366,9 +14385,20 @@ test('confirmation batch execution preflights all periods and preserves both act
   assert.deepEqual(receipt.request_ids,['RQ-260907-001','RQ-260907-002']);
 });
 
-test('confirmation batch rejects invalid later catalog before creating the first period', async () => {
+test('confirmation batch rejects an unverified item with no customer wording before creating the first period', async () => {
   const first=completeSheetDecision();
-  const second=completeSheetDecision({sheet_row_candidate:{start_date:'2026-07-25',equipment:[{item:'invented alias',quantity:1}]}});
+  const second = completeSheetDecision({
+    sheet_row_candidate: { start_date: '2026-07-25', equipment: [{ item: 'invented alias', quantity: 1 }] },
+    reservation_inquiry: {
+      ...first.reservation_inquiry,
+      equipment_requested: [{
+        ...first.reservation_inquiry.equipment_requested[0],
+        raw_text: '',
+        exact_name_from_equipment_catalog: 'invented alias',
+        exact_name_from_set_master: null
+      }]
+    }
+  });
   let writes=0;
   const receipt=await workerModule.executeVillageConfirmationRequest({
     job:{jobId:'batch',roomKey:'room',roomRevision:7},roomRevision:7,
