@@ -5,7 +5,7 @@ import { authFetch } from "@/lib/data/authFetch";
 import { InventoryAuditReview } from "@/components/inventory-audit/InventoryAuditReview";
 import { countAuditUnits, currentAuditCheck, type AuditCondition } from "@/lib/inventory-audit/unitCounts";
 import { compressInventoryAuditEvidence } from "@/lib/inventory-audit/compressEvidence";
-import type { CurrentCheckouts } from "@/lib/inventory-audit/currentCheckouts";
+import type { CurrentCheckoutRef, CurrentCheckouts } from "@/lib/inventory-audit/currentCheckouts";
 import { reservationDay, timeLabel } from "@/lib/domain/status";
 
 type CatalogItem = { equipment_id: string; name: string; aliases: string[]; category: string | null; stock_total: number | null };
@@ -64,6 +64,29 @@ function downloadCsv(rows: string[][], filename: string) {
   anchor.download = filename;
   anchor.click();
   window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+}
+
+function CheckoutRecords({ title, rentals, checkedAt }: { title: string; rentals: CurrentCheckoutRef[]; checkedAt: string }) {
+  return (
+    <details className="px-1">
+      <summary className="cursor-pointer py-1 font-semibold text-brand-700">{title}</summary>
+      <ul className="mt-1 space-y-1.5 border-l border-line pl-2">
+        {rentals.map((rental) => {
+          const overdue = rental.returnAt && rental.returnAt < checkedAt;
+          return (
+            <li key={`${rental.tradeId}-${rental.returnAt}`} className="flex flex-wrap gap-x-2 py-0.5">
+              <span>거래 {rental.tradeId}</span>
+              {!!rental.quantity && <b>{rental.quantity}개</b>}
+              {!!rental.lost && <b className="text-attention-fg">분실 기록 {rental.lost}개</b>}
+              <span className={overdue ? "text-attention-fg" : "text-ink-mute"}>
+                {rental.returnAt ? `${reservationDay(rental.returnAt)} ${timeLabel(rental.returnAt)}${overdue ? " · 예정 지남" : ""}` : "일정 미정"}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+    </details>
+  );
 }
 
 export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, onLegacyLockChange }: {
@@ -465,7 +488,7 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
               <h3 className="font-bold">장비마스터</h3>
-              <p className="mt-1 text-xs leading-relaxed text-ink-soft">매장 예상은 원장 보유에서 현재 반출을 뺀 수량이에요. 실사는 직원이 직접 확인해 등록한 수량이에요.</p>
+              <p className="mt-1 text-xs leading-relaxed text-ink-soft">매장 예상은 원장 보유에서 현재 반출을 뺀 수량이에요. 반납 예정일이 오늘 포함 최근 7일보다 앞선 미종결 거래는 ‘이전 반납 확인 필요’에서 대조해요.</p>
             </div>
             {catalogStatus === "ready" && <span className="rounded-full bg-brand-50 px-2.5 py-1 text-xs font-bold text-brand-700">전체 {catalog.length}종</span>}
           </div>
@@ -498,12 +521,15 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
                 <button type="button" className={BUTTON} disabled={loadingCheckouts} onClick={() => void loadCheckouts()}>반출 새로고침</button>
               </div>
             </div>
-            {!!checkouts?.exceptions.length && <details className="rounded-lg bg-attention-bg p-2.5 text-xs text-attention-fg">
-              <summary className="cursor-pointer font-semibold">반출 내역 확인 필요 {checkouts.exceptions.length}건</summary>
-              <ul className="mt-2 max-h-48 space-y-1.5 overflow-auto">
-                {checkouts.exceptions.map((entry, index) => <li key={index}>{entry.name || "품목명 없음"} · {entry.tradeId} · {CHECKOUT_ISSUES[entry.reason]}</li>)}
-              </ul>
-            </details>}
+            {checkouts && ([
+              ["반출 내역 확인 필요", checkouts.exceptions],
+              ["이전 거래의 품목·수량 확인 필요", checkouts.olderExceptions ?? []],
+            ] as const).map(([label, exceptions]) => exceptions.length > 0 && <details key={label} className="rounded-lg bg-attention-bg p-2.5 text-xs text-attention-fg">
+                <summary className="cursor-pointer font-semibold">{label} {exceptions.length}건</summary>
+                <ul className="mt-2 max-h-48 space-y-1.5 overflow-auto">
+                  {exceptions.map((entry, index) => <li key={index}>{entry.name || "품목명 없음"} · {entry.tradeId} · {CHECKOUT_ISSUES[entry.reason]}</li>)}
+                </ul>
+              </details>)}
           </>}
         </section>
         {catalogStatus === "ready" && <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-ink-mute">
@@ -536,18 +562,10 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
                   {!!checkout?.lost && <span className="text-attention-fg">분실 기록 {checkout.lost}</span>}
                   {needsReview && <span className="text-attention-fg">수량 확인 필요</span>}
                 </div>
-                {!!checkout?.rentals.length && <details className="px-1">
-                  <summary className="cursor-pointer py-1 font-semibold text-brand-700">반출 내역 {checkout.rentals.length}건 · 반납 예정</summary>
-                  <ul className="mt-1 space-y-1.5 border-l border-line pl-2">
-                    {checkout.rentals.map((rental) => <li key={`${rental.tradeId}-${rental.returnAt}`} className="flex flex-wrap gap-x-2 py-0.5">
-                      <span>거래 {rental.tradeId}</span>
-                      <b>{rental.quantity}개</b>
-                      <span className={rental.returnAt && checkouts && rental.returnAt < checkouts.checkedAt ? "text-attention-fg" : "text-ink-mute"}>
-                        {rental.returnAt ? `${reservationDay(rental.returnAt)} ${timeLabel(rental.returnAt)}${checkouts && rental.returnAt < checkouts.checkedAt ? " · 예정 지남" : ""}` : "일정 미정"}
-                      </span>
-                    </li>)}
-                  </ul>
-                </details>}
+                {checkouts && !!checkout?.rentals.length && <CheckoutRecords
+                  title={`반출 내역 ${checkout.rentals.length}건 · 반납 예정`} rentals={checkout.rentals} checkedAt={checkouts.checkedAt} />}
+                {checkouts && !!checkout?.olderRentals?.length && <CheckoutRecords
+                  title={`이전 반납 확인 필요 ${checkout.olderRentals.length}건`} rentals={checkout.olderRentals} checkedAt={checkouts.checkedAt} />}
                 {counts && <p className="text-ink-mute">정상 {counts.conditions.normal} · 정비 {counts.conditions.repair} · 파손 {counts.conditions.damaged} · 상태 미확인 {counts.conditions.unknown}</p>}
                 {result && check && <div><b>{result}</b>{check.note && <p className="mt-1 break-words text-ink-mute">{check.note}</p>}</div>}
                 {checkDraft?.equipmentId === item.equipment_id ? (

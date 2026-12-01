@@ -425,6 +425,10 @@ export interface AttentionInbox {
   facetCounts: Record<AttentionFacet, number>;
 }
 
+export function recentAttentionCutoff(date: string, recentDays = 7): string {
+  return addDays(date, -(Math.max(1, recentDays) - 1));
+}
+
 /**
  * 확인필요를 반납일 기준 '오늘 포함 최근 7일 + 향후'와 이전 누적으로 나눈다.
  * selectedFacet과 query는 두 구역에 함께 적용하되 원래 구역별 총계는 유지한다.
@@ -441,7 +445,7 @@ export function buildAttentionInbox(
   const facetCounts = Object.fromEntries(
     ATTENTION_FACETS.map((facet) => [facet, includeFacets ? all.filter((t) => attentionFacetMatches(t, date, facet)).length : 0]),
   ) as Record<AttentionFacet, number>;
-  const cutoff = addDays(date, -(Math.max(1, recentDays) - 1));
+  const cutoff = recentAttentionCutoff(date, recentDays);
   const currentAll: Trade[] = [];
   const archivedAll: Trade[] = [];
 

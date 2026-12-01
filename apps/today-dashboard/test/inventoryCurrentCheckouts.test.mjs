@@ -81,3 +81,21 @@ test("leaves prepared but undispatched kits out and surfaces ambiguous and incon
   assert.equal(result.items["CAM-1"].needsReview, true);
   assert.equal(result.items["CAM-2"].needsReview, true);
 });
+
+test("keeps older unclosed records and unknown items visible without inflating current checkout totals", () => {
+  const result = buildCurrentCheckouts(ledger, [
+    trade("recent-overdue", [item("body")], { setupDone: true, returnAt: "2026-11-25T09:00:00.000Z" }),
+    trade("older", [item("body", { qty: 3 }), item("unknown", { name: "이전 품목명" })], {
+      setupDone: true,
+      returnAt: "2026-11-24T09:00:00.000Z",
+      returnCounts: { body: { good: 1, lost: 1 } },
+    }),
+  ], checkedAt);
+  assert.equal(result.items["CAM-1"].quantity, 1);
+  assert.equal(result.items["CAM-1"].lost, 0);
+  assert.deepEqual(result.items["CAM-1"].olderRentals, [
+    { tradeId: "older", quantity: 1, lost: 1, returnAt: "2026-11-24T09:00:00.000Z" },
+  ]);
+  assert.deepEqual(result.exceptions, []);
+  assert.equal(result.olderExceptions[0].tradeId, "older");
+});

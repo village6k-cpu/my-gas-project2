@@ -1,23 +1,28 @@
 import { packingDeviceName, packingGroups } from "../domain/packing";
-import { checkableItems, rcOf } from "../domain/status";
+import { checkableItems, recentAttentionCutoff, reservationDay, rcOf } from "../domain/status";
 import type { EquipmentItem, ReturnCount, Trade } from "../domain/types";
 import { normalizeRentalName, rentalNameIndex, type RentalLedgerRow } from "./snapshot";
 
-export type CurrentCheckoutRef = { tradeId: string; returnAt: string | null; quantity: number };
+export type CurrentCheckoutRef = { tradeId: string; returnAt: string | null; quantity: number; lost?: number };
 type CheckoutException = { name: string; tradeId: string; reason: "name" | "quantity" | "packing" };
 export type CurrentCheckoutItem = {
   quantity: number;
   lost: number;
   needsReview: boolean;
   rentals: CurrentCheckoutRef[];
+  olderRentals: CurrentCheckoutRef[];
 };
 export type CurrentCheckouts = {
   checkedAt: string;
   items: Record<string, CurrentCheckoutItem>;
   exceptions: CheckoutException[];
+  olderExceptions: CheckoutException[];
 };
 
 const DAY_MS = 86_400_000;
+const SEOUL_DATE = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit",
+});
 
 function returnDate(trade: Trade, shift = 0) {
   const end = Date.parse(trade.returnAt) + shift * DAY_MS;
@@ -36,6 +41,8 @@ export function buildCurrentCheckouts(ledger: RentalLedgerRow[], trades: Trade[]
   const names = rentalNameIndex(ledger);
   const items = new Map<string, CurrentCheckoutItem>();
   const exceptions: CheckoutException[] = [];
+  const olderExceptions: CheckoutException[] = [];
+  const cutoff = recentAttentionCutoff(SEOUL_DATE.format(new Date(checkedAt)));
 
   function summarize(trade: Trade, name: string, expected: number, count: ReturnCount, due: string | null, packingUncertain = false) {
     const candidates = names.get(normalizeRentalName(name)) ?? [];
@@ -45,26 +52,35 @@ export function buildCurrentCheckouts(ledger: RentalLedgerRow[], trades: Trade[]
     const quantity = uncertainQuantity ? 0 : expected - good - damaged - lost;
     if (!packingUncertain && !uncertainQuantity && quantity === 0 && lost === 0) return;
 
+    // A stale open record can reflect missed closeout. Keep the trade visible for follow-up.
+    const older = due != null && reservationDay(due) < cutoff;
     const ids = [...candidates];
     const reason = packingUncertain ? "packing" : uncertainQuantity ? "quantity" : ids.length !== 1 ? "name" : null;
     if (reason) {
-      exceptions.push({ name, tradeId: trade.tradeId, reason });
-      for (const id of ids) getItem(id).needsReview = true;
+      (older ? olderExceptions : exceptions).push({ name, tradeId: trade.tradeId, reason });
+      if (!older) for (const id of ids) getItem(id).needsReview = true;
       return;
     }
 
     const item = getItem(ids[0]);
-    item.quantity += quantity;
-    item.lost += lost;
-    if (quantity > 0) {
-      const ref = item.rentals.find((row) => row.tradeId === trade.tradeId && row.returnAt === due);
-      if (ref) ref.quantity += quantity;
-      else item.rentals.push({ tradeId: trade.tradeId, quantity, returnAt: due });
+    if (!older) {
+      item.quantity += quantity;
+      item.lost += lost;
+    }
+    if (quantity > 0 || (older && lost > 0)) {
+      const list = older ? item.olderRentals : item.rentals;
+      const ref = list.find((row) => row.tradeId === trade.tradeId && row.returnAt === due);
+      if (ref) {
+        ref.quantity += quantity;
+        if (older && lost) ref.lost = (ref.lost ?? 0) + lost;
+      } else {
+        list.push({ tradeId: trade.tradeId, quantity, returnAt: due, ...(older && lost ? { lost } : {}) });
+      }
     }
   }
 
   function getItem(id: string) {
-    const item = items.get(id) ?? { quantity: 0, lost: 0, needsReview: false, rentals: [] };
+    const item = items.get(id) ?? { quantity: 0, lost: 0, needsReview: false, rentals: [], olderRentals: [] };
     items.set(id, item);
     return item;
   }
@@ -108,6 +124,7 @@ export function buildCurrentCheckouts(ledger: RentalLedgerRow[], trades: Trade[]
 
   for (const item of items.values()) {
     item.rentals.sort((a, b) => (a.returnAt ?? "9999").localeCompare(b.returnAt ?? "9999") || a.tradeId.localeCompare(b.tradeId));
+    item.olderRentals.sort((a, b) => (b.returnAt ?? "").localeCompare(a.returnAt ?? "") || a.tradeId.localeCompare(b.tradeId));
   }
-  return { checkedAt, items: Object.fromEntries(items), exceptions };
+  return { checkedAt, items: Object.fromEntries(items), exceptions, olderExceptions };
 }
