@@ -17,6 +17,8 @@ const sameTime = (a, b) => Boolean(a && b) && Date.parse(a) === Date.parse(b);
 
 export function confirmedAttempts(job) {
   const attempts = new Map();
+  const decision = parseDecision(job.result?.content);
+  const plan = decision?.sheet_row_candidate;
   for (const operation of [...(job.tool_operation_history || []), job.tool_operation]) {
     if (operation?.tool !== operationType || !operation.operation_id) continue;
     const { desired_period, request_id } = operation.registration_target || {};
@@ -27,7 +29,7 @@ export function confirmedAttempts(job) {
         || receipt.room_key !== job.room_key || receipt.job_id !== job.job_id
         || receipt.authorized_registration?.confirmed !== true || !receipt.operation_id) continue;
     const registration = receipt.authorized_registration;
-    const candidate = registration.pending_request_candidate;
+    const candidate = registration.pending_request_candidate || sameDecisionPlan(plan, registration);
     attempts.set(receipt.operation_id, {
       desired_period: registration.desired_period, plan: registration.desired_after,
       customer: candidate?.customer_name, phone: candidate?.phone,
@@ -35,8 +37,6 @@ export function confirmedAttempts(job) {
       trade_id: receipt.trade_id, status: receipt.status, at: receipt.created_at
     });
   }
-  const decision = parseDecision(job.result?.content);
-  const plan = decision?.sheet_row_candidate;
   const evidence = job.local_context?.turn_internal?.snapshot?.navigation?.conversation_evidence;
   // Before the commit fence exists, only act on a complete structured plan with
   // explicit staff confirmation in the captured room. This is an alert, never authorization to write.
@@ -80,6 +80,15 @@ function quantities(rows) {
 
 function sameItems(left, right) {
   return left?.size && right?.size === left.size && [...left].every(([item, qty]) => right.get(item) === qty);
+}
+
+function sameDecisionPlan(plan, registration) {
+  const period = registration.desired_period || {};
+  if (!plan || !sameTime(at(plan.start_date, plan.pickup_time), at(period.start_date, period.start_time))
+      || !sameTime(at(plan.end_date, plan.return_time), at(period.end_date, period.end_time))) return null;
+  const interpreted = quantities((plan.equipment || []).map(item => [item.item || item.name, item.quantity]));
+  const approved = quantities((registration.desired_after || []).map(item => [item.name, item.quantity]));
+  return sameItems(interpreted, approved) ? plan : null;
 }
 
 function matchingTrades(attempt, trades) {
@@ -156,7 +165,10 @@ export async function trackConfirmed({ attempts, previous = [], trades, items, s
       || (attempt.status === 'captured_confirmation_no_commit' && matchApp(attempt, trades, items)))) continue;
     if (old && (old.plan.length && !attempt.plan.length
       || !old.operationId.startsWith('chat-') && attempt.operationId.startsWith('chat-'))) continue;
-    if (old?.operationId === attempt.operationId && old.status === attempt.status) continue;
+    if (old?.operationId === attempt.operationId && old.status === attempt.status) {
+      if (!old.phone && attempt.phone) Object.assign(old, { phone: attempt.phone, customer: attempt.customer });
+      continue;
+    }
     watches.set(attempt.key, { ...attempt, requestId: attempt.requestId || old?.requestId,
       firstSeen: old?.firstSeen || now, state: 'open' });
   }

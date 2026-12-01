@@ -76,3 +76,15 @@ test('an existing exact trade with a projection discrepancy stays open without a
   assert.equal(watch.reason, 'app_schedule_unverified');
   assert.equal(watch.shouldNotify, false);
 });
+
+test('a same-job decision may supply contact only for the exact approved plan and period', () => {
+  const noContact = structuredClone(job);
+  delete noContact.tool_receipts[0].authorized_registration.pending_request_candidate;
+  const candidate = { start_date: desired_period.start_date, pickup_time: desired_period.start_time,
+    end_date: desired_period.end_date, return_time: desired_period.end_time,
+    phone: '01012345678', equipment: [{ item: 'FX6', quantity: 1 }, { item: 'Grip arm', quantity: 1 }] };
+  noContact.result = { content: JSON.stringify({ sheet_row_candidate: candidate }) };
+  assert.equal(confirmedAttempts(noContact)[0].phone, '01012345678');
+  noContact.result.content = JSON.stringify({ sheet_row_candidate: { ...candidate, pickup_time: '21:00' } });
+  assert.equal(confirmedAttempts(noContact)[0].phone, '');
+});
