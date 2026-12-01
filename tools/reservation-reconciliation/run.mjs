@@ -44,8 +44,9 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
     ]);
     const index={},jobs=[],dir=path.join(queueDir,'hermes-gateway');let readFiles=0;
     for(const name of fs.readdirSync(dir).filter(n=>/^[a-f0-9]{64}\.json$/.test(n))){
-      const file=path.join(dir,name),s=fs.statSync(file),old=previous.cacheVersion===6?previous.index[name]:null;let entry;
-      if(old?.mtime===s.mtimeMs&&old.size===s.size&&(old.job || !(Date.parse(old.createdAt)>=cutoff||retainedRooms.has(old.room))))entry=old;
+      const file=path.join(dir,name),s=fs.statSync(file),old=previous.cacheVersion>=5?previous.index[name]:null;let entry;
+      const needsIdentityRefresh = previous.cacheVersion === 5 && old?.job?.confirmedAttempts?.some(attempt => !attempt.phone);
+      if(!needsIdentityRefresh&&old?.mtime===s.mtimeMs&&old.size===s.size&&(old.job || !(Date.parse(old.createdAt)>=cutoff||retainedRooms.has(old.room))))entry=old;
       else{const raw=fs.readFileSync(file,'utf8'),j=JSON.parse(raw);readFiles++;entry={mtime:s.mtimeMs,size:s.size,createdAt:j.created_at,room:j.room_key};
         if(Date.parse(j.created_at)>=cutoff||retainedRooms.has(j.room_key))entry.job=compactJob(j,file,createHash('sha256').update(raw).digest('hex'));
       }
