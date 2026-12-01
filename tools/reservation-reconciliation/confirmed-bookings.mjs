@@ -159,16 +159,16 @@ export async function trackConfirmed({ attempts, previous = [], trades, items, s
   for (const attempt of [...attempts].sort((a, b) => Date.parse(a.sourceAt) - Date.parse(b.sourceAt))) {
     const old = watches.get(attempt.key);
     if (old?.operationId === attempt.operationId && old.verifiedTradeId) continue;
+    if (old?.operationId === attempt.operationId && old.status === attempt.status) {
+      if (!old.phone && attempt.phone) Object.assign(old, { phone: attempt.phone, customer: attempt.customer });
+      continue;
+    }
     if (old && Date.parse(old.sourceAt) > Date.parse(attempt.sourceAt)) continue;
     if (!old && Date.parse(attempt.dropoff) < Date.parse(now)) continue;
     if (!old && ((attempt.status === 'ok' && matchingTrades(attempt, trades).length === 1)
       || (attempt.status === 'captured_confirmation_no_commit' && matchApp(attempt, trades, items)))) continue;
     if (old && (old.plan.length && !attempt.plan.length
       || !old.operationId.startsWith('chat-') && attempt.operationId.startsWith('chat-'))) continue;
-    if (old?.operationId === attempt.operationId && old.status === attempt.status) {
-      if (!old.phone && attempt.phone) Object.assign(old, { phone: attempt.phone, customer: attempt.customer });
-      continue;
-    }
     watches.set(attempt.key, { ...attempt, requestId: attempt.requestId || old?.requestId,
       firstSeen: old?.firstSeen || now, state: 'open' });
   }

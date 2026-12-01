@@ -88,3 +88,9 @@ test('a same-job decision may supply contact only for the exact approved plan an
   noContact.result.content = JSON.stringify({ sheet_row_candidate: { ...candidate, pickup_time: '21:00' } });
   assert.equal(confirmedAttempts(noContact)[0].phone, '');
 });
+
+test('contact from the same operation enriches a retained watch despite prior job update time', async () => {
+  const [verified] = await check({ previous: [{ ...attempt, sourceAt: '2026-11-28T13:00:00.000Z',
+    phone: '', firstSeen: now, state: 'open' }], trades: [trade], items });
+  assert.equal(verified.verifiedTradeId, trade.trade_id);
+});
