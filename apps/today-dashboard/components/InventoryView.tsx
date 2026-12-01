@@ -6,6 +6,7 @@ import { ViewHeader } from "@/components/ViewHeader";
 import { Check, ChevronRight, History, Pencil, Refresh, Search } from "@/components/icons";
 import { EquipmentBlackbox } from "@/components/EquipmentBlackbox";
 import { InventoryAuditMvp } from "@/components/inventory-audit/InventoryAuditMvp";
+import { InventoryUnitMarks } from "@/components/inventory-audit/InventoryUnitMarks";
 import { normalizeStockName } from "@/lib/data/equipmentStock";
 import nameLinkQueueJson from "@/lib/data/nameLinkQueue.json";
 
@@ -798,6 +799,7 @@ export function InventoryView() {
       </header>
 
       <main className="flex-1 space-y-3.5 p-3 pb-24">
+        <InventoryUnitMarks catalog={activeRows.filter((row) => row.equipment_id !== SYS_EQUIPMENT_ID)} />
         <InventoryAuditMvp onLockChange={handleAuditLockChange} />
 
         {phase === "loading" && <div className="py-16 text-center text-[14px] text-ink-faint">불러오는 중…</div>}
