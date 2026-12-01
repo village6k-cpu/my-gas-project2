@@ -45,14 +45,14 @@ export function bookingWork(watch, now) {
   const summary = `반출 ${displayTime(watch.pickup)} · ${watch.requestId || '확인요청 번호 미확인'} · ${reason}`;
   return {
     work_key: publicKey(watch), source_event_keys: [publicKey(watch) + ':' + watch.operationId],
-    room_key: watch.room, title, summary, work_type: 'reservation_review', priority: 'p1', state: 'open',
+    room_key: watch.room, title, summary, work_type: 'reservation_review', priority: 'urgent', state: 'open',
     owner_id: null, actionable_at: watch.firstSeen, due_at: new Date(watch.pickup).toISOString(), snoozed_until: null,
     first_opened_at: watch.firstSeen, last_activity_at: now, automation_state: 'needs_human',
     payload: {
       requires_human_action: true, action_family: 'reservation_reconciliation', business_key: watch.key,
       follow_up_route: 'schedule', follow_up_task_key: publicKey(watch),
       owner_case_key: publicKey(watch), owner_case_title: title, owner_task_key: publicKey(watch),
-      owner_case_context_status: 'available', owner_request_summary: title, owner_problem_summary: summary,
+      owner_case_context_status: 'available', owner_request_summary: title, owner_problem_summary: `반출 ${displayTime(watch.pickup)} · ${reason}`,
       owner_next_action_summary: 'GAS와 헤이빌리에서 실제 거래번호 및 장비 일정을 확인하세요.',
       recommended_action: '최신 카톡 내용과 기존 거래를 대조하세요. 반영 확인까지 이 작업을 열어 두세요.',
       blocking_reason: reason, due_hint: displayTime(watch.pickup)
@@ -118,15 +118,11 @@ export async function publishConfirmedBookings({ watches, env, outputDir, now, f
       const result = await store.upsertWorkItem(work);
       if (!result.row?.id || !active.has(result.row?.state)) throw Error('booking_follow_up_not_saved');
     } else if (row && watch.state === 'verified' && active.has(row.state)) {
-      filter.searchParams.set('id', 'eq.' + row.id);
-      filter.searchParams.set('version', 'eq.' + row.version);
-      const patched = await fetchImpl(filter, { method: 'PATCH',
-        headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'return=representation' },
-        body: JSON.stringify({ state: 'resolved', automation_state: 'succeeded', resolved_at: watch.verifiedAt,
-          resolved_by: 'automation', resolution_kind: 'booking_registration_verified',
-          resolution_evidence: { trade_id: watch.verifiedTradeId, checked_at: watch.verifiedAt }, version: row.version + 1 }),
-        signal: AbortSignal.timeout(15000) });
-      if (!patched.ok || (await patched.json())[0]?.state !== 'resolved') throw Error('booking_follow_up_resolution_unverified');
+      const resolved = await store.resolveWorkItem({ id: row.id, expectedVersion: row.version,
+        resolution: { state: 'succeeded', resolutionKind: 'operation_readback',
+          evidence: { sheet: { id: watch.verifiedTradeId, timestamp: watch.verifiedAt, status: 'readback_confirmed' } },
+          noticeText: 'The automated operation was confirmed by authoritative readback.' } });
+      if (!resolved.applied || resolved.row.state !== 'resolved') throw Error('booking_follow_up_resolution_unverified');
     } else if (row && watch.state === 'open'
       && (!active.has(row.state) || row.payload?.blocking_reason !== work.payload.blocking_reason)) {
       filter.searchParams.set('id', 'eq.' + row.id);
