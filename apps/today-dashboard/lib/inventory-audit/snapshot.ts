@@ -146,11 +146,7 @@ function compareText(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-export function buildRentalSnapshot(
-  ledgerRows: RentalLedgerRow[],
-  trades: RentalTradeRow[],
-  scheduleItems: RentalScheduleItemRow[],
-): RentalSnapshotResult {
+export function rentalNameIndex(ledgerRows: RentalLedgerRow[]): Map<string, Set<string>> {
   const activeLedger = [...ledgerRows]
     .filter(isActiveLedgerRow)
     .sort((left, right) =>
@@ -173,7 +169,15 @@ export function buildRentalSnapshot(
       nameIndex.set(normalized, matches);
     }
   }
+  return nameIndex;
+}
 
+export function buildRentalSnapshot(
+  ledgerRows: RentalLedgerRow[],
+  trades: RentalTradeRow[],
+  scheduleItems: RentalScheduleItemRow[],
+): RentalSnapshotResult {
+  const nameIndex = rentalNameIndex(ledgerRows);
   const activeTradeIds = new Set(
     trades
       .filter(isActiveTrade)

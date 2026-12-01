@@ -1,5 +1,7 @@
 import "server-only";
 
+import { itemFromRow, tradeFromRow } from "@/lib/data/mappers";
+import { buildCurrentCheckouts } from "@/lib/inventory-audit/currentCheckouts";
 import {
   buildRentalSnapshot,
   type RentalLedgerRow,
@@ -239,6 +241,36 @@ export async function loadInventoryAuditStartSources(
   }
 
   return { ledgerRows, trades, scheduleItems };
+}
+
+export async function loadCurrentCheckouts(client: InventoryAuditServiceClient) {
+  const [ledger, trades] = await Promise.all([
+    fetchAllPages<RentalLedgerRow>((from, to) =>
+      client.from("equipment_ledger").select("equipment_id,name,aliases,state")
+        .order("equipment_id").range(from, to)),
+    fetchAllPages<Record<string, unknown> & { trade_id: string }>((from, to) =>
+      client.from("trades")
+        .select("trade_id,contract_status,setup_done,return_done,return_at,return_counts,packing_dispatched_at,packing_manifest")
+        .or("return_done.is.null,return_done.eq.false")
+        .not("contract_status", "in", '("취소","반납완료")')
+        .order("trade_id").range(from, to)),
+  ]);
+  const itemsByTrade = new Map<string, ReturnType<typeof itemFromRow>[]>();
+  const batches = chunks(trades.map((trade) => trade.trade_id), TRADE_BATCH_SIZE);
+  for (const group of chunks(batches, TRADE_BATCH_CONCURRENCY)) {
+    const pages = await Promise.all(group.map((ids) =>
+      fetchAllPages<Record<string, unknown> & { trade_id: string }>((from, to) =>
+        client.from("schedule_items")
+          .select("trade_id,schedule_id,name,qty,taken_qty,actual_name,actual_taken_qty,is_set_header,is_component,set_name,off_catalog,onsite,checkout_state,end_shift_days")
+          .in("trade_id", ids).is("removed_at", null)
+          .order("trade_id").order("sort").order("schedule_id").range(from, to))));
+    for (const row of pages.flat()) {
+      const items = itemsByTrade.get(row.trade_id) ?? [];
+      items.push(itemFromRow(row));
+      itemsByTrade.set(row.trade_id, items);
+    }
+  }
+  return buildCurrentCheckouts(ledger, trades.map((row) => tradeFromRow(row, itemsByTrade.get(row.trade_id) ?? [])), new Date().toISOString());
 }
 
 export async function startInventoryAudit(

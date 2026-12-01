@@ -3,7 +3,7 @@ import type { NextRequest } from "next/server";
 import { isUuid } from "@/lib/inventory-audit/staff";
 import { isInventoryOwner, requireInventoryUser } from "@/lib/server/inventoryAuditAuth";
 import { getInventoryAuditServiceClient } from "@/lib/server/inventoryAuditDb";
-import { loadGlobalInventoryAuditDraft } from "@/lib/server/inventoryAuditStaff";
+import { loadCurrentCheckouts, loadGlobalInventoryAuditDraft } from "@/lib/server/inventoryAuditStaff";
 import { inventoryJsonResponse as json, inventoryUnauthorizedResponse } from "@/lib/server/inventoryAuditHttp";
 
 export const dynamic = "force-dynamic";
@@ -111,6 +111,7 @@ export async function GET(req: NextRequest) {
   try {
     const db = getInventoryAuditServiceClient();
     const view = req.nextUrl.searchParams.get("view");
+    if (view === "checkouts") return json(await loadCurrentCheckouts(db));
     if (view === "legacy") {
       const [draft, history] = await Promise.all([
         loadGlobalInventoryAuditDraft(db),
@@ -159,14 +160,28 @@ export async function POST(req: NextRequest) {
     const quantity = unsigned(body.quantity);
     const details = readDetails(body);
     if (quantity > 25 || (quantity > 1 && (!details.equipment_id || details.manufacturer_serial || details.previous_mark || details.condition === "damaged"))) {
-      throw new UnitError("품목과 상태가 같고 개별 번호가 없는 실물만 최대 25개까지 묶을 수 있습니다.");
+      throw new UnitError("같은 품목·위치·상태의 실물을 최대 25개까지 함께 등록할 수 있습니다. 기존 번호가 있거나 파손된 실물은 개별 등록해 주세요.");
     }
-    const { data, error } = await getInventoryAuditServiceClient().rpc("allocate_inventory_units", {
-      p_actor: user.id, p_request_id: body.requestId, p_quantity: quantity,
+    const db = getInventoryAuditServiceClient();
+    const common = {
+      p_actor: user.id, p_request_id: body.requestId,
       p_equipment_id: details.equipment_id, p_description: details.description,
-      p_location: details.location, p_condition: details.condition,
-      p_serial: details.manufacturer_serial, p_previous_mark: details.previous_mark, p_note: details.note,
-    });
+      p_location: details.location, p_condition: details.condition, p_note: details.note,
+    };
+    let serials: string[] | undefined;
+    if (body.serials !== undefined) {
+      if (quantity < 2 || !Array.isArray(body.serials) || body.serials.length !== quantity) {
+        throw new UnitError("실물 수량과 제조사 시리얼 칸 수를 맞춰 주세요.");
+      }
+      serials = body.serials.map((serial, index) => field(serial, `제조사 시리얼 ${index + 1}번`, 100));
+      const distinct = serials.filter(Boolean).map((serial) => serial.toLowerCase());
+      if (new Set(distinct).size !== distinct.length) throw new UnitError("같은 제조사 시리얼이 두 칸 이상에 적혀 있습니다.");
+    }
+    const { data, error } = serials
+      ? await db.rpc("allocate_inventory_units_with_serials", { ...common, p_serials: serials })
+      : await db.rpc("allocate_inventory_units", {
+          ...common, p_quantity: quantity, p_serial: details.manufacturer_serial, p_previous_mark: details.previous_mark,
+        });
     if (error) throw error;
     return json({ units: (data as UnitRow[]).map(serialize) }, 201);
   } catch (error) { return failure(error); }
