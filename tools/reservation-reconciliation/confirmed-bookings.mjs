@@ -160,35 +160,40 @@ export async function trackConfirmed({ attempts, previous = [], trades, items, s
     watches.set(attempt.key, { ...attempt, requestId: attempt.requestId || old?.requestId,
       firstSeen: old?.firstSeen || now, state: 'open' });
   }
-  for (const watch of watches.values()) {
-    if (watch.state !== 'open') continue;
-    watch.shouldNotify = !(watch.tradeId && trades.some(trade => trade.trade_id === watch.tradeId
-      && active(trade.contract_status)));
-    try {
-      if (watch.requestId && (!watch.phone || !watch.plan.length)) {
-        const requests = (await search('확인요청', 'A', watch.requestId)).filter(row => row[0] === watch.requestId);
-        const phones = [...new Set(requests.map(row => phone(row[11])).filter(Boolean))];
-        const ids = [...new Set(requests.map(row => tradeId(row[15])).filter(Boolean))];
-        if (phones.length === 1) watch.phone ||= phones[0];
-        if (ids.length === 1) watch.tradeId ||= ids[0];
-      }
-      const knownTrade = (watch.tradeId && trades.some(trade => trade.trade_id === watch.tradeId
-        && active(trade.contract_status))) || matchingTrades(watch, trades).length === 1;
-      watch.shouldNotify = !knownTrade;
-      const app = matchApp(watch, trades, items);
-      if (!app) {
-        watch.reason = knownTrade ? 'app_schedule_unverified' : 'app_trade_unverified';
-        continue;
-      }
-      const id = await verifyGas(watch, app, search);
-      if (id) {
-        Object.assign(watch, { state: 'verified', verifiedTradeId: id, verifiedAt: now, reason: null });
-      } else {
-        watch.reason = 'gas_trade_or_schedule_unverified';
-      }
-    } catch {
-      watch.reason = 'gas_read_unavailable';
-    }
+  const open = [...watches.values()].filter(watch => watch.state === 'open')
+    .sort((a, b) => Date.parse(a.pickup) - Date.parse(b.pickup));
+  for (let offset = 0; offset < open.length; offset += 3) {
+    await Promise.all(open.slice(offset, offset + 3).map(watch => checkRegistration(watch, trades, items, search, now)));
   }
   return [...watches.values()];
+}
+
+async function checkRegistration(watch, trades, items, search, now) {
+  watch.shouldNotify = !(watch.tradeId && trades.some(trade => trade.trade_id === watch.tradeId
+    && active(trade.contract_status)));
+  try {
+    if (watch.requestId && (!watch.phone || !watch.plan.length)) {
+      const requests = (await search('확인요청', 'A', watch.requestId)).filter(row => row[0] === watch.requestId);
+      const phones = [...new Set(requests.map(row => phone(row[11])).filter(Boolean))];
+      const ids = [...new Set(requests.map(row => tradeId(row[15])).filter(Boolean))];
+      if (phones.length === 1) watch.phone ||= phones[0];
+      if (ids.length === 1) watch.tradeId ||= ids[0];
+    }
+    const knownTrade = (watch.tradeId && trades.some(trade => trade.trade_id === watch.tradeId
+      && active(trade.contract_status))) || matchingTrades(watch, trades).length === 1;
+    watch.shouldNotify = !knownTrade;
+    const app = matchApp(watch, trades, items);
+    if (!app) {
+      watch.reason = knownTrade ? 'app_schedule_unverified' : 'app_trade_unverified';
+      return;
+    }
+    const id = await verifyGas(watch, app, search);
+    if (id) {
+      Object.assign(watch, { state: 'verified', verifiedTradeId: id, verifiedAt: now, reason: null });
+    } else {
+      watch.reason = 'gas_trade_or_schedule_unverified';
+    }
+  } catch {
+    watch.reason = 'gas_read_unavailable';
+  }
 }

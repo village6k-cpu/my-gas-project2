@@ -52,10 +52,12 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
       index[name]=entry;if(entry.job&&(Date.parse(entry.createdAt)>=cutoff||retainedRooms.has(entry.room)))jobs.push(entry.job);
     }
     // Fetch all pages; an interrupted read writes a failure heartbeat and never resolves old findings.
-    const trades=await fetchRows(env,'village','trades','trade_id,customer_name,customer_phone,checkout_at,return_at,contract_status,updated_at','trade_id',fetchImpl);
-    const items=await fetchRows(env,'village','schedule_items','schedule_id,trade_id,name,qty,is_component,removed_at,checkout_state,updated_at','schedule_id',fetchImpl);
-    const ledger=await fetchRows(env,'village','equipment_ledger','equipment_id,name,aliases','equipment_id',fetchImpl);
-    const links=await fetchRows(env,'village','inventory_identity_aliases','source_name,equipment_id,equipment_name','name_key',fetchImpl);
+    const [trades, items, ledger, links] = await Promise.all([
+      fetchRows(env,'village','trades','trade_id,customer_name,customer_phone,checkout_at,return_at,contract_status,updated_at','trade_id',fetchImpl),
+      fetchRows(env,'village','schedule_items','schedule_id,trade_id,name,qty,is_component,removed_at,checkout_state,updated_at','schedule_id',fetchImpl),
+      fetchRows(env,'village','equipment_ledger','equipment_id,name,aliases','equipment_id',fetchImpl),
+      fetchRows(env,'village','inventory_identity_aliases','source_name,equipment_id,equipment_name','name_key',fetchImpl)
+    ]);
     const aliases=ledger.flatMap(r=>(Array.isArray(r.aliases)?r.aliases:[]).map(a=>[a,r.name]));
     for(const l of links){if(ledger.some(e=>e.equipment_id===l.equipment_id&&e.name===l.equipment_name))aliases.push([l.source_name,l.equipment_name]);}
     const report=reconcileReservations({jobs,trades,items,aliases,now,windowStart:new Date(cutoff).toISOString()});
