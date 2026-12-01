@@ -23,19 +23,21 @@ const publicKey = watch => 'confirmed-booking-watch:' + watch.key;
 
 export function bookingNotice(watch, owner, now, kind = 'open') {
   const verified = kind === 'verified';
+  const cancelled = kind === 'cancelled';
   const key = digest(publicKey(watch) + ':' + kind);
   const clientMsgId = key.slice(0, 8) + '-' + key.slice(8, 12) + '-4' + key.slice(13, 16)
     + '-a' + key.slice(17, 20) + '-' + key.slice(20, 32);
   const lines = [
-    verified ? '카톡 확답 건 등록 확인 완료'
+    cancelled ? '카톡 확답 건 후속 취소 확인' : verified ? '카톡 확답 건 등록 확인 완료'
       : kind === 'deadline' ? '반출 임박 · 카톡 확답 건 등록 확인 필요' : '긴급 · 카톡 확답 건 예약 등록 확인 필요',
     '고객: ' + clean(watch.customer),
     '반출: ' + displayTime(watch.pickup) + ' KST',
     '확인요청: ' + (watch.requestId || '미확인'),
     verified ? '거래번호: ' + watch.verifiedTradeId + ' · GAS와 헤이빌리 장비 일정 대조 완료'
-      : '확인 필요: ' + [operationStates[watch.status], reasons[watch.reason] || '등록 결과 미확인']
+      : cancelled ? '거래번호: ' + watch.cancelledTradeId + ' · GAS와 헤이빌리에서 후속 취소 확인'
+        : '확인 필요: ' + [operationStates[watch.status], reasons[watch.reason] || '등록 결과 미확인']
         .filter(Boolean).join(' · '),
-    ...(verified ? [] : [
+    ...(verified || cancelled ? [] : [
       Date.parse(watch.pickup) <= Date.parse(now) ? '약속한 반출 시각이 지났습니다. 현장 대응과 등록 상태를 확인해 주세요.'
         : '반출 준비 전에 등록 상태를 확인해 주세요.',
       'GAS와 헤이빌리에서 실제 반영을 확인할 때까지 추적합니다.'
@@ -88,7 +90,7 @@ export async function publishConfirmedBookings({ watches, env, outputDir, now, f
         await queuePricingOwnerNotice(directory, deadline);
       }
     }
-    if (watch.state === 'verified' || watch.shouldNotify === false) {
+    if (watch.state === 'verified' || watch.state === 'cancelled' || watch.shouldNotify === false) {
       for (const notice of [open, deadline]) {
         const file = path.join(directory, notice.key + '.json');
         if (!fs.existsSync(file)) continue;
@@ -98,8 +100,8 @@ export async function publishConfirmedBookings({ watches, env, outputDir, now, f
         fs.writeFileSync(temporary, JSON.stringify({ ...saved, state: 'cancelled' }), { mode: 0o600 });
         fs.renameSync(temporary, file);
       }
-      if (watch.state === 'verified' && deliverable?.state === 'sent') {
-        await queuePricingOwnerNotice(directory, bookingNotice(watch, owner, now, 'verified'));
+      if (['verified', 'cancelled'].includes(watch.state) && deliverable?.state === 'sent') {
+        await queuePricingOwnerNotice(directory, bookingNotice(watch, owner, now, watch.state));
       }
     }
   }
@@ -122,10 +124,10 @@ export async function publishConfirmedBookings({ watches, env, outputDir, now, f
     if (!row && watch.state === 'open') {
       const result = await store.upsertWorkItem(work);
       if (!result.row?.id || !active.has(result.row?.state)) throw Error('booking_follow_up_not_saved');
-    } else if (row && watch.state === 'verified' && active.has(row.state)) {
+    } else if (row && ['verified', 'cancelled'].includes(watch.state) && active.has(row.state)) {
       const resolved = await store.resolveWorkItem({ id: row.id, expectedVersion: row.version,
         resolution: { state: 'succeeded', resolutionKind: 'operation_readback',
-          evidence: { sheet: { id: watch.verifiedTradeId, timestamp: watch.verifiedAt, status: 'readback_confirmed' } },
+          evidence: { sheet: { id: watch.verifiedTradeId || watch.cancelledTradeId, timestamp: watch.verifiedAt, status: 'readback_confirmed' } },
           noticeText: 'The automated operation was confirmed by authoritative readback.' } });
       if (!resolved.applied || resolved.row.state !== 'resolved') throw Error('booking_follow_up_resolution_unverified');
     } else if (row && watch.state === 'open'

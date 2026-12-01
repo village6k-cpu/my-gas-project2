@@ -158,7 +158,7 @@ export async function trackConfirmed({ attempts, previous = [], trades, items, s
   const watches = new Map(previous.map(watch => [watch.key, watch]));
   for (const attempt of [...attempts].sort((a, b) => Date.parse(a.sourceAt) - Date.parse(b.sourceAt))) {
     const old = watches.get(attempt.key);
-    if (old?.operationId === attempt.operationId && old.verifiedTradeId) continue;
+    if (old?.operationId === attempt.operationId && (old.verifiedTradeId || old.cancelledTradeId)) continue;
     if (old?.operationId === attempt.operationId && old.status === attempt.status) {
       if (!old.phone && attempt.phone) Object.assign(old, { phone: attempt.phone, customer: attempt.customer });
       continue;
@@ -190,6 +190,19 @@ async function checkRegistration(watch, trades, items, search, now) {
       const ids = [...new Set(requests.map(row => tradeId(row[15])).filter(Boolean))];
       if (phones.length === 1) watch.phone ||= phones[0];
       if (ids.length === 1) watch.tradeId ||= ids[0];
+    }
+    const cancelled = trades.find(trade => trade.trade_id === watch.tradeId && trade.contract_status === '취소'
+      && sameTime(trade.checkout_at, watch.pickup) && sameTime(trade.return_at, watch.dropoff)
+      && Date.parse(trade.updated_at) >= Date.parse(watch.sourceAt));
+    if (cancelled) {
+      const contracts = await search('계약마스터', 'A', cancelled.trade_id);
+      if (contracts.filter(row => row[0] === cancelled.trade_id).length === 1
+          && contracts.some(row => row[0] === cancelled.trade_id && row[9] === '취소'
+            && phone(row[2]).length >= 10 && phone(row[2]) === phone(cancelled.customer_phone))) {
+        Object.assign(watch, { state: 'cancelled', cancelledTradeId: cancelled.trade_id, verifiedAt: now,
+          reason: null, shouldNotify: false });
+        return;
+      }
     }
     const knownTrade = (watch.tradeId && trades.some(trade => trade.trade_id === watch.tradeId
       && active(trade.contract_status))) || matchingTrades(watch, trades).length === 1;

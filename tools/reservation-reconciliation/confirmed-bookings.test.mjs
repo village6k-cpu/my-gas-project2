@@ -94,3 +94,14 @@ test('contact from the same operation enriches a retained watch despite prior jo
     phone: '', firstSeen: now, state: 'open' }], trades: [trade], items });
   assert.equal(verified.verifiedTradeId, trade.trade_id);
 });
+
+test('a newer cancellation closes only the exact trade after both ledgers agree', async () => {
+  const cancelled = { ...trade, contract_status: '취소', updated_at: '2026-11-28T14:00:00.000Z' };
+  const linked = { ...attempt, tradeId: trade.trade_id };
+  const reversed = async sheet => (await search(sheet)).map(row => sheet === '계약마스터'
+    ? row.map((value, index) => index === 9 ? '취소' : value) : row);
+  const [verified] = await check({ attempts: [linked], trades: [cancelled], search: reversed });
+  assert.equal(verified.state, 'cancelled');
+  const [unverified] = await check({ attempts: [linked], trades: [cancelled] });
+  assert.equal(unverified.state, 'open');
+});

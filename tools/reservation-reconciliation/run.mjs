@@ -76,8 +76,8 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
     // the general review card so a failed secondary write cannot suppress an urgent alert.
     atomic(path.join(outputDir, 'confirmed-bookings.json'), { checkedAt: now,
       cases: confirmedBookings.map(({ key, customer, pickup, dropoff, requestId, state, reason, status,
-        verifiedTradeId, verifiedAt, firstSeen }) => ({ key, customer, pickup, dropoff, requestId,
-        state, reason, status, verifiedTradeId, verifiedAt, firstSeen })) });
+        verifiedTradeId, cancelledTradeId, verifiedAt, firstSeen }) => ({ key, customer, pickup, dropoff, requestId,
+        state, reason, status, verifiedTradeId, cancelledTradeId, verifiedAt, firstSeen })) });
     atomic(stateFile, { ...previous, cacheVersion: 6, index, obligations, ingress, confirmedBookings });
     const confirmedPublication = publish ? await publishConfirmedBookings({ watches: confirmedBookings, env, outputDir, now, fetchImpl }) : null;
     const publication=publish?await publishReview({report:result,env,now,lastFingerprint:previous.publishedFingerprint,fetchImpl}):{status:'disabled',fingerprint:previous.publishedFingerprint};
