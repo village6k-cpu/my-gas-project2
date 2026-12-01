@@ -5,7 +5,6 @@ import { supabase } from "@/lib/supabase/client";
 import { ViewHeader } from "@/components/ViewHeader";
 import { Check, ChevronRight, History, Pencil, Refresh, Search } from "@/components/icons";
 import { EquipmentBlackbox } from "@/components/EquipmentBlackbox";
-import { InventoryAuditMvp } from "@/components/inventory-audit/InventoryAuditMvp";
 import { InventoryUnitMarks } from "@/components/inventory-audit/InventoryUnitMarks";
 import { normalizeStockName } from "@/lib/data/equipmentStock";
 import nameLinkQueueJson from "@/lib/data/nameLinkQueue.json";
@@ -799,8 +798,7 @@ export function InventoryView() {
       </header>
 
       <main className="flex-1 space-y-3.5 p-3 pb-24">
-        <InventoryUnitMarks catalog={activeRows.filter((row) => row.equipment_id !== SYS_EQUIPMENT_ID)} />
-        <InventoryAuditMvp onLockChange={handleAuditLockChange} />
+        <InventoryUnitMarks catalog={activeRows.filter((row) => row.equipment_id !== SYS_EQUIPMENT_ID)} onLegacyLockChange={handleAuditLockChange} />
 
         {phase === "loading" && <div className="py-16 text-center text-[14px] text-ink-faint">불러오는 중…</div>}
 
@@ -815,7 +813,7 @@ export function InventoryView() {
 
         {phase === "ready" && auditLock === "locked" && (
           <div className="rounded-xl bg-warn-bg px-3.5 py-3 text-[12.5px] font-semibold text-warn-fg ring-1 ring-warn-ring">
-            전체 실사 중에는 기존 재고 수량 수정 기능이 잠깁니다. 위 버튼으로 실사를 이어서 진행해 주세요.
+            이전 실사 기록에 원장 수정 잠금이 적용 중입니다. 오늘 확인한 장비는 위 재고 실사에서 기록할 수 있어요.
           </div>
         )}
 

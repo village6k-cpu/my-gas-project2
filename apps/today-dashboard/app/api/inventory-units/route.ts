@@ -3,15 +3,20 @@ import type { NextRequest } from "next/server";
 import { isUuid } from "@/lib/inventory-audit/staff";
 import { isInventoryOwner, requireInventoryUser } from "@/lib/server/inventoryAuditAuth";
 import { getInventoryAuditServiceClient } from "@/lib/server/inventoryAuditDb";
+import { loadGlobalInventoryAuditDraft } from "@/lib/server/inventoryAuditStaff";
 import { inventoryJsonResponse as json, inventoryUnauthorizedResponse } from "@/lib/server/inventoryAuditHttp";
 
 export const dynamic = "force-dynamic";
 
 const TABLE = "inventory_units";
+const CHECKS = "inventory_unit_audit_checks";
+const CHECK_FIELDS = "equipment_id,result,note,unit_numbers,checked_at";
 const BUCKET = "inventory-audit-evidence";
 const PAGE_SIZE = 300;
 const FIELDS = "unit_no,equipment_id,description,location,condition,manufacturer_serial,previous_mark,note,marked_at,photo_path,void_reason,revision";
 const CONDITIONS = ["unknown", "normal", "damaged", "repair"];
+
+type AuditCheckRow = { equipment_id: string; result: string; note: string; unit_numbers: number[]; checked_at: string };
 
 type UnitRow = {
   unit_no: number;
@@ -53,10 +58,11 @@ class UnitError extends Error {
 function failure(error: unknown) {
   if (error instanceof UnitError) return json({ error: error.message }, error.status);
   const code = (error as { code?: string } | null)?.code;
+  if (code === "40001") return json({ error: "실사 기록이 변경되었습니다. 새로고침 후 다시 확인해 주세요." }, 409);
   if (code === "23505") return json({ error: "이미 등록된 기존 번호 또는 같은 품목의 제조사 시리얼입니다. 실물 목록에서 번호를 검색해 주세요." }, 409);
   if (code === "22023" || code === "23503") return json({ error: "품목 또는 입력값을 다시 확인해 주세요." }, 400);
   if (code === "42501") return json({ error: "이 요청을 처리할 권한이 없습니다." }, 403);
-  return json({ error: "실물 주기 기록을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요." }, 503);
+  return json({ error: "재고 실사 기록을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요." }, 503);
 }
 
 function unsigned(value: unknown, minimum = 1) {
@@ -104,6 +110,23 @@ export async function GET(req: NextRequest) {
   if (!user) return inventoryUnauthorizedResponse();
   try {
     const db = getInventoryAuditServiceClient();
+    const view = req.nextUrl.searchParams.get("view");
+    if (view === "legacy") {
+      const [draft, history] = await Promise.all([
+        loadGlobalInventoryAuditDraft(db),
+        isInventoryOwner(user)
+          ? db.from("inventory_audit_sessions").select("id,started_at").eq("mode", "full_shop")
+            .order("started_at", { ascending: false }).limit(20)
+          : null,
+      ]);
+      if (history?.error) throw history.error;
+      return json({ locked: Boolean(draft), history: history?.data ?? [] });
+    }
+    if (view === "checks") {
+      const { data, error } = await db.from(CHECKS).select(CHECK_FIELDS).order("equipment_id").limit(1000);
+      if (error) throw error;
+      return json({ checks: data });
+    }
     const photo = req.nextUrl.searchParams.get("photo");
     if (photo !== null) {
       const { data, error } = await db.from(TABLE).select("photo_path").eq("unit_no", unsigned(photo)).maybeSingle();
@@ -154,6 +177,24 @@ export async function PATCH(req: NextRequest) {
   if (!user) return inventoryUnauthorizedResponse();
   try {
     const body = await readBody(req);
+    if (body.action === "audit-check") {
+      const equipmentId = field(body.equipmentId, "품목", 80, true);
+      const result = field(body.result, "확인 결과", 20, true);
+      const note = field(body.note, "확인 근거", 400);
+      if (!Array.isArray(body.unitNumbers) || body.unitNumbers.length > 10000) throw new UnitError("품목별 실사 수량을 다시 불러와 주세요.");
+      const unitNumbers = body.unitNumbers.map((number) => unsigned(number));
+      if (result === "not_found" && unitNumbers.length) throw new UnitError("이미 기록한 실물이 있습니다. 수량 차이는 위치·수량 확인 필요로 남겨 주세요.");
+      if ((result !== "checked" || unitNumbers.length === 0) && !note) throw new UnitError("확인한 위치 또는 반납 예정 등 확인 근거를 적어 주세요.");
+      if (body.previousCheckedAt !== null && (typeof body.previousCheckedAt !== "string" || !Number.isFinite(Date.parse(body.previousCheckedAt)))) throw new UnitError("품목별 결과를 다시 불러와 주세요.");
+      const { data, error } = await getInventoryAuditServiceClient().rpc("record_inventory_unit_audit_check", {
+        p_actor: user.id, p_equipment_id: equipmentId, p_result: result, p_note: note,
+        p_unit_numbers: unitNumbers, p_previous_checked_at: body.previousCheckedAt,
+      }).single().overrideTypes<AuditCheckRow>();
+      if (error) throw error;
+      if (!data) throw new UnitError("실사 결과 저장을 확인하지 못했습니다.", 503);
+      const { equipment_id, result: savedResult, note: savedNote, unit_numbers, checked_at } = data;
+      return json({ check: { equipment_id, result: savedResult, note: savedNote, unit_numbers, checked_at } });
+    }
     const unitNo = unsigned(body.unitNo);
     const revision = unsigned(body.revision);
     const db = getInventoryAuditServiceClient();

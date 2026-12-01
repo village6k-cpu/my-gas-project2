@@ -14,6 +14,7 @@ type Props = {
   sessionId: string;
   onClose(): void;
   onChanged(): Promise<void> | void;
+  readOnly?: boolean;
 };
 
 type FinalCountDraft = {
@@ -38,7 +39,7 @@ const CLASS_LABEL: Record<InventoryAuditReviewItem["classification"], string> = 
   ambiguous_rental: "대여 확인 필요",
 };
 
-export function InventoryAuditReview({ sessionId, onClose, onChanged }: Props) {
+export function InventoryAuditReview({ sessionId, onClose, onChanged, readOnly = false }: Props) {
   const [review, setReview] = useState<Review | null>(null);
   const [actions, setActions] = useState<Record<string, InventoryAuditReviewDecision>>({});
   const [finalCounts, setFinalCounts] = useState<Record<string, FinalCountDraft>>({});
@@ -112,11 +113,11 @@ export function InventoryAuditReview({ sessionId, onClose, onChanged }: Props) {
       (review?.items ?? []).filter(
         (item) =>
           showAll ||
-          (isDraft
+          (readOnly ? item.physicalTotal !== null : isDraft
             ? item.physicalTotal !== null && !item.checkpointApprovedAt
             : item.classification !== "match"),
       ),
-    [isDraft, review?.items, showAll],
+    [isDraft, readOnly, review?.items, showAll],
   );
   const hasRecount = Object.values(actions).includes("recount");
 
@@ -286,8 +287,8 @@ export function InventoryAuditReview({ sessionId, onClose, onChanged }: Props) {
     <div className="fixed inset-0 z-[110] flex flex-col bg-paper">
       <header className="safe-top flex items-center justify-between border-b border-line bg-white px-3 py-3">
         <div>
-          <div className="text-[15px] font-bold text-ink">{isDraft ? "현재 저장분 사장님 검토" : "전체 실사 사장님 검토"}</div>
-          <div className="text-[11.5px] text-ink-mute">{isDraft ? "확정한 장비만 원장에 반영되고, 나머지는 다음 직원이 이어서 셉니다." : "직원 입력은 승인 전까지 원장을 바꾸지 않습니다."}</div>
+          <div className="text-[15px] font-bold text-ink">{readOnly ? "이전 재고 실사 기록" : isDraft ? "현재 저장분 사장님 검토" : "전체 실사 사장님 검토"}</div>
+          <div className="text-[11.5px] text-ink-mute">{readOnly ? "당시 기록한 실물 수량과 보관 위치를 확인할 수 있어요." : isDraft ? "확정한 장비만 원장에 반영되고, 나머지는 다음 직원이 이어서 셉니다." : "직원 입력은 승인 전까지 원장을 바꾸지 않습니다."}</div>
         </div>
         <button disabled={saving} onClick={onClose} className="tap rounded-lg px-3 py-2 text-[12px] font-bold ring-1 ring-line disabled:opacity-50">닫기</button>
       </header>
@@ -308,7 +309,7 @@ export function InventoryAuditReview({ sessionId, onClose, onChanged }: Props) {
               <Summary label={isDraft ? "사장님 확정" : "판정 저장"} value={isDraft ? review.summary.checkpointApproved : review.summary.savedDecisionCount} />
             </section>
 
-            {unresolvedGroups.length > 0 && (
+            {!readOnly && unresolvedGroups.length > 0 && (
               <section className="mt-4 rounded-xl bg-white p-3 ring-1 ring-warn-fg/30">
                 <div className="text-[14px] font-bold text-ink">1. 대여명 불일치 · {unresolvedGroups.length}묶음</div>
                 <div className="mt-1 text-[11.5px] text-ink-mute">같은 이름으로 반복된 대여 건을 한 번만 판정합니다. 실제 장비는 원장 장비에 연결하고, 구성품 묶음·메모는 재고 아님으로 처리해 주세요.</div>
@@ -336,14 +337,14 @@ export function InventoryAuditReview({ sessionId, onClose, onChanged }: Props) {
             )}
 
             {review.summary.temporaryObservationCount > 0 && (
-              <div className="mt-4 rounded-lg bg-attention-bg p-3 text-[12px] font-semibold text-attention-fg">목록 외·식별 불확실 장비 {review.summary.temporaryObservationCount}건은 별도 장비 등록 판정이 필요해 아직 승인할 수 없습니다.</div>
+              <div className="mt-4 rounded-lg bg-attention-bg p-3 text-[12px] font-semibold text-attention-fg">목록 외·식별 불확실 장비 {review.summary.temporaryObservationCount}건</div>
             )}
 
             <section className="mt-4">
               <div className="flex items-center justify-between">
                 <div>
-                  <div className="text-[14px] font-bold text-ink">2. 장비별 판정</div>
-                  <div className="text-[11.5px] text-ink-mute">{isDraft ? "현재 계수가 끝난 장비만 표시합니다. 재실사는 다음 직원에게 남습니다." : "차이·문제·미계수 항목을 먼저 표시합니다."}</div>
+                  <div className="text-[14px] font-bold text-ink">{readOnly ? "당시 장비별 기록" : "2. 장비별 판정"}</div>
+                  <div className="text-[11.5px] text-ink-mute">{readOnly ? "실물이 확인된 품목을 먼저 표시합니다." : isDraft ? "현재 계수가 끝난 장비만 표시합니다. 재실사는 다음 직원에게 남습니다." : "차이·문제·미계수 항목을 먼저 표시합니다."}</div>
                 </div>
                 <button onClick={() => setShowAll((value) => !value)} className="tap rounded-lg bg-white px-3 py-2 text-[11.5px] font-bold ring-1 ring-line">{showAll ? "문제만 보기" : "전체 보기"}</button>
               </div>
@@ -353,6 +354,7 @@ export function InventoryAuditReview({ sessionId, onClose, onChanged }: Props) {
                     key={item.equipmentId}
                     item={item}
                     isDraft={isDraft}
+                    readOnly={readOnly}
                     decision={actions[item.equipmentId] ?? item.defaultDecision}
                     counts={finalCounts[item.equipmentId] ?? { finalStockTotal: "", finalStockMaintenance: "0" }}
                     onDecision={(decision) => {
@@ -371,15 +373,15 @@ export function InventoryAuditReview({ sessionId, onClose, onChanged }: Props) {
               </div>
             </section>
 
-            <label className="mt-4 flex gap-2 rounded-lg bg-white p-3 text-[12px] font-semibold text-ink-soft ring-1 ring-line">
+            {!readOnly && <label className="mt-4 flex gap-2 rounded-lg bg-white p-3 text-[12px] font-semibold text-ink-soft ring-1 ring-line">
               <input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} />
               {isDraft ? "현재 완료된 장비와 선택한 판정을 확인했습니다." : "수량 차이·상태 문제·미계수 항목과 선택한 판정을 확인했습니다."}
-            </label>
+            </label>}
           </>
         )}
       </main>
 
-      {review && (
+      {review && !readOnly && (
         <div className="safe-bottom fixed inset-x-0 bottom-0 border-t border-line bg-white p-3 shadow-card">
           {isDraft ? (
             <button disabled={saving || !review.summary.canCheckpoint || !confirmed} onClick={() => void checkpoint()} className="tap w-full rounded-lg bg-brand-600 px-4 py-3 text-[14px] font-bold text-white disabled:opacity-40">{saving ? "처리 중…" : `현재 완료분 ${review.summary.checkpointReady}개 확정`}</button>
@@ -403,7 +405,7 @@ function Summary({ label, value, warn = false }: { label: string; value: number;
   return <div className={`rounded-lg p-2.5 text-center ring-1 ${warn ? "bg-warn-bg text-warn-fg ring-warn-fg/20" : "bg-white text-ink ring-line"}`}><div className="text-[10.5px] font-semibold opacity-75">{label}</div><div className="mt-0.5 text-[17px] font-bold tabular-nums">{value}</div></div>;
 }
 
-function ReviewItemCard({ item, isDraft, decision, counts, onDecision, onCountsChange }: { item: InventoryAuditReviewItem; isDraft: boolean; decision: InventoryAuditReviewDecision; counts: FinalCountDraft; onDecision(value: InventoryAuditReviewDecision): void; onCountsChange(value: FinalCountDraft): void }) {
+function ReviewItemCard({ item, isDraft, readOnly, decision, counts, onDecision, onCountsChange }: { item: InventoryAuditReviewItem; isDraft: boolean; readOnly: boolean; decision: InventoryAuditReviewDecision; counts: FinalCountDraft; onDecision(value: InventoryAuditReviewDecision): void; onCountsChange(value: FinalCountDraft): void }) {
   const locked = item.checkpointApprovedAt !== null;
   const unavailable = locked || (isDraft && item.physicalTotal === null);
   const countDisabled = unavailable || decision !== "apply_audit";
@@ -419,7 +421,7 @@ function ReviewItemCard({ item, isDraft, decision, counts, onDecision, onCountsC
         <Metric label="대여중" value={item.matchedActiveRentalQty + item.resolvedOffsiteQty} />
         <Metric label="실사합계" value={item.candidateTotal} />
       </div>
-      <div className="mt-2 rounded-lg bg-brand-50 p-2.5 ring-1 ring-brand-200">
+      {!readOnly && <div className="mt-2 rounded-lg bg-brand-50 p-2.5 ring-1 ring-brand-200">
         <div className="mb-2 text-[11px] font-bold text-brand-700">사장님 최종 확정 수량</div>
         <div className="grid grid-cols-2 gap-2">
           <label className="text-[10.5px] font-semibold text-ink-soft">
@@ -450,13 +452,13 @@ function ReviewItemCard({ item, isDraft, decision, counts, onDecision, onCountsC
           </label>
         </div>
         <div className="mt-1.5 text-[10px] text-brand-700">`실사 적용` 선택 시 이 숫자가 기준재고에 반영됩니다.</div>
-      </div>
+      </div>}
       {item.finalOpenIssues.length > 0 && <div className="mt-2 rounded-lg bg-attention-bg px-2.5 py-2 text-[11px] font-semibold text-attention-fg">{item.finalOpenIssues.map((issue) => issue.label).join(" · ")}</div>}
-      <div className="mt-2 grid grid-cols-3 gap-1.5">
+      {!readOnly && <div className="mt-2 grid grid-cols-3 gap-1.5">
         {(["apply_audit", "keep_ledger", "recount"] as const).map((value) => (
           <button disabled={unavailable} key={value} onClick={() => onDecision(value)} className={`tap rounded-lg px-2 py-2 text-[11px] font-bold ring-1 disabled:opacity-40 ${decision === value ? "bg-brand-50 text-brand-700 ring-brand-200" : "bg-white text-ink-mute ring-line"}`}>{{ apply_audit: "실사 적용", keep_ledger: "기존 원장 유지", recount: isDraft ? "다음 근무자 재확인" : "재실사" }[value]}</button>
         ))}
-      </div>
+      </div>}
     </div>
   );
 }

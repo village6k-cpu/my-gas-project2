@@ -2,15 +2,25 @@
 
 import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { authFetch } from "@/lib/data/authFetch";
+import { InventoryAuditReview } from "@/components/inventory-audit/InventoryAuditReview";
+import { countAuditUnits, currentAuditCheck, type AuditCondition } from "@/lib/inventory-audit/unitCounts";
 import { compressInventoryAuditEvidence } from "@/lib/inventory-audit/compressEvidence";
 
 type CatalogItem = { equipment_id: string; name: string; aliases: string[]; category: string | null; stock_total: number | null };
-type Details = { equipmentId: string | null; description: string; location: string; condition: string; serial: string; previousMark: string; note: string };
+type Details = { equipmentId: string | null; description: string; location: string; condition: AuditCondition; serial: string; previousMark: string; note: string };
 type Unit = Details & { unitNo: number; code: string; markedAt: string | null; hasPhoto: boolean; voidReason: string; revision: number };
 type Filter = "all" | "pending" | "review" | "reconcile";
+type LegacySession = { id: string; started_at: string };
+type AuditCheck = { equipment_id: string; result: CheckResult; note: string; unit_numbers: number[]; checked_at: string };
+type CheckResult = "checked" | "rented" | "offsite" | "not_found" | "uncertain";
 
-const CONDITIONS: Record<string, string> = { unknown: "상태 미확인", normal: "정상 확인", damaged: "파손·격리", repair: "정비 중" };
-const FILTERS: Record<Filter, string> = { all: "실물 목록", pending: "부착 대기", review: "확인 필요", reconcile: "품목별 대조" };
+const CHECK_RESULTS: Record<CheckResult, string> = {
+  checked: "현장 확인 완료", rented: "반납 확인 대기", offsite: "외부 수리·보관", not_found: "보관 위치 확인 · 실물 없음", uncertain: "위치·수량 확인 필요",
+};
+const NO_NUMBERS: number[] = [];
+
+const CONDITIONS: Record<AuditCondition, string> = { unknown: "상태 미확인", normal: "정상 확인", damaged: "파손·격리", repair: "정비 중" };
+const FILTERS: Record<Filter, string> = { all: "실사 기록", pending: "부착 대기", review: "확인 필요", reconcile: "품목별 실사 결과" };
 const EMPTY: Details = { equipmentId: null, description: "", location: "", condition: "unknown", serial: "", previousMark: "", note: "" };
 const INPUT = "mt-1 w-full rounded-lg bg-white px-3 py-2.5 text-sm text-ink ring-1 ring-line";
 const BUTTON = "tap rounded-lg bg-white px-3 py-2.5 text-xs font-bold text-brand-700 ring-1 ring-brand-200 disabled:opacity-40";
@@ -36,6 +46,10 @@ function exportUnits(units: Unit[]) {
   for (const unit of units) {
     rows.push([unit.code, unit.equipmentId ?? "", unit.description, unit.location, CONDITIONS[unit.condition], unit.serial, unit.previousMark, unit.markedAt ?? "", unit.note, unit.hasPhoto ? "있음" : "", unit.voidReason]);
   }
+  downloadCsv(rows, "빌리지-실사-실물별.csv");
+}
+
+function downloadCsv(rows: string[][], filename: string) {
   const text = rows.map((row) => row.map((value) => {
     const safe = /^\s*[=+\-@]/.test(value) ? "'" + value : value;
     return '"' + safe.replaceAll('"', '""') + '"';
@@ -43,25 +57,55 @@ function exportUnits(units: Unit[]) {
   const url = URL.createObjectURL(new Blob(["\uFEFF", text], { type: "text/csv;charset=utf-8" }));
   const anchor = document.createElement("a");
   anchor.href = url;
-  anchor.download = "빌리지-실물-주기.csv";
+  anchor.download = filename;
   anchor.click();
   window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
 }
 
-export function InventoryUnitMarks({ catalog }: { catalog: CatalogItem[] }) {
+export function InventoryUnitMarks({ catalog, onLegacyLockChange }: { catalog: CatalogItem[]; onLegacyLockChange(locked: boolean): void }) {
   const [open, setOpen] = useState(false);
+  const [history, setHistory] = useState<LegacySession[]>([]);
+  const [priorId, setPriorId] = useState<string | null>(null);
+
+  const loadHistory = useCallback(async () => {
+    try {
+      const data = await request("?view=legacy");
+      onLegacyLockChange(data.locked);
+      setHistory(data.history);
+    } catch {
+      // 원장 쓰기 권한은 기존 서버 정책에서도 확인한다.
+    }
+  }, [onLegacyLockChange]);
+
+  useEffect(() => { void loadHistory(); }, [loadHistory]);
+
   return (
     <section className="rounded-xl bg-white p-3.5 shadow-card ring-1 ring-brand-200">
-      <h2 className="text-sm font-bold text-ink">실물 주기 · 번호 부착</h2>
-      <p className="mt-1 text-xs text-ink-mute">케이블 한 줄부터 카메라까지, 실물마다 번호를 발급하고 부착 여부를 확인합니다.</p>
-      <button className={PRIMARY + " mt-2 w-full"} onClick={() => setOpen(true)}>실물 주기 열기</button>
+      <h2 className="text-sm font-bold text-ink">재고 실사 · 번호 부착</h2>
+      <p className="mt-1 text-xs text-ink-mute">실물마다 한 번 기록하면 수량과 부착 상태가 함께 집계됩니다.</p>
+      <button className={PRIMARY + " mt-2 w-full"} onClick={() => { void loadHistory(); setOpen(true); }}>재고 실사 시작</button>
+      {history.length > 0 && (
+        <details className="mt-3 border-t border-line pt-2 text-xs text-ink-mute">
+          <summary className="cursor-pointer font-semibold">이전 실사 기록</summary>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {history.map((session) => (
+              <button key={session.id} type="button" className={BUTTON} onClick={() => setPriorId(session.id)}>
+                {new Date(session.started_at).toLocaleDateString("ko-KR", { timeZone: "Asia/Seoul" })} 기록 보기
+              </button>
+            ))}
+          </div>
+        </details>
+      )}
       {open && <UnitWorkspace catalog={catalog} close={() => setOpen(false)} />}
+      {priorId && <InventoryAuditReview sessionId={priorId} readOnly onClose={() => setPriorId(null)} onChanged={loadHistory} />}
     </section>
   );
 }
 
 function UnitWorkspace({ catalog, close }: { catalog: CatalogItem[]; close(): void }) {
   const [units, setUnits] = useState<Unit[]>([]);
+  const [checks, setChecks] = useState<Record<string, AuditCheck>>({});
+  const [checkDraft, setCheckDraft] = useState<{ equipmentId: string; result: CheckResult; note: string } | null>(null);
   const [owner, setOwner] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -89,13 +133,16 @@ function UnitWorkspace({ catalog, close }: { catalog: CatalogItem[]; close(): vo
     setError("");
     try {
       const rows: Unit[] = [];
-      let before: number | null = null;
-      do {
-        const page = await request(before ? "?before=" + before : "");
+      const [firstPage, checkWorkspace] = await Promise.all([request(), request("?view=checks")]);
+      setOwner(firstPage.owner);
+      rows.push(...firstPage.units);
+      let before: number | null = firstPage.next;
+      while (before) {
+        const page = await request("?before=" + before);
         rows.push(...page.units);
-        setOwner(page.owner);
         before = page.next;
-      } while (before);
+      }
+      setChecks(Object.fromEntries((checkWorkspace.checks as AuditCheck[]).map((check) => [check.equipment_id, check])));
       setUnits(rows);
     } catch (cause) {
       setLoadFailed(true);
@@ -104,21 +151,9 @@ function UnitWorkspace({ catalog, close }: { catalog: CatalogItem[]; close(): vo
   }, []);
   useEffect(() => { void load(); }, [load]);
 
-  const active = useMemo(() => units.filter((unit) => !unit.voidReason), [units]);
-  const byItem = useMemo(() => {
-    const counts = new Map<string, { found: number; marked: number }>();
-    for (const unit of active) {
-      if (!unit.equipmentId) continue;
-      const count = counts.get(unit.equipmentId) ?? { found: 0, marked: 0 };
-      count.found++;
-      if (unit.markedAt) count.marked++;
-      counts.set(unit.equipmentId, count);
-    }
-    return counts;
-  }, [active]);
-  const marked = active.filter((unit) => unit.markedAt).length;
-  const pending = active.length - marked;
-  const review = active.filter(needsReview).length;
+  const { byEquipment: byItem, found, marked, unassigned } = useMemo(() => countAuditUnits(units), [units]);
+  const pending = found - marked;
+  const review = units.filter((unit) => !unit.voidReason && needsReview(unit)).length;
   const needle = search.trim().toLowerCase();
   const displayed = units.filter((unit) => {
     if (filter === "pending" && (unit.markedAt || unit.voidReason)) return false;
@@ -130,14 +165,14 @@ function UnitWorkspace({ catalog, close }: { catalog: CatalogItem[]; close(): vo
   const reconciliationItems = catalog.filter((item) => matchesItem(item, needle));
   const canBatch = draft && !editing && draft.equipmentId && !draft.serial.trim() && !draft.previousMark.trim() && draft.condition !== "damaged";
 
-  function openDraft(unit?: Unit) {
+  function openDraft(unit?: Unit, item?: CatalogItem) {
     setError("");
     setNotice("");
     setItemSearch("");
     setEditing(unit ?? null);
     setQuantity("1");
     setRequestId(crypto.randomUUID());
-    setDraft(unit ?? { ...EMPTY, location: lastLocation });
+    setDraft(unit ?? { ...EMPTY, location: lastLocation, equipmentId: item?.equipment_id ?? null, description: item?.name ?? "" });
   }
 
   function merge(changed: Unit[]) {
@@ -175,7 +210,7 @@ function UnitWorkspace({ catalog, close }: { catalog: CatalogItem[]; close(): vo
         setVerifiedCode(false);
         setVoidReason("");
         setPhotoUrl("");
-        setNotice("발급 완료. 실물에 해당 번호를 붙이고 부착을 확인해 주세요.");
+        setNotice("실사에 " + issued.length + "개를 기록했습니다. 실물에 발급한 번호를 붙이고 부착을 확인해 주세요.");
       }
       setDraft(null);
     });
@@ -193,6 +228,39 @@ function UnitWorkspace({ catalog, close }: { catalog: CatalogItem[]; close(): vo
     });
   }
 
+  async function saveCheck(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!checkDraft) return;
+    const { equipmentId, result, note } = checkDraft;
+    await perform(async () => {
+      const saved = await request("", jsonRequest("PATCH", {
+        equipmentId, result, note, action: "audit-check",
+        unitNumbers: byItem.get(equipmentId)?.unitNumbers ?? NO_NUMBERS,
+        previousCheckedAt: checks[equipmentId]?.checked_at ?? null,
+      }));
+      setChecks((previous) => ({ ...previous, [equipmentId]: saved.check }));
+      setCheckDraft(null);
+      setNotice("품목별 실사 결과를 저장했습니다.");
+    });
+  }
+
+  function exportResults() {
+    const rows = [["품목 ID", "품목명", "원장", "실사 수량", "부착 완료", "정상", "정비 중", "파손", "상태 미확인", "확인 결과", "확인 근거", "위치"]];
+    for (const item of catalog) {
+      const counts = byItem.get(item.equipment_id);
+      const check = checks[item.equipment_id];
+      const current = check && currentAuditCheck(check, counts?.unitNumbers ?? NO_NUMBERS);
+      rows.push([
+        item.equipment_id, item.name, String(item.stock_total ?? ""), String(counts?.found ?? (current && ["checked", "not_found"].includes(check.result) ? 0 : "")),
+        String(counts?.marked ?? 0), String(counts?.conditions.normal ?? 0), String(counts?.conditions.repair ?? 0),
+        String(counts?.conditions.damaged ?? 0), String(counts?.conditions.unknown ?? 0),
+        current ? CHECK_RESULTS[check.result] : check ? "기록 변경 · 재대조" : counts ? "실물 기록 있음" : "미확인",
+        check?.note ?? "", counts ? [...counts.locations].join(" / ") : "",
+      ]);
+    }
+    downloadCsv(rows, "빌리지-실사-품목별.csv");
+  }
+
   function toggle(unit: Unit) {
     setExpanded(expanded === unit.unitNo ? null : unit.unitNo);
     setVerifiedCode(false);
@@ -202,9 +270,9 @@ function UnitWorkspace({ catalog, close }: { catalog: CatalogItem[]; close(): vo
   }
 
   return (
-    <div role="dialog" aria-modal="true" aria-label="실물 주기" className="fixed inset-0 z-[100] flex flex-col bg-paper">
+    <div role="dialog" aria-modal="true" aria-label="재고 실사" className="fixed inset-0 z-[100] flex flex-col bg-paper">
       <header className="safe-top flex items-center justify-between gap-3 border-b border-line bg-white px-4 py-3">
-        <div><h2 className="text-base font-bold">실물 주기 · 번호 부착</h2><p className="text-xs text-ink-mute">발급 {active.length} · 붙임 {marked} · 대기 {pending} · 확인 필요 {review}</p></div>
+        <div><h2 className="text-base font-bold">재고 실사 · 번호 부착</h2><p className="text-xs text-ink-mute">실사 {found}개 · 부착 {marked}개 · 대기 {pending}개 · 확인 필요 {review}개</p></div>
         <button disabled={saving} onClick={close} className={BUTTON}>닫기</button>
       </header>
       <div className="flex-1 overflow-y-auto">
@@ -215,8 +283,8 @@ function UnitWorkspace({ catalog, close }: { catalog: CatalogItem[]; close(): vo
               <li>선반 한 칸이나 케이스 하나부터 시작해요. 위치를 A-01처럼 적고 가방, 캡, 어댑터, 케이블도 하나씩 꺼내요.</li>
               <li>장비에 적힌 모델명을 찾으세요. 케이블 양쪽 단자와 길이를 기록해요. 모르겠으면 품목 연결을 비우고 외형을 적은 뒤 사진을 추가해요.</li>
               <li>기존 번호가 보이면 먼저 검색해요. 같은 실물이 있으면 그 기록만 열어요. 제조사 시리얼과 빌리지 번호는 입력칸이 따로 있어요.</li>
-              <li>번호를 발급받은 뒤 케이블은 끝 가까운 피복에, 장비는 평평한 면에 붙여요. 단자·통풍구·조작부·제조사 표시는 가리지 않아요.</li>
-              <li>붙인 번호를 화면과 대조해 부착을 확인하고 제자리에 돌려놓아요. 대여 중인 장비는 반납될 때 확인해요.</li>
+              <li>실물 확인을 저장하면 실사 수량에 포함돼요. 새 번호를 발급받은 뒤 케이블은 끝 가까운 피복에, 장비는 평평한 면에 붙여요. 단자·통풍구·조작부·제조사 표시는 가리지 않아요.</li>
+              <li>붙인 번호를 화면과 대조해 부착을 확인하고 제자리에 돌려놓아요. 선반에 없는 장비는 품목별 실사 결과에 확인한 위치나 반납 근거를 남겨요.</li>
             </ol>
           </details>
           {error && <p role="alert" className="rounded-lg bg-attention-bg p-3 text-sm font-semibold text-attention-fg">{error}</p>}
@@ -224,7 +292,7 @@ function UnitWorkspace({ catalog, close }: { catalog: CatalogItem[]; close(): vo
           {loadFailed && <button className={BUTTON} disabled={saving || loading} onClick={() => void load()}>목록 다시 불러오기</button>}
           {draft ? (
             <form onSubmit={save} className="space-y-3 rounded-xl bg-white p-4 ring-1 ring-line">
-              <h3 className="text-sm font-bold">{editing ? editing.code + " 기록 수정" : "새 실물 기록"}</h3>
+              <h3 className="text-sm font-bold">{editing ? editing.code + " 실사 기록 수정" : "실물 확인 · 등록"}</h3>
               <Field name="재고 품목 찾기"><input className={INPUT} value={itemSearch} onChange={(e) => setItemSearch(e.target.value)} placeholder="예: FX6, HDMI, CAM-001" /></Field>
               {draft.equipmentId && (
                 <div className="flex items-center justify-between gap-2 rounded-lg bg-brand-50 px-3 py-2 text-xs font-semibold text-brand-700">
@@ -246,7 +314,7 @@ function UnitWorkspace({ catalog, close }: { catalog: CatalogItem[]; close(): vo
               <Field name="실물 이름 또는 외형"><input className={INPUT} required maxLength={160} value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} placeholder="예: HDMI 양쪽 같은 모양 · 검정 · 2m" /></Field>
               <div className="grid gap-3 sm:grid-cols-2">
                 <Field name="현재 위치"><input className={INPUT} required maxLength={100} value={draft.location} onChange={(e) => setDraft({ ...draft, location: e.target.value })} placeholder="예: A-01 / 검은 케이스" /></Field>
-                <Field name="실물 상태"><select className={INPUT} value={draft.condition} onChange={(e) => setDraft({ ...draft, condition: e.target.value })}>{Object.entries(CONDITIONS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></Field>
+                <Field name="실물 상태"><select className={INPUT} value={draft.condition} onChange={(e) => setDraft({ ...draft, condition: e.target.value as AuditCondition })}>{Object.entries(CONDITIONS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></Field>
                 <Field name="제조사 시리얼 · 있으면"><input className={INPUT} maxLength={100} autoCapitalize="characters" value={draft.serial} onChange={(e) => setDraft({ ...draft, serial: e.target.value })} /></Field>
                 <Field name="기존 빌리지 번호 · 있으면"><input className={INPUT} maxLength={80} autoCapitalize="characters" value={draft.previousMark} onChange={(e) => setDraft({ ...draft, previousMark: e.target.value })} /></Field>
               </div>
@@ -255,7 +323,7 @@ function UnitWorkspace({ catalog, close }: { catalog: CatalogItem[]; close(): vo
                 <Field name="같은 품목·같은 상태로 발급할 수량 (최대 25개)"><input className={INPUT} type="number" min={1} max={25} required value={quantity} onChange={(e) => setQuantity(e.target.value)} /></Field>
               )}
               <div className="flex gap-2">
-                <button type="submit" disabled={saving} className={PRIMARY}>{saving ? "저장 중…" : editing ? "수정 저장" : "붙일 번호 발급"}</button>
+                <button type="submit" disabled={saving} className={PRIMARY}>{saving ? "저장 중…" : editing ? "수정 저장" : "실사 저장 · 번호 발급"}</button>
                 <button type="button" disabled={saving} className={BUTTON} onClick={() => { setDraft(null); setError(""); }}>목록으로</button>
               </div>
             </form>
@@ -263,9 +331,9 @@ function UnitWorkspace({ catalog, close }: { catalog: CatalogItem[]; close(): vo
             <>
               {newCodes.length > 0 && <div className="rounded-xl bg-brand-50 p-3 text-sm ring-1 ring-brand-200"><b>방금 발급한 번호</b><p className="mt-1 font-mono text-xs leading-loose">{newCodes.join(" · ")}</p><button className={BUTTON + " mt-1"} disabled={saving} onClick={() => void perform(async () => { await navigator.clipboard.writeText(newCodes.join("\n")); setNotice("번호를 줄마다 복사했습니다."); })}>라벨용 번호 복사</button></div>}
               <div className="flex flex-wrap gap-2">
-                <button disabled={loading || loadFailed || saving} className={PRIMARY} onClick={() => openDraft()}>＋ 새 실물 기록</button>
+                <button disabled={loading || loadFailed || saving} className={PRIMARY} onClick={() => openDraft()}>＋ 실물 확인 · 등록</button>
                 <button disabled={loading || saving} className={BUTTON} onClick={() => void load()}>새로고침</button>
-                <button disabled={loading || loadFailed || units.length === 0} className={BUTTON} onClick={() => exportUnits(units)}>전체 기록 CSV</button>
+                <button disabled={loading || loadFailed || units.length === 0} className={BUTTON} onClick={() => exportUnits(units)}>실물별 CSV</button>
               </div>
               <input aria-label="실물·품목 검색" className={INPUT} value={search} placeholder="빌리지 번호, 모델명, 위치, 시리얼 검색" onChange={(e) => { setSearch(e.target.value); setVisibleLimit(50); }} />
               <div className="flex flex-wrap gap-2">{(Object.keys(FILTERS) as Filter[]).map((key) => (
@@ -273,16 +341,45 @@ function UnitWorkspace({ catalog, close }: { catalog: CatalogItem[]; close(): vo
               ))}</div>
               {loading && <p className="text-xs text-ink-mute">서버 저장 기록을 불러오는 중…</p>}
               {!loading && !loadFailed && filter === "reconcile" && <div className="space-y-2">
-                <p className="rounded-lg bg-white p-3 text-xs leading-relaxed text-ink-soft ring-1 ring-line">원장 수량과 등록한 실물을 비교해요. 차이가 나면 반출 중·외부 수리·아직 확인하지 못한 위치를 확인하세요. 원장 수량은 기존 전체 실사에서 승인합니다.</p>
-                {reconciliationItems.slice(0, visibleLimit).map((item) => (
-                  <div key={item.equipment_id} className="flex justify-between gap-2 rounded-lg bg-white p-3 text-xs ring-1 ring-line">
-                    <span className="font-bold">{item.name}<span className="ml-1 font-normal text-ink-mute">{item.equipment_id}</span></span>
-                    <span className="shrink-0">원장 {item.stock_total ?? "미기록"} · 발견 {byItem.get(item.equipment_id)?.found ?? 0} · 붙임 {byItem.get(item.equipment_id)?.marked ?? 0}</span>
-                  </div>
-                ))}
+                <p className="rounded-lg bg-white p-3 text-xs leading-relaxed text-ink-soft ring-1 ring-line">실물 확인·등록에서 저장한 기록이 여기에 자동으로 합산됩니다. 반납 대기, 외부 수리, 빈 보관 위치를 확인한 결과도 품목별로 남길 수 있어요.{unassigned > 0 && " · 품목 확인 중 " + unassigned + "개"}</p>
+                <button className={BUTTON} onClick={exportResults}>품목별 실사 결과 CSV</button>
+                {reconciliationItems.slice(0, visibleLimit).map((item) => {
+                  const counts = byItem.get(item.equipment_id);
+                  const check = checks[item.equipment_id];
+                  const current = check && currentAuditCheck(check, counts?.unitNumbers ?? NO_NUMBERS);
+                  const shownCount = counts?.found ?? (current && ["checked", "not_found"].includes(check.result) ? 0 : "미확인");
+                  const result = current ? CHECK_RESULTS[check.result] : check ? "실물 기록 변경 · 재대조" : null;
+                  return (
+                    <article key={item.equipment_id} className="space-y-2 rounded-lg bg-white p-3 text-xs ring-1 ring-line">
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <span className="font-bold">{item.name}<span className="ml-1 font-normal text-ink-mute">{item.equipment_id}</span></span>
+                        <span>원장 {item.stock_total ?? "미기록"} · 실사 {shownCount} · 부착 {counts?.marked ?? 0}</span>
+                      </div>
+                      {counts && <p className="text-ink-mute">정상 {counts.conditions.normal} · 정비 {counts.conditions.repair} · 파손 {counts.conditions.damaged} · 상태 미확인 {counts.conditions.unknown}</p>}
+                      {result && <div><b>{result}</b>{check.note && <p className="mt-1 break-words text-ink-mute">{check.note}</p>}</div>}
+                      {checkDraft?.equipmentId === item.equipment_id ? (
+                        <form className="space-y-2 rounded-lg bg-paper p-2" onSubmit={saveCheck}>
+                          <Field name="확인 결과"><select className={INPUT} value={checkDraft.result} onChange={(e) => setCheckDraft({ ...checkDraft, result: e.target.value as CheckResult })}>
+                            {Object.entries(CHECK_RESULTS).filter(([value]) => value !== "not_found" || !counts).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                          </select></Field>
+                          <Field name="확인 근거"><input className={INPUT} maxLength={400} required={checkDraft.result !== "checked" || !counts} placeholder="확인한 위치, 거래번호 또는 반납 예정일" value={checkDraft.note} onChange={(e) => setCheckDraft({ ...checkDraft, note: e.target.value })} /></Field>
+                          <div className="flex gap-2">
+                            <button type="submit" className={PRIMARY} disabled={saving}>결과 저장</button>
+                            <button type="button" className={BUTTON} disabled={saving} onClick={() => setCheckDraft(null)}>닫기</button>
+                          </div>
+                        </form>
+                      ) : (
+                        <div className="flex flex-wrap gap-2">
+                          <button className={BUTTON} disabled={saving} onClick={() => openDraft(undefined, item)}>이 품목 실물 등록</button>
+                          <button className={BUTTON} disabled={saving} onClick={() => setCheckDraft({ equipmentId: item.equipment_id, result: current ? check.result : counts ? "checked" : "uncertain", note: check?.note ?? "" })}>확인 결과·예외 기록</button>
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
                 {reconciliationItems.length > visibleLimit && <button className={BUTTON} onClick={() => setVisibleLimit(visibleLimit + 50)}>품목 더 보기</button>}
               </div>}
-              {!loading && filter !== "reconcile" && displayed.length === 0 && <p className="rounded-lg bg-white p-4 text-sm text-ink-mute">표시할 실물 기록이 없습니다.</p>}
+              {!loading && filter !== "reconcile" && displayed.length === 0 && <p className="rounded-lg bg-white p-4 text-sm text-ink-mute">아직 표시할 실사 기록이 없습니다.</p>}
               {filter !== "reconcile" && displayed.slice(0, visibleLimit).map((unit) => (
                 <article key={unit.unitNo} className="rounded-xl bg-white p-3 ring-1 ring-line">
                   <button className="flex w-full items-start justify-between gap-2 text-left" aria-expanded={expanded === unit.unitNo} disabled={saving} onClick={() => toggle(unit)}>
