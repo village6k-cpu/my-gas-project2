@@ -5,7 +5,8 @@ import { parseDecision } from './reconcile.mjs';
 const operationType = 'confirmed_reservation_commit';
 const requestId = value => /^RQ-\d{6}-\d+$/i.test(value || '') ? value.toUpperCase() : null;
 const tradeId = value => /^\d{6}-\d+$/.test(value || '') ? value : null;
-const phone = value => String(value || '').replace(/[^0-9]/g, '').replace(/^82(?=10)/, '0');
+const phone = value => String(value || '').replace(/[^0-9]/g, '').replace(/^82(?=10)/, '0')
+  .replace(/^(?=10\d{8}$)/, '0');
 const nameKey = value => String(value || '').normalize('NFKC').toLowerCase().replace(/\s+/g, '');
 const active = value => !['취소', '거절', '제외', '삭제'].includes(value);
 const dateOf = value => String(value || '').match(/^\d{4}-\d{2}-\d{2}/)?.[0];
@@ -84,7 +85,8 @@ function sameItems(left, right) {
 function matchingTrades(attempt, trades) {
   return trades.filter(t => active(t.contract_status)
     && (attempt.tradeId ? t.trade_id === attempt.tradeId
-      : attempt.phone.length >= 10 && phone(t.customer_phone) === attempt.phone)
+      : attempt.phone.length >= 10 ? phone(t.customer_phone) === attempt.phone
+        : attempt.requestId && nameKey(t.customer_name) === nameKey(attempt.customer))
     && sameTime(t.checkout_at, attempt.pickup) && sameTime(t.return_at, attempt.dropoff));
 }
 
@@ -122,9 +124,12 @@ export async function verifyGas(attempt, app, search) {
   const [contracts, schedules] = await Promise.all([
     search('계약마스터', 'A', id), search('스케줄상세', 'B', id)
   ]);
+  // Contract time-only cells can serialize with historical timezone offsets.
+  // The booking period is confirmed by each schedule row and the app trade.
+  // Use the contract for identity and state.
   const exact = contracts.filter(row => row[0] === id && active(row[9])
-    && phone(row[2]) === phone(app.trade.customer_phone)
-    && sameTime(at(row[4], row[5]), attempt.pickup) && sameTime(at(row[6], row[7]), attempt.dropoff));
+    && phone(row[2]).length >= 10 && phone(row[2]) === phone(app.trade.customer_phone)
+    && (attempt.phone || attempt.tradeId || nameKey(row[1]) === nameKey(attempt.customer)));
   const rows = schedules.filter(row => row[1] === id && active(row[9]));
   if (exact.length !== 1 || rows.some(row => !sameTime(at(row[5], row[6]), attempt.pickup)
     || !sameTime(at(row[7], row[8]), attempt.dropoff))) return null;
