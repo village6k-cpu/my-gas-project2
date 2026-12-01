@@ -41,28 +41,28 @@ export function pricingOwnerNotice(config,job,finalized){
 
 export async function queuePricingOwnerNotice(directory,notice){
   if(!notice)return;
-  await fs.mkdir(directory,{recursive:true});
-  try{await fs.writeFile(path.join(directory,notice.key+'.json'),JSON.stringify(notice),{encoding:'utf8',flag:'wx'});}
+  await fs.mkdir(directory,{recursive:true,mode:0o700});
+  try{await fs.writeFile(path.join(directory,notice.key+'.json'),JSON.stringify(notice),{encoding:'utf8',flag:'wx',mode:0o600});}
   catch(error){if(error.code!=='EEXIST')throw error;}
 }
 
-export async function flushPricingOwnerNotices(directory,{token,fetchImpl=fetch,now=Date.now()}={}){
+export async function flushPricingOwnerNotices(directory,{token,fetchImpl=fetch,now=Date.now(),schema='village-pricing-owner-notice/v1',maxRetryDelayMs=3600000}={}){
   if(!token)return {sent:0,pending:0};
   let files;try{files=await fs.readdir(directory)}catch(error){if(error.code==='ENOENT')return{sent:0,pending:0};throw error}
   let sent=0,pending=0;
   let attempted=0;
   for(const file of files.filter(file=>/^[a-f0-9]{64}\.json$/.test(file)).sort()){
     const target=path.join(directory,file),notice=JSON.parse(await fs.readFile(target,'utf8'));
-    if(notice.state==='sent' || Number(notice.nextAttemptAt || 0)>now)continue;
-    if(notice.schema!=='village-pricing-owner-notice/v1' || !/^U[A-Z0-9]+$/.test(notice.channel))continue;
+    if(notice.state!=='pending' || Number(notice.nextAttemptAt || 0)>now)continue;
+    if(notice.schema!==schema || !/^U[A-Z0-9]+$/.test(notice.channel))continue;
     if(attempted++>=100)break;
     try{
       const response=await fetchImpl('https://slack.com/api/chat.postMessage',{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify({channel:notice.channel,text:notice.text,client_msg_id:notice.clientMsgId,mrkdwn:false,unfurl_links:false,unfurl_media:false}),signal:AbortSignal.timeout(15000)});
       const result=await response.json();if(!response.ok || result.ok!==true || !result.ts)throw Error('slack_delivery_unconfirmed');
       notice.state='sent';notice.slackTs=result.ts;notice.sentAt=new Date(now).toISOString();sent++;
-    }catch{notice.attempts=(notice.attempts || 0)+1;notice.nextAttemptAt=now+Math.min(3600000,30000*2**Math.min(notice.attempts,7));pending++;}
+    }catch{notice.attempts=(notice.attempts || 0)+1;notice.nextAttemptAt=now+Math.min(maxRetryDelayMs,30000*2**Math.min(notice.attempts,7));pending++;}
     const temporary=target+'.tmp';
-    await fs.writeFile(temporary,JSON.stringify(notice));
+    await fs.writeFile(temporary,JSON.stringify(notice),{mode:0o600});
     await fs.rename(temporary,target);
   }
   return{sent,pending};

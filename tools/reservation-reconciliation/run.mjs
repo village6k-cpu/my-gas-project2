@@ -3,6 +3,8 @@ import fs from 'node:fs';import path from 'node:path';import {createHash} from '
 import {parseDecision,reconcileReservations,reconcileObligations} from './reconcile.mjs';
 import {publishReview} from './publish.mjs';
 import {readIngress,captureGaps} from './coverage.mjs';
+import {confirmedAttempts, gasReader, trackConfirmed} from './confirmed-bookings.mjs';
+import {publishConfirmedBookings} from './confirmed-booking-publication.mjs';
 const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
 const atomic=(file,data)=>{const temp=file+'.'+process.pid+'.tmp';fs.writeFileSync(temp,JSON.stringify(data),{mode:0o600});fs.renameSync(temp,file);};
 const read=(file,fallback)=>fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):fallback;
@@ -14,7 +16,7 @@ export async function fetchRows(env,schema,table,select,order,fetchImpl=fetch){
   }throw Error('canonical_snapshot_limit');
 }
 function compactJob(j,file,sha256){const d=parseDecision(j.result?.content),e=j.local_context?.turn_internal?.snapshot?.navigation?.conversation_evidence;
-  return {job_id:j.job_id,room_key:j.room_key,created_at:j.created_at,updated_at:j.updated_at,state:j.state,application:j.application,
+  return {confirmedAttempts:confirmedAttempts(j),job_id:j.job_id,room_key:j.room_key,created_at:j.created_at,updated_at:j.updated_at,state:j.state,application:j.application,
     result:d?{content:JSON.stringify({inquiry_disposition:d.inquiry_disposition,reservation_inquiry:d.reservation_inquiry,sheet_row_candidate:d.sheet_row_candidate})}:null,
     local_context:{job:{customerName:j.local_context?.job?.customerName,previewText:j.local_context?.job?.previewText},turn_internal:{snapshot:{capturedAt:j.local_context?.turn_internal?.snapshot?.capturedAt,navigation:{conversation_evidence:e?{capture_integrity:e.capture_integrity,messages:(e.messages||[]).slice(0,1)}:null}}}},source:{file,sha256}};
 }
@@ -36,12 +38,13 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
     const stateFile=path.join(outputDir,'state.json'),previous=read(stateFile,{index:{},obligations:[]});
     const cutoff=Date.parse(new Date(Date.parse(now)+9*3600000-lookbackDays*86400000).toISOString().slice(0,10)+'T00:00:00+09:00'),retainedRooms=new Set([
       ...previous.obligations.filter(o=>o.state==='open').map(o=>o.room),
+      ...(previous.confirmedBookings || []).filter(w => w.state === 'open').map(w => w.room),
       // Resolving a capture gap must not discard its proof on the next scan.
       ...Object.values(previous.ingress?.rooms||{}).filter(r=>Date.parse(r.at)>=cutoff).map(r=>r.room)
     ]);
     const index={},jobs=[],dir=path.join(queueDir,'hermes-gateway');let readFiles=0;
     for(const name of fs.readdirSync(dir).filter(n=>/^[a-f0-9]{64}\.json$/.test(n))){
-      const file=path.join(dir,name),s=fs.statSync(file),old=previous.cacheVersion===4?previous.index[name]:null;let entry;
+      const file=path.join(dir,name),s=fs.statSync(file),old=previous.cacheVersion===5?previous.index[name]:null;let entry;
       if(old?.mtime===s.mtimeMs&&old.size===s.size&&(old.job || !(Date.parse(old.createdAt)>=cutoff||retainedRooms.has(old.room))))entry=old;
       else{const raw=fs.readFileSync(file,'utf8'),j=JSON.parse(raw);readFiles++;entry={mtime:s.mtimeMs,size:s.size,createdAt:j.created_at,room:j.room_key};
         if(Date.parse(j.created_at)>=cutoff||retainedRooms.has(j.room_key))entry.job=compactJob(j,file,createHash('sha256').update(raw).digest('hex'));
@@ -62,10 +65,22 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
     const obligations=reconcileObligations({previous:previous.obligations,findings:report.findings,verifiedKeys:report.verifiedKeys,now});
     const result={...report,obligations,io:{storedJobs:Object.keys(index).length,readFiles,ingressBytesRead:ingress.bytesRead},status:'review_required'};
     atomic(path.join(outputDir,'report.json'),result);
+    const confirmedBookings = await trackConfirmed({
+      attempts: jobs.flatMap(job => job.confirmedAttempts || []), previous: previous.confirmedBookings,
+      trades, items, search: gasReader(env, fetchImpl), now
+    });
+    // The alert inbox contains only the details needed to act. Persist it before publishing
+    // the general review card so a failed secondary write cannot suppress an urgent alert.
+    atomic(path.join(outputDir, 'confirmed-bookings.json'), { checkedAt: now,
+      cases: confirmedBookings.map(({ key, customer, pickup, dropoff, requestId, state, reason, status,
+        verifiedTradeId, verifiedAt, firstSeen }) => ({ key, customer, pickup, dropoff, requestId,
+        state, reason, status, verifiedTradeId, verifiedAt, firstSeen })) });
+    atomic(stateFile, { ...previous, cacheVersion: 5, index, obligations, ingress, confirmedBookings });
+    const confirmedPublication = publish ? await publishConfirmedBookings({ watches: confirmedBookings, env, outputDir, now, fetchImpl }) : null;
     const publication=publish?await publishReview({report:result,env,now,lastFingerprint:previous.publishedFingerprint,fetchImpl}):{status:'disabled',fingerprint:previous.publishedFingerprint};
-    atomic(stateFile,{cacheVersion:4,index,obligations,ingress,publishedFingerprint:publication.fingerprint});
+    atomic(stateFile,{cacheVersion:5,index,obligations,ingress,confirmedBookings,publishedFingerprint:publication.fingerprint});
     const heartbeat={status:'ok',checkedAt:now,capturedRooms:report.coverage.capturedRooms,reviewCandidates:report.findings.length,
-      openObligations:obligations.filter(o=>o.state==='open').length,allKakaoRoomsVerified:false,publication};
+      openObligations:obligations.filter(o=>o.state==='open').length,allKakaoRoomsVerified:false,publication,confirmedPublication};
     atomic(path.join(outputDir,'health.json'),heartbeat);return heartbeat;
   }catch(error){atomic(path.join(outputDir,'health.json'),{status:'failed',checkedAt:now,error:String(error.message),allKakaoRoomsVerified:false});throw error;}
   finally{fs.closeSync(fd);fs.unlinkSync(lock);}

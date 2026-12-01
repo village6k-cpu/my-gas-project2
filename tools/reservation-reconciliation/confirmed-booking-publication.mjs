@@ -1,0 +1,149 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createWorkOrchestratorStore } from '../work-orchestrator-v2/supabase-store.mjs';
+import { flushPricingOwnerNotices, queuePricingOwnerNotice } from '../ai-browser-worker/pricing-owner-notices.mjs';
+
+const active = new Set(['open', 'in_progress', 'snoozed']);
+const schema = 'village-confirmed-booking-owner-notice/v1';
+const reasons = {
+  app_trade_unverified: '헤이빌리에서 일치하는 거래번호 미확인',
+  app_schedule_unverified: '헤이빌리 장비 일정 불일치 또는 미확인',
+  gas_trade_or_schedule_unverified: 'GAS 원장과 헤이빌리 일정의 일치 미확인',
+  gas_read_unavailable: 'GAS 조회 실패로 등록 상태 미확인'
+};
+const clean = value => String(value || '').replace(/[\r\n<>]/g, ' ').slice(0, 100);
+const displayTime = value => value.slice(0, 16).replace('T', ' ');
+const digest = value => createHash('sha256').update(value).digest('hex');
+const publicKey = watch => 'confirmed-booking-watch:' + watch.key;
+
+export function bookingNotice(watch, owner, now, kind = 'open') {
+  const verified = kind === 'verified';
+  const key = digest(publicKey(watch) + ':' + kind);
+  const clientMsgId = key.slice(0, 8) + '-' + key.slice(8, 12) + '-4' + key.slice(13, 16)
+    + '-a' + key.slice(17, 20) + '-' + key.slice(20, 32);
+  const lines = [
+    verified ? '카톡 확답 건 등록 확인 완료'
+      : kind === 'deadline' ? '반출 임박 · 카톡 확답 건 등록 확인 필요' : '긴급 · 카톡 확답 건 예약 등록 확인 필요',
+    '고객: ' + clean(watch.customer),
+    '반출: ' + displayTime(watch.pickup) + ' KST',
+    '확인요청: ' + (watch.requestId || '미확인'),
+    verified ? '거래번호: ' + watch.verifiedTradeId + ' · GAS와 헤이빌리 장비 일정 대조 완료'
+      : '확인 필요: ' + (reasons[watch.reason] || '등록 결과 미확인'),
+    ...(verified ? [] : [
+      Date.parse(watch.pickup) <= Date.parse(now) ? '약속한 반출 시각이 지났습니다. 현장 대응과 등록 상태를 확인해 주세요.'
+        : '반출 준비 전에 등록 상태를 확인해 주세요.',
+      'GAS와 헤이빌리에서 실제 반영을 확인할 때까지 추적합니다.'
+    ])
+  ];
+  return { schema, key, clientMsgId, channel: owner, text: lines.join('\n'), createdAt: now, state: 'pending' };
+}
+
+export function bookingWork(watch, now) {
+  const title = '카톡 확답 · 실제 예약 등록 확인 필요';
+  const reason = reasons[watch.reason] || '등록 결과 미확인';
+  const summary = `반출 ${displayTime(watch.pickup)} · ${watch.requestId || '확인요청 번호 미확인'} · ${reason}`;
+  return {
+    work_key: publicKey(watch), source_event_keys: [publicKey(watch) + ':' + watch.operationId],
+    room_key: watch.room, title, summary, work_type: 'reservation_review', priority: 'p1', state: 'open',
+    owner_id: null, actionable_at: watch.firstSeen, due_at: new Date(watch.pickup).toISOString(), snoozed_until: null,
+    first_opened_at: watch.firstSeen, last_activity_at: now, automation_state: 'needs_human',
+    payload: {
+      requires_human_action: true, action_family: 'reservation_reconciliation', business_key: watch.key,
+      follow_up_route: 'schedule', follow_up_task_key: publicKey(watch),
+      owner_case_key: publicKey(watch), owner_case_title: title, owner_task_key: publicKey(watch),
+      owner_case_context_status: 'available', owner_request_summary: title, owner_problem_summary: summary,
+      owner_next_action_summary: 'GAS와 헤이빌리에서 실제 거래번호 및 장비 일정을 확인하세요.',
+      recommended_action: '최신 카톡 내용과 기존 거래를 대조하세요. 반영 확인까지 이 작업을 열어 두세요.',
+      blocking_reason: reason, due_hint: displayTime(watch.pickup)
+    }
+  };
+}
+
+export async function publishConfirmedBookings({ watches, env, outputDir, now, fetchImpl }) {
+  const directory = path.join(outputDir, 'confirmed-booking-owner-notices');
+  const owner = String(env.AI_WORKER_PRICING_OWNER_SLACK_USER_ID || '').trim();
+  if (!/^U[A-Z0-9]+$/.test(owner) || owner !== String(env.SLACK_CARD_MENTION_USER_IDS || '').trim()) {
+    throw Error('booking_owner_route_unverified');
+  }
+  const token = env.SLACK_BOT_TOKEN || fs.readFileSync(path.join(process.env.HOME, '.hermes/.env'), 'utf8')
+    .match(/^SLACK_BOT_TOKEN=(.+)$/m)?.[1].trim().replace(/^(['"])(.*)\1$/, '$2');
+  if (!token) throw Error('booking_owner_token_unavailable');
+
+  for (const watch of watches) {
+    const open = bookingNotice(watch, owner, now);
+    const deadline = bookingNotice(watch, owner, now, 'deadline');
+    const queued = path.join(directory, open.key + '.json');
+    const deliverable = fs.existsSync(queued) ? JSON.parse(fs.readFileSync(queued, 'utf8')) : null;
+    if (watch.state === 'open') {
+      await queuePricingOwnerNotice(directory, open);
+      const timeLeft = Date.parse(watch.pickup) - Date.parse(now);
+      if (deliverable?.state === 'sent' && timeLeft <= 60 * 60_000
+          && Date.parse(watch.pickup) - Date.parse(deliverable.sentAt) > 60 * 60_000) {
+        await queuePricingOwnerNotice(directory, deadline);
+      }
+    }
+    if (watch.state === 'verified') {
+      for (const notice of [open, deadline]) {
+        const file = path.join(directory, notice.key + '.json');
+        if (!fs.existsSync(file)) continue;
+        const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (saved.state !== 'pending') continue;
+        const temporary = file + '.' + process.pid + '.tmp';
+        fs.writeFileSync(temporary, JSON.stringify({ ...saved, state: 'cancelled' }), { mode: 0o600 });
+        fs.renameSync(temporary, file);
+      }
+      if (deliverable?.state === 'sent') {
+        await queuePricingOwnerNotice(directory, bookingNotice(watch, owner, now, 'verified'));
+      }
+    }
+  }
+  // Direct owner notification takes precedence over the app's follow-up write.
+  const delivery = await flushPricingOwnerNotices(directory, { token, schema, fetchImpl, maxRetryDelayMs: 300_000 });
+  const store = createWorkOrchestratorStore({ supabaseUrl: env.SUPABASE_URL,
+    serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetchImpl });
+
+  let tracked = 0;
+  for (const watch of watches) {
+    const filter = new URL(env.SUPABASE_URL + '/rest/v1/work_items_v2');
+    filter.searchParams.set('work_key', 'eq.' + publicKey(watch));
+    filter.searchParams.set('select', 'id,state,version,payload,due_at');
+    const headers = { apikey: env.SUPABASE_SERVICE_ROLE_KEY, Authorization: 'Bearer ' + env.SUPABASE_SERVICE_ROLE_KEY };
+    const response = await fetchImpl(filter, { headers, signal: AbortSignal.timeout(15000) });
+    const rows = await response.json();
+    if (!response.ok || !Array.isArray(rows) || rows.length > 1) throw Error('booking_follow_up_read_failed');
+    const row = rows[0];
+    const work = bookingWork(watch, now);
+    if (!row && watch.state === 'open') {
+      const result = await store.upsertWorkItem(work);
+      if (!result.row?.id || !active.has(result.row?.state)) throw Error('booking_follow_up_not_saved');
+    } else if (row && watch.state === 'verified' && active.has(row.state)) {
+      filter.searchParams.set('id', 'eq.' + row.id);
+      filter.searchParams.set('version', 'eq.' + row.version);
+      const patched = await fetchImpl(filter, { method: 'PATCH',
+        headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'return=representation' },
+        body: JSON.stringify({ state: 'resolved', automation_state: 'succeeded', resolved_at: watch.verifiedAt,
+          resolved_by: 'automation', resolution_kind: 'booking_registration_verified',
+          resolution_evidence: { trade_id: watch.verifiedTradeId, checked_at: watch.verifiedAt }, version: row.version + 1 }),
+        signal: AbortSignal.timeout(15000) });
+      if (!patched.ok || (await patched.json())[0]?.state !== 'resolved') throw Error('booking_follow_up_resolution_unverified');
+    } else if (row && watch.state === 'open'
+      && (!active.has(row.state) || row.payload?.blocking_reason !== work.payload.blocking_reason)) {
+      filter.searchParams.set('id', 'eq.' + row.id);
+      filter.searchParams.set('version', 'eq.' + row.version);
+      const patched = await fetchImpl(filter, { method: 'PATCH',
+        headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'return=representation' },
+        body: JSON.stringify({ ...(active.has(row.state) ? {} : { state: 'open', resolved_at: null, resolved_by: null,
+          resolution_kind: null, resolution_evidence: {}, automation_state: 'needs_human' }),
+          summary: work.summary, due_at: work.due_at, payload: { ...row.payload, blocking_reason: work.payload.blocking_reason },
+          version: row.version + 1 }),
+        signal: AbortSignal.timeout(15000) });
+      if (!patched.ok || !(await patched.json())[0]?.id) throw Error('booking_follow_up_update_unverified');
+    }
+    if (watch.state === 'open') tracked++;
+  }
+  const pending = fs.existsSync(directory) ? fs.readdirSync(directory)
+    .filter(name => /^[a-f0-9]{64}\.json$/.test(name))
+    .filter(name => JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8')).state === 'pending').length : 0;
+  return { ...delivery, pending, tracked };
+}
