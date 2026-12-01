@@ -80,7 +80,7 @@ export async function publishConfirmedBookings({ watches, env, outputDir, now, f
     const deadline = bookingNotice(watch, owner, now, 'deadline');
     const queued = path.join(directory, open.key + '.json');
     const deliverable = fs.existsSync(queued) ? JSON.parse(fs.readFileSync(queued, 'utf8')) : null;
-    if (watch.state === 'open') {
+    if (watch.state === 'open' && watch.shouldNotify !== false) {
       await queuePricingOwnerNotice(directory, open);
       const timeLeft = Date.parse(watch.pickup) - Date.parse(now);
       if (deliverable?.state === 'sent' && timeLeft <= 60 * 60_000
@@ -88,7 +88,7 @@ export async function publishConfirmedBookings({ watches, env, outputDir, now, f
         await queuePricingOwnerNotice(directory, deadline);
       }
     }
-    if (watch.state === 'verified') {
+    if (watch.state === 'verified' || watch.shouldNotify === false) {
       for (const notice of [open, deadline]) {
         const file = path.join(directory, notice.key + '.json');
         if (!fs.existsSync(file)) continue;
@@ -98,7 +98,7 @@ export async function publishConfirmedBookings({ watches, env, outputDir, now, f
         fs.writeFileSync(temporary, JSON.stringify({ ...saved, state: 'cancelled' }), { mode: 0o600 });
         fs.renameSync(temporary, file);
       }
-      if (deliverable?.state === 'sent') {
+      if (watch.state === 'verified' && deliverable?.state === 'sent') {
         await queuePricingOwnerNotice(directory, bookingNotice(watch, owner, now, 'verified'));
       }
     }

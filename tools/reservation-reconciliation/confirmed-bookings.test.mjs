@@ -69,3 +69,10 @@ test('fenced commits without a receipt are tracked, never replayed', async () =>
   assert.equal(watch.status, 'receipt_missing');
   assert.equal(watch.state, 'open');
 });
+
+test('an existing exact trade with a projection discrepancy stays open without a missing-trade alert', async () => {
+  const [watch] = await check({ trades: [trade], items: [] });
+  assert.equal(watch.state, 'open');
+  assert.equal(watch.reason, 'app_schedule_unverified');
+  assert.equal(watch.shouldNotify, false);
+});

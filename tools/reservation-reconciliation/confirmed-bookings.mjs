@@ -19,7 +19,7 @@ export function confirmedAttempts(job) {
   for (const operation of [...(job.tool_operation_history || []), job.tool_operation]) {
     if (operation?.tool !== operationType || !operation.operation_id) continue;
     const { desired_period, request_id } = operation.registration_target || {};
-    attempts.set(operation.operation_id, { desired_period, request_id, status: 'receipt_missing' });
+    attempts.set(operation.operation_id, { desired_period, request_id, status: 'receipt_missing', at: operation.created_at });
   }
   for (const receipt of job.tool_receipts || []) {
     if (receipt.schema !== 'village-confirmed-reservation-commit-receipt/v1'
@@ -31,7 +31,7 @@ export function confirmedAttempts(job) {
       desired_period: registration.desired_period, plan: registration.desired_after,
       customer: candidate?.customer_name, phone: candidate?.phone,
       request_id: receipt.effective_request_id || receipt.request_id || registration.request_id,
-      trade_id: receipt.trade_id, status: receipt.status
+      trade_id: receipt.trade_id, status: receipt.status, at: receipt.created_at
     });
   }
   const decision = parseDecision(job.result?.content);
@@ -59,7 +59,7 @@ export function confirmedAttempts(job) {
     const dropoff = at(period.end_date, period.end_time);
     if (!pickup || !dropoff || !(Date.parse(dropoff) > Date.parse(pickup))) return [];
     const key = createHash('sha256').update(JSON.stringify([job.room_key, pickup, dropoff])).digest('hex');
-    return [{ key, room: job.room_key, operationId, sourceAt: job.updated_at || job.created_at,
+    return [{ key, room: job.room_key, operationId, sourceAt: attempt.at || job.created_at || job.updated_at,
       customer: attempt.customer || job.local_context?.job?.customerName || '고객명 확인 필요',
       phone: phone(attempt.phone), requestId: requestId(attempt.request_id), tradeId: tradeId(attempt.trade_id),
       plan: attempt.plan || [], pickup, dropoff, status: attempt.status }];
@@ -157,6 +157,8 @@ export async function trackConfirmed({ attempts, previous = [], trades, items, s
   }
   for (const watch of watches.values()) {
     if (watch.state !== 'open') continue;
+    watch.shouldNotify = !(watch.tradeId && trades.some(trade => trade.trade_id === watch.tradeId
+      && active(trade.contract_status)));
     try {
       if (watch.requestId && (!watch.phone || !watch.plan.length)) {
         const requests = (await search('확인요청', 'A', watch.requestId)).filter(row => row[0] === watch.requestId);
@@ -165,9 +167,12 @@ export async function trackConfirmed({ attempts, previous = [], trades, items, s
         if (phones.length === 1) watch.phone ||= phones[0];
         if (ids.length === 1) watch.tradeId ||= ids[0];
       }
+      const knownTrade = (watch.tradeId && trades.some(trade => trade.trade_id === watch.tradeId
+        && active(trade.contract_status))) || matchingTrades(watch, trades).length === 1;
+      watch.shouldNotify = !knownTrade;
       const app = matchApp(watch, trades, items);
       if (!app) {
-        watch.reason = matchingTrades(watch, trades).length ? 'app_schedule_unverified' : 'app_trade_unverified';
+        watch.reason = knownTrade ? 'app_schedule_unverified' : 'app_trade_unverified';
         continue;
       }
       const id = await verifyGas(watch, app, search);
