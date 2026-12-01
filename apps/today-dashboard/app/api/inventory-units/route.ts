@@ -112,6 +112,13 @@ export async function GET(req: NextRequest) {
     const db = getInventoryAuditServiceClient();
     const view = req.nextUrl.searchParams.get("view");
     if (view === "checkouts") return json(await loadCurrentCheckouts(db));
+    if (view === "serial-references") {
+      const equipmentId = field(req.nextUrl.searchParams.get("equipmentId"), "품목", 80, true);
+      const { data, error } = await db.from("inventory_unit_serial_refs")
+        .select("manufacturer_serial,legacy_label").eq("equipment_id", equipmentId).order("source_row");
+      if (error) throw error;
+      return json({ references: data.map((row) => ({ serial: row.manufacturer_serial, label: row.legacy_label })) });
+    }
     if (view === "legacy") {
       const [draft, history] = await Promise.all([
         loadGlobalInventoryAuditDraft(db),
