@@ -38,3 +38,16 @@ test("a saved missing-item or checked result expires when the physical unit set 
   assert.equal(currentAuditCheck({ unit_numbers: [1, 7] }, [1, 7]), true);
   assert.equal(currentAuditCheck({ unit_numbers: [1, 7] }, [1, 9]), false);
 });
+
+test("set components get individual label counts without increasing complete set stock", () => {
+  const equipmentId = "LNS-019";
+  const lens = { ...camera, unitNo: 2, equipmentId, componentName: "50mm", markedAt: "2026-12-01T07:45:00Z" };
+  const componentOnly = countAuditUnits([lens]);
+  assert.equal(componentOnly.found, 1);
+  assert.equal(componentOnly.marked, 1);
+  assert.equal(componentOnly.componentsByEquipment.get(equipmentId), 1);
+  assert.equal(componentOnly.byEquipment.has(equipmentId), false);
+  const withSet = countAuditUnits([lens, { ...camera, equipmentId }]);
+  assert.equal(withSet.byEquipment.get(equipmentId).found, 1);
+  assert.deepEqual(withSet.byEquipment.get(equipmentId).unitNumbers, [1]);
+});

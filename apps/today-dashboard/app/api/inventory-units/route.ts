@@ -13,7 +13,7 @@ const CHECKS = "inventory_unit_audit_checks";
 const CHECK_FIELDS = "equipment_id,result,note,unit_numbers,checked_at";
 const BUCKET = "inventory-audit-evidence";
 const PAGE_SIZE = 300;
-const FIELDS = "unit_no,equipment_id,description,location,condition,manufacturer_serial,previous_mark,note,marked_at,photo_path,void_reason,revision";
+const FIELDS = "unit_no,equipment_id,component_name,description,location,condition,manufacturer_serial,previous_mark,note,marked_at,photo_path,void_reason,revision";
 const CONDITIONS = ["unknown", "normal", "damaged", "repair"];
 
 type AuditCheckRow = { equipment_id: string; result: string; note: string; unit_numbers: number[]; checked_at: string };
@@ -21,6 +21,7 @@ type AuditCheckRow = { equipment_id: string; result: string; note: string; unit_
 type UnitRow = {
   unit_no: number;
   equipment_id: string | null;
+  component_name: string;
   description: string;
   location: string;
   condition: string;
@@ -38,6 +39,7 @@ function serialize(row: UnitRow) {
     unitNo: row.unit_no,
     code: "VIL-" + String(row.unit_no).padStart(5, "0"),
     equipmentId: row.equipment_id,
+    componentName: row.component_name,
     description: row.description,
     location: row.location,
     condition: row.condition,
@@ -115,9 +117,13 @@ export async function GET(req: NextRequest) {
     if (view === "serial-references") {
       const equipmentId = field(req.nextUrl.searchParams.get("equipmentId"), "품목", 80, true);
       const { data, error } = await db.from("inventory_unit_serial_refs")
-        .select("manufacturer_serial,legacy_label").eq("equipment_id", equipmentId).order("source_row");
+        .select("manufacturer_serial,legacy_label,serial_scope,component_name,reference_note")
+        .eq("equipment_id", equipmentId).order("source_row").order("legacy_label");
       if (error) throw error;
-      return json({ references: data.map((row) => ({ serial: row.manufacturer_serial, label: row.legacy_label })) });
+      return json({ references: data.map((row) => ({
+        serial: row.manufacturer_serial, label: row.legacy_label, scope: row.serial_scope,
+        componentName: row.component_name, note: row.reference_note,
+      })) });
     }
     if (view === "legacy") {
       const [draft, history] = await Promise.all([
@@ -166,6 +172,10 @@ export async function POST(req: NextRequest) {
     if (!isUuid(body.requestId)) throw new UnitError("발급 요청을 다시 열어 주세요.");
     const quantity = unsigned(body.quantity);
     const details = readDetails(body);
+    const componentName = field(body.componentName, "구성품", 120);
+    if (componentName && (quantity !== 1 || !details.equipment_id || !details.manufacturer_serial)) {
+      throw new UnitError("구성품의 시리얼을 확인하고 한 개씩 등록해 주세요.");
+    }
     if (quantity > 25 || (quantity > 1 && (!details.equipment_id || details.manufacturer_serial || details.previous_mark || details.condition === "damaged"))) {
       throw new UnitError("같은 품목·위치·상태의 실물을 최대 25개까지 함께 등록할 수 있습니다. 기존 번호가 있거나 파손된 실물은 개별 등록해 주세요.");
     }
@@ -188,6 +198,7 @@ export async function POST(req: NextRequest) {
       ? await db.rpc("allocate_inventory_units_with_serials", { ...common, p_serials: serials })
       : await db.rpc("allocate_inventory_units", {
           ...common, p_quantity: quantity, p_serial: details.manufacturer_serial, p_previous_mark: details.previous_mark,
+          p_component_name: componentName,
         });
     if (error) throw error;
     return json({ units: (data as UnitRow[]).map(serialize) }, 201);

@@ -10,8 +10,8 @@ import { reservationDay, timeLabel } from "@/lib/domain/status";
 
 type CatalogItem = { equipment_id: string; name: string; aliases: string[]; category: string | null; stock_total: number | null };
 type CatalogStatus = "loading" | "ready" | "unavailable";
-type SerialReference = { serial: string; label: string };
-type Details = { equipmentId: string | null; description: string; location: string; condition: AuditCondition; serial: string; previousMark: string; note: string };
+type SerialReference = { serial: string; label: string; scope: "unit" | "component" | "review"; componentName: string; note: string };
+type Details = { equipmentId: string | null; componentName: string; description: string; location: string; condition: AuditCondition; serial: string; previousMark: string; note: string };
 type Unit = Details & { unitNo: number; code: string; markedAt: string | null; hasPhoto: boolean; voidReason: string; revision: number };
 type Filter = "all" | "pending" | "review" | "reconcile";
 type LegacySession = { id: string; started_at: string };
@@ -25,7 +25,7 @@ const NO_NUMBERS: number[] = [];
 
 const CONDITIONS: Record<AuditCondition, string> = { unknown: "상태 미확인", normal: "정상 확인", damaged: "파손·격리", repair: "정비 중" };
 const FILTERS: Record<Filter, string> = { reconcile: "장비마스터", all: "실사 기록", pending: "부착 대기", review: "확인 필요" };
-const EMPTY: Details = { equipmentId: null, description: "", location: "", condition: "unknown", serial: "", previousMark: "", note: "" };
+const EMPTY: Details = { equipmentId: null, componentName: "", description: "", location: "", condition: "unknown", serial: "", previousMark: "", note: "" };
 const INPUT = "mt-1 w-full rounded-lg bg-white px-3 py-2.5 text-sm text-ink ring-1 ring-line";
 const BUTTON = "tap rounded-lg bg-white px-3 py-2.5 text-xs font-bold text-brand-700 ring-1 ring-brand-200 disabled:opacity-40";
 const PRIMARY = "tap rounded-lg bg-brand-600 px-4 py-2.5 text-sm font-bold text-white disabled:opacity-40";
@@ -51,9 +51,9 @@ function jsonRequest(method: string, data: object) {
 }
 
 function exportUnits(units: Unit[]) {
-  const rows = [["빌리지 번호", "품목 ID", "실물 이름", "위치", "상태", "제조사 시리얼", "기존 번호", "부착 확인", "메모", "사진", "발급 취소 사유"]];
+  const rows = [["빌리지 번호", "품목 ID", "실물 이름", "위치", "상태", "제조사 시리얼", "기존 번호", "부착 확인", "메모", "사진", "발급 취소 사유", "세트 구성품"]];
   for (const unit of units) {
-    rows.push([unit.code, unit.equipmentId ?? "", unit.description, unit.location, CONDITIONS[unit.condition], unit.serial, unit.previousMark, unit.markedAt ?? "", unit.note, unit.hasPhoto ? "있음" : "", unit.voidReason]);
+    rows.push([unit.code, unit.equipmentId ?? "", unit.description, unit.location, CONDITIONS[unit.condition], unit.serial, unit.previousMark, unit.markedAt ?? "", unit.note, unit.hasPhoto ? "있음" : "", unit.voidReason, unit.componentName ?? ""]);
   }
   downloadCsv(rows, "빌리지-실사-실물별.csv");
 }
@@ -231,7 +231,7 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
   }, [filter, loadCheckouts]);
 
   const checkouts = checkoutState === "unavailable" ? null : checkoutState;
-  const { byEquipment: byItem, found, marked, unassigned } = useMemo(() => countAuditUnits(units), [units]);
+  const { byEquipment: byItem, componentsByEquipment, found, marked, unassigned } = useMemo(() => countAuditUnits(units), [units]);
   const pending = found - marked;
   const review = units.filter((unit) => !unit.voidReason && needsReview(unit)).length;
   const needle = search.trim().toLowerCase();
@@ -255,15 +255,19 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
     (!selectedCategory || catalogCategory(item) === selectedCategory) && matchesItem(item, masterSearch) &&
     (!outOnly || !checkouts || (checkouts.items[item.equipment_id]?.quantity ?? 0) > 0));
   const linkedItem = draft?.equipmentId ? catalog.find((item) => item.equipment_id === draft.equipmentId) : undefined;
-  const canBatch = draft && !editing && draft.equipmentId && !draft.previousMark.trim() && draft.condition !== "damaged";
+  const canBatch = draft && !editing && draft.equipmentId && !draft.componentName && !draft.previousMark.trim() && draft.condition !== "damaged";
   const requestedQuantity = Number(quantity);
   const batchSize = canBatch && Number.isInteger(requestedQuantity) && requestedQuantity >= 2 && requestedQuantity <= 25
     ? requestedQuantity : 1;
   const draftSerials = draft ? Array.from({ length: batchSize }, (_, index) => index === 0 ? draft.serial : extraSerials[index] ?? "") : [];
   const matchingReferences = serialReferences?.id === referenceEquipment ? serialReferences : null;
+  const unitReferences = matchingReferences?.rows?.filter((row) => !row.scope || row.scope === "unit") ?? [];
+  const componentReferences = matchingReferences?.rows?.filter((row) => row.scope === "component") ?? [];
+  const reviewReferences = matchingReferences?.rows?.filter((row) => row.scope === "review") ?? [];
   const existingBySerial = useMemo(() => new Map(units.filter((unit) =>
     !unit.voidReason && unit.equipmentId === referenceEquipment && unit.serial.trim()).map((unit) => [serialKey(unit.serial), unit])), [units, referenceEquipment]);
   const openSerialIndex = draftSerials.findIndex((serial) => !serial.trim());
+  const hasDraftSerial = draftSerials.some((serial) => Boolean(serial.trim()));
 
   function setSerialAt(index: number, serial: string) {
     if (index === 0) setDraft((previous) => previous && { ...previous, serial });
@@ -277,6 +281,18 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
       return;
     }
     if (openSerialIndex >= 0) setSerialAt(openSerialIndex, serial);
+  }
+
+  function selectComponentReference(reference: SerialReference) {
+    if (!draft || !linkedItem) return;
+    setQuantity("1");
+    setExtraSerials({});
+    setDraft({
+      ...draft,
+      componentName: reference.componentName,
+      description: `${linkedItem.name} · ${reference.componentName}`,
+      serial: reference.serial,
+    });
   }
 
   function openDraft(unit?: Unit, item?: CatalogItem) {
@@ -435,15 +451,19 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
               <div>
                 <p className="text-xs">장비마스터 품목</p>
                 <p className="font-bold">{linkedItem?.name ?? draft.description}</p>
-                <p className="text-xs">{draft.equipmentId}</p>
+                <p className="text-xs">{draft.equipmentId}{draft.componentName && ` · 구성품 ${draft.componentName}`}</p>
               </div>
-              <button type="button" className={BUTTON + " shrink-0"} onClick={() => {
+              {!draft.componentName && <button type="button" className={BUTTON + " shrink-0"} onClick={() => {
                 setDraft({ ...draft, equipmentId: null, description: draft.description === linkedItem?.name ? "" : draft.description });
                 setQuantity("1");
                 setExtraSerials({});
-              }}>품목 바꾸기</button>
+              }}>품목 바꾸기</button>}
+              {draft.componentName && !editing && <button type="button" className={BUTTON + " shrink-0"} onClick={() => {
+                setDraft({ ...draft, componentName: "", description: linkedItem?.name ?? draft.description, serial: "" });
+              }}>세트 등록으로</button>}
             </div>
           )}
+          {draft.componentName && <p className="text-xs font-semibold text-brand-700">이 구성품에 빌리지 번호 1개가 발급돼요. 세트 실사 수량은 따로 확인해요.</p>}
           {!draft.equipmentId && itemSearch.trim() && (
             <div className="space-y-1">
               {items.map((item) => (
@@ -468,11 +488,11 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
             <Field name="직접 확인한 실물 수량 (최대 25개)"><input className={INPUT} type="number" min={1} max={25} required value={quantity} onChange={(e) => setQuantity(e.target.value)} /></Field>
           )}
           {matchingReferences?.rows === null && <p className="text-xs text-attention-fg">기존 시리얼 목록을 불러오지 못했습니다. 등록창을 다시 열어 조회할 수 있어요.</p>}
-          {!!matchingReferences?.rows?.length && <section className="space-y-2 rounded-lg bg-paper p-3" aria-label="기존 제조사 시리얼">
+          {!draft.componentName && unitReferences.length > 0 && <section className="space-y-2 rounded-lg bg-paper p-3" aria-label="기존 제조사 시리얼">
             <h4 className="text-sm font-bold">기존 제조사 시리얼</h4>
             <p className="text-xs leading-relaxed text-ink-soft">위에 오늘 직접 본 수량을 적고, 실물 시리얼과 일치하는 것만 골라요. 나머지는 다음에 확인해요.</p>
             <div className="flex flex-wrap gap-2">
-              {matchingReferences.rows.map(({ serial, label }) => {
+              {unitReferences.map(({ serial, label }) => {
                 const key = serialKey(serial);
                 const registered = existingBySerial.get(key);
                 const picked = draftSerials.some((value) => serialKey(value) === key);
@@ -485,10 +505,37 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
                 );
               })}
             </div>
+            {unitReferences.filter(({ note, serial }) => note && draftSerials.some((value) => serialKey(value) === serialKey(serial)))
+              .map(({ serial, note }) => <p key={serial} className="text-xs text-ink-soft">{note}</p>)}
           </section>}
+          {!draft.componentName && componentReferences.length > 0 && <details className="rounded-lg bg-paper p-3">
+            <summary className="cursor-pointer text-sm font-bold">기존 구성품 시리얼 {componentReferences.length}개</summary>
+            <p className="mt-2 text-xs leading-relaxed text-ink-soft">실물에 적힌 번호가 맞는 렌즈를 하나씩 골라 구성품 번호를 발급해요.</p>
+            <ul className="mt-2 space-y-1">
+              {componentReferences.map((reference) => {
+                const registered = existingBySerial.get(serialKey(reference.serial));
+                return <li key={reference.serial} className="flex flex-wrap items-center gap-x-2 text-xs">
+                  <span className="font-semibold">{reference.componentName}</span><span>{reference.serial}</span>
+                  {registered ? <span className="text-ink-mute">{registered.code} 등록됨</span>
+                    : <button type="button" className={BUTTON} disabled={saving || hasDraftSerial}
+                        onClick={() => selectComponentReference(reference)} aria-label={`${reference.componentName} 구성품 등록`}>구성품 등록</button>}
+                  {reference.note && <p className="w-full text-ink-soft">{reference.note}</p>}
+                </li>;
+              })}
+            </ul>
+          </details>}
+          {!draft.componentName && reviewReferences.length > 0 && <details className="rounded-lg bg-attention-bg p-3 text-attention-fg">
+            <summary className="cursor-pointer text-sm font-bold">이전 시리얼 확인 필요 {reviewReferences.length}개</summary>
+            <ul className="mt-2 space-y-2 text-xs">
+              {reviewReferences.map(({ serial, label, componentName, note }) => <li key={serial}>
+                <b>{serial}</b>{(componentName || label) && ` · ${componentName || label}`}
+                <p>{note}</p>
+              </li>)}
+            </ul>
+          </details>}
           {batchSize === 1 ? (
             <div className="grid gap-3 sm:grid-cols-2">
-              <Field name="제조사 시리얼 · 있으면"><input className={INPUT} maxLength={100} autoCapitalize="characters" value={draft.serial} onChange={(e) => setSerialAt(0, e.target.value)} /></Field>
+              <Field name={draft.componentName ? "구성품 제조사 시리얼" : "제조사 시리얼 · 있으면"}><input className={INPUT} maxLength={100} required={Boolean(draft.componentName)} autoCapitalize="characters" value={draft.serial} onChange={(e) => setSerialAt(0, e.target.value)} /></Field>
               <Field name="기존 빌리지 번호 · 있으면"><input className={INPUT} maxLength={80} autoCapitalize="characters" value={draft.previousMark} onChange={(e) => setDraft({ ...draft, previousMark: e.target.value })} /></Field>
             </div>
           ) : (
@@ -591,6 +638,7 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
           {catalogStatus === "ready" && reconciliationItems.length === 0 && <p className="rounded-lg bg-white p-4 text-sm text-ink-mute">조건에 맞는 품목이 없습니다.</p>}
           {catalogStatus === "ready" && reconciliationItems.slice(0, visibleLimit).map((item) => {
             const counts = loading || loadFailed ? undefined : byItem.get(item.equipment_id);
+            const componentCount = loading || loadFailed ? 0 : componentsByEquipment.get(item.equipment_id) ?? 0;
             const check = loading || loadFailed ? undefined : checks[item.equipment_id];
             const current = check && currentAuditCheck(check, counts?.unitNumbers ?? NO_NUMBERS);
             const shownCount = loading || loadFailed ? "–" : counts?.found ?? (current && ["checked", "not_found"].includes(check.result) ? 0 : "미확인");
@@ -608,6 +656,7 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
                   <span className="text-ink-soft">보유 {item.stock_total ?? "미기록"} · 실사 {shownCount} · 부착 {loading || loadFailed ? "–" : counts?.marked ?? 0}</span>
                 </div>
                 {counts && remaining != null && remaining > 0 && <p className="font-semibold text-ink-soft">실사 등록 {counts.found}/{item.stock_total} · 미등록 {remaining}개</p>}
+                {componentCount > 0 && <p className="text-ink-soft">구성품 실사 {componentCount}개</p>}
                 <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 rounded-lg bg-paper px-2.5 py-2">
                   <span className={out ? "font-bold text-attention-fg" : "font-semibold text-ink-soft"}>
                     현재 반출 {checkouts ? out : "–"}
@@ -635,8 +684,8 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
                   </form>
                 ) : (
                   <div className="flex flex-wrap gap-2">
-                    <button className={PRIMARY + " px-3 text-xs"} disabled={loading || loadFailed || saving} onClick={() => openDraft(undefined, item)}>{counts ? "이 품목 실사 이어서" : "이 품목 실물 등록"}</button>
-                    {counts && <button className={BUTTON} onClick={() => { setSearch(item.equipment_id); setFilter("all"); setVisibleLimit(50); }}>이 품목 실사 기록</button>}
+                    <button className={PRIMARY + " px-3 text-xs"} disabled={loading || loadFailed || saving} onClick={() => openDraft(undefined, item)}>{counts || componentCount ? "이 품목 실사 이어서" : "이 품목 실물 등록"}</button>
+                    {Boolean(counts || componentCount) && <button className={BUTTON} onClick={() => { setSearch(item.equipment_id); setFilter("all"); setVisibleLimit(50); }}>이 품목 실사 기록</button>}
                     <button className={BUTTON} disabled={loading || loadFailed || saving} onClick={() => setCheckDraft({ equipmentId: item.equipment_id, result: current ? check.result : counts ? "checked" : "uncertain", note: check?.note ?? "" })}>확인 결과·예외 기록</button>
                   </div>
                 )}

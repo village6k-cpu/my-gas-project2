@@ -3,6 +3,7 @@ export type AuditCondition = "normal" | "repair" | "damaged" | "unknown";
 export type CountedUnit = {
   unitNo: number;
   equipmentId: string | null;
+  componentName?: string;
   condition: AuditCondition;
   location: string;
   markedAt: string | null;
@@ -19,6 +20,7 @@ export type UnitAuditCounts = {
 
 export function countAuditUnits(units: CountedUnit[]) {
   const byEquipment = new Map<string, UnitAuditCounts>();
+  const componentsByEquipment = new Map<string, number>();
   let found = 0;
   let marked = 0;
   let unassigned = 0;
@@ -29,6 +31,10 @@ export function countAuditUnits(units: CountedUnit[]) {
     if (unit.markedAt) marked++;
     if (!unit.equipmentId) {
       unassigned++;
+      continue;
+    }
+    if (unit.componentName) {
+      componentsByEquipment.set(unit.equipmentId, (componentsByEquipment.get(unit.equipmentId) ?? 0) + 1);
       continue;
     }
 
@@ -44,7 +50,7 @@ export function countAuditUnits(units: CountedUnit[]) {
     item.locations.add(unit.location);
   }
   for (const item of byEquipment.values()) item.unitNumbers.sort((a, b) => a - b);
-  return { byEquipment, found, marked, unassigned };
+  return { byEquipment, componentsByEquipment, found, marked, unassigned };
 }
 
 export function currentAuditCheck(check: { unit_numbers: number[] }, numbers: number[]) {
