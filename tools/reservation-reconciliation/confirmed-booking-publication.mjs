@@ -12,6 +12,10 @@ const reasons = {
   gas_trade_or_schedule_unverified: 'GAS 원장과 헤이빌리 일정의 일치 미확인',
   gas_read_unavailable: 'GAS 조회 실패로 등록 상태 미확인'
 };
+const operationStates = {
+  failed: '등록 실행 실패', partial_success: '등록 일부 단계만 실행됨',
+  receipt_missing: '등록 실행 결과 미수신', captured_confirmation_no_commit: '등록 실행 기록 미확인'
+};
 const clean = value => String(value || '').replace(/[\r\n<>]/g, ' ').slice(0, 100);
 const displayTime = value => value.slice(0, 16).replace('T', ' ');
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -29,7 +33,8 @@ export function bookingNotice(watch, owner, now, kind = 'open') {
     '반출: ' + displayTime(watch.pickup) + ' KST',
     '확인요청: ' + (watch.requestId || '미확인'),
     verified ? '거래번호: ' + watch.verifiedTradeId + ' · GAS와 헤이빌리 장비 일정 대조 완료'
-      : '확인 필요: ' + (reasons[watch.reason] || '등록 결과 미확인'),
+      : '확인 필요: ' + [operationStates[watch.status], reasons[watch.reason] || '등록 결과 미확인']
+        .filter(Boolean).join(' · '),
     ...(verified ? [] : [
       Date.parse(watch.pickup) <= Date.parse(now) ? '약속한 반출 시각이 지났습니다. 현장 대응과 등록 상태를 확인해 주세요.'
         : '반출 준비 전에 등록 상태를 확인해 주세요.',
