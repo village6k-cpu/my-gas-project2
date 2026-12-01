@@ -69,7 +69,6 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
   onReloadCatalog(): void;
   onLegacyLockChange(locked: boolean): void;
 }) {
-  const [open, setOpen] = useState(false);
   const [history, setHistory] = useState<LegacySession[]>([]);
   const [priorId, setPriorId] = useState<string | null>(null);
 
@@ -85,35 +84,6 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
 
   useEffect(() => { void loadHistory(); }, [loadHistory]);
 
-  return (
-    <section className="rounded-xl bg-white p-3.5 shadow-card ring-1 ring-brand-200">
-      <h2 className="text-sm font-bold text-ink">재고 실사 · 번호 부착</h2>
-      <p className="mt-1 text-xs text-ink-mute">장비마스터에서 품목을 고르고 실사를 기록하세요. 실사 수량과 번호 부착 상태를 품목별로 볼 수 있어요.</p>
-      <button className={PRIMARY + " mt-2 w-full"} onClick={() => { void loadHistory(); setOpen(true); }}>재고 실사 시작</button>
-      {history.length > 0 && (
-        <details className="mt-3 border-t border-line pt-2 text-xs text-ink-mute">
-          <summary className="cursor-pointer font-semibold">이전 실사 기록</summary>
-          <div className="mt-2 flex flex-wrap gap-2">
-            {history.map((session) => (
-              <button key={session.id} type="button" className={BUTTON} onClick={() => setPriorId(session.id)}>
-                {new Date(session.started_at).toLocaleDateString("ko-KR", { timeZone: "Asia/Seoul" })} 기록 보기
-              </button>
-            ))}
-          </div>
-        </details>
-      )}
-      {open && <UnitWorkspace catalog={catalog} catalogStatus={catalogStatus} onReloadCatalog={onReloadCatalog} close={() => setOpen(false)} />}
-      {priorId && <InventoryAuditReview sessionId={priorId} readOnly onClose={() => setPriorId(null)} onChanged={loadHistory} />}
-    </section>
-  );
-}
-
-function UnitWorkspace({ catalog, catalogStatus, onReloadCatalog, close }: {
-  catalog: CatalogItem[];
-  catalogStatus: CatalogStatus;
-  onReloadCatalog(): void;
-  close(): void;
-}) {
   const [units, setUnits] = useState<Unit[]>([]);
   const [checks, setChecks] = useState<Record<string, AuditCheck>>({});
   const [checkDraft, setCheckDraft] = useState<{ equipmentId: string; result: CheckResult; note: string } | null>(null);
@@ -127,7 +97,8 @@ function UnitWorkspace({ catalog, catalogStatus, onReloadCatalog, close }: {
   const [search, setSearch] = useState("");
   const [masterSearch, setMasterSearch] = useState("");
   const [masterCategory, setMasterCategory] = useState("카메라");
-  const scrollArea = useRef<HTMLDivElement>(null);
+  const workspace = useRef<HTMLElement>(null);
+  const draftDialog = useRef<HTMLDialogElement>(null);
   const [visibleLimit, setVisibleLimit] = useState(50);
   const [expanded, setExpanded] = useState<number | null>(null);
   const [verifiedCode, setVerifiedCode] = useState(false);
@@ -140,6 +111,24 @@ function UnitWorkspace({ catalog, catalogStatus, onReloadCatalog, close }: {
   const [itemSearch, setItemSearch] = useState("");
   const [lastLocation, setLastLocation] = useState("");
   const [newCodes, setNewCodes] = useState<string[]>([]);
+
+  const draftOpen = draft !== null;
+  useEffect(() => {
+    const dialog = draftDialog.current;
+    if (!dialog) return;
+    if (draftOpen && !dialog.open) dialog.showModal();
+    if (!draftOpen && dialog.open) dialog.close();
+  }, [draftOpen]);
+
+  useEffect(() => {
+    if (newCodes.length > 0) workspace.current?.scrollIntoView({ block: "start" });
+  }, [newCodes]);
+
+  function dismissDraft() {
+    if (saving) return;
+    setDraft(null);
+    setError("");
+  }
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -191,7 +180,6 @@ function UnitWorkspace({ catalog, catalogStatus, onReloadCatalog, close }: {
   const canBatch = draft && !editing && draft.equipmentId && !draft.serial.trim() && !draft.previousMark.trim() && draft.condition !== "damaged";
 
   function openDraft(unit?: Unit, item?: CatalogItem) {
-    scrollArea.current?.scrollTo({ top: 0 });
     setError("");
     setNotice("");
     setItemSearch("");
@@ -232,7 +220,6 @@ function UnitWorkspace({ catalog, catalogStatus, onReloadCatalog, close }: {
         setSearch("");
         setFilter("pending");
         setVisibleLimit(50);
-        scrollArea.current?.scrollTo({ top: 0 });
         setExpanded(issued.length === 1 ? issued[0].unitNo : null);
         setVerifiedCode(false);
         setVoidReason("");
@@ -297,210 +284,224 @@ function UnitWorkspace({ catalog, catalogStatus, onReloadCatalog, close }: {
   }
 
   return (
-    <div role="dialog" aria-modal="true" aria-label="재고 실사" className="fixed inset-0 z-[100] flex flex-col bg-paper">
-      <header className="safe-top flex items-center justify-between gap-3 border-b border-line bg-white px-4 py-3">
-        <div><h2 className="text-base font-bold">재고 실사 · 번호 부착</h2><p className="text-xs text-ink-mute">실사 {found}개 · 부착 {marked}개 · 대기 {pending}개 · 확인 필요 {review}개</p></div>
-        <button disabled={saving} onClick={close} className={BUTTON}>닫기</button>
-      </header>
-      <div ref={scrollArea} className="flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-3xl space-y-3 p-3 pb-28">
-          <details className="rounded-xl bg-white p-3 ring-1 ring-line">
-            <summary className="cursor-pointer text-sm font-bold">처음 하는 직원이라면</summary>
-            <ol className="mt-2 list-decimal space-y-1.5 pl-5 text-xs leading-relaxed text-ink-soft">
-              <li>장비마스터에서 오늘 확인할 분류를 골라요. 실물에 적힌 모델명과 같은 품목에서 실물 등록을 누르세요.</li>
-              <li>장비에 적힌 모델명을 찾으세요. 케이블 양쪽 단자와 길이를 기록해요. 모르겠으면 품목 연결을 비우고 외형을 적은 뒤 사진을 추가해요.</li>
-              <li>기존 번호가 보이면 먼저 검색해요. 같은 실물이 있으면 그 기록만 열어요. 제조사 시리얼과 빌리지 번호는 입력칸이 따로 있어요.</li>
-              <li>실물 확인을 저장하면 실사 수량에 포함돼요. 새 번호를 발급받은 뒤 케이블은 끝 가까운 피복에, 장비는 평평한 면에 붙여요. 단자·통풍구·조작부·제조사 표시는 가리지 않아요.</li>
-              <li>붙인 번호를 화면과 대조해 부착을 확인하고 제자리에 돌려놓아요. 선반에 없는 장비는 장비마스터에서 확인한 위치나 반납 근거를 남겨요.</li>
-            </ol>
-          </details>
-          {error && <p role="alert" className="rounded-lg bg-attention-bg p-3 text-sm font-semibold text-attention-fg">{error}</p>}
-          {notice && <p role="status" className="rounded-lg bg-checkin-bg p-3 text-xs font-semibold text-checkin-fg">{notice}</p>}
-          {loadFailed && <button className={BUTTON} disabled={saving || loading} onClick={() => void load()}>목록 다시 불러오기</button>}
-          {draft ? (
-            <form onSubmit={save} className="space-y-3 rounded-xl bg-white p-4 ring-1 ring-line">
-              <h3 className="text-sm font-bold">{editing ? editing.code + " 실사 기록 수정" : "실물 확인 · 등록"}</h3>
-              {!draft.equipmentId && <Field name="장비마스터 품목 찾기"><input className={INPUT} value={itemSearch} onChange={(e) => setItemSearch(e.target.value)} placeholder="예: FX6, HDMI, CAM-001" /></Field>}
-              {draft.equipmentId && (
-                <div className="flex items-start justify-between gap-2 rounded-lg bg-brand-50 px-3 py-2 text-brand-700">
-                  <div>
-                    <p className="text-xs">장비마스터 품목</p>
-                    <p className="font-bold">{linkedItem?.name ?? draft.description}</p>
-                    <p className="text-xs">{draft.equipmentId}</p>
-                  </div>
-                  <button type="button" className={BUTTON + " shrink-0"} onClick={() => {
-                    setDraft({ ...draft, equipmentId: null, description: draft.description === linkedItem?.name ? "" : draft.description });
-                    setQuantity("1");
-                  }}>품목 바꾸기</button>
-                </div>
-              )}
-              {!draft.equipmentId && itemSearch.trim() && (
-                <div className="space-y-1">
-                  {items.map((item) => (
-                    <button type="button" className={BUTTON + " block w-full text-left"} key={item.equipment_id} onClick={() => {
-                      setDraft({ ...draft, equipmentId: item.equipment_id, description: draft.description || item.name });
-                      setItemSearch("");
-                    }}>{item.name} · {item.equipment_id}</button>
-                  ))}
-                  {items.length === 0 && <p className="text-xs text-ink-mute">맞는 품목이 없으면 아래에 외형을 적고 저장한 뒤 사진을 추가하세요.</p>}
-                </div>
-              )}
-              {(!draft.equipmentId || draft.description !== linkedItem?.name) && <Field name="실물 이름 또는 외형"><input className={INPUT} required maxLength={160} value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} placeholder="예: HDMI 양쪽 같은 모양 · 검정 · 2m" /></Field>}
-              <div className="grid gap-3 sm:grid-cols-2">
-                <Field name="현재 위치"><input className={INPUT} required maxLength={100} value={draft.location} onChange={(e) => setDraft({ ...draft, location: e.target.value })} placeholder="예: A-01 / 검은 케이스" /></Field>
-                <Field name="실물 상태"><select className={INPUT} value={draft.condition} onChange={(e) => setDraft({ ...draft, condition: e.target.value as AuditCondition })}>{Object.entries(CONDITIONS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></Field>
-                <Field name="제조사 시리얼 · 있으면"><input className={INPUT} maxLength={100} autoCapitalize="characters" value={draft.serial} onChange={(e) => setDraft({ ...draft, serial: e.target.value })} /></Field>
-                <Field name="기존 빌리지 번호 · 있으면"><input className={INPUT} maxLength={80} autoCapitalize="characters" value={draft.previousMark} onChange={(e) => setDraft({ ...draft, previousMark: e.target.value })} /></Field>
-              </div>
-              <Field name="현장 메모"><textarea className={INPUT} maxLength={400} required={draft.condition === "damaged"} value={draft.note} onChange={(e) => setDraft({ ...draft, note: e.target.value })} placeholder="빠진 구성품, 헷갈리는 부분, 파손 위치" /></Field>
-              {canBatch && (
-                <Field name="같은 품목·같은 상태로 발급할 수량 (최대 25개)"><input className={INPUT} type="number" min={1} max={25} required value={quantity} onChange={(e) => setQuantity(e.target.value)} /></Field>
-              )}
-              <div className="flex gap-2">
-                <button type="submit" disabled={saving} className={PRIMARY}>{saving ? "저장 중…" : editing ? "수정 저장" : "실사 저장 · 번호 발급"}</button>
-                <button type="button" disabled={saving} className={BUTTON} onClick={() => { setDraft(null); setError(""); }}>목록으로</button>
-              </div>
-            </form>
-          ) : (
-            <>
-              {newCodes.length > 0 && <div className="rounded-xl bg-brand-50 p-3 text-sm ring-1 ring-brand-200"><b>방금 발급한 번호</b><p className="mt-1 font-mono text-xs leading-loose">{newCodes.join(" · ")}</p><button className={BUTTON + " mt-1"} disabled={saving} onClick={() => void perform(async () => { await navigator.clipboard.writeText(newCodes.join("\n")); setNotice("번호를 줄마다 복사했습니다."); })}>라벨용 번호 복사</button></div>}
-              <nav aria-label="재고 실사 메뉴" className="flex flex-wrap gap-2">{(Object.keys(FILTERS) as Filter[]).map((key) => (
-                <button className={filter === key ? PRIMARY : BUTTON} aria-pressed={filter === key} key={key} onClick={() => { setFilter(key); setVisibleLimit(50); }}>{FILTERS[key]}</button>
-              ))}</nav>
-              {filter !== "reconcile" && <>
-                <input aria-label="실물 검색" className={INPUT} value={search} placeholder="빌리지 번호, 모델명, 위치, 시리얼 검색" onChange={(e) => { setSearch(e.target.value); setVisibleLimit(50); }} />
-                <div className="flex flex-wrap gap-2">
-                  <button disabled={loading || saving} className={BUTTON} onClick={() => void load()}>새로고침</button>
-                  <button disabled={loading || loadFailed || units.length === 0} className={BUTTON} onClick={() => exportUnits(units)}>실물별 CSV</button>
-                </div>
-              </>}
-              {loading && <p role="status" className="text-xs text-ink-mute">실사 기록을 불러오는 중…</p>}
-              {filter === "reconcile" && <div className="space-y-3">
-                <section className="space-y-3 rounded-xl bg-white p-4 ring-1 ring-line">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div>
-                      <h3 className="font-bold">장비마스터</h3>
-                      <p className="mt-1 text-xs leading-relaxed text-ink-soft">실물에 적힌 모델명과 맞는 품목을 찾아 등록하세요. 보유는 원장 기준, 실사는 실제 확인한 수량이에요.</p>
-                    </div>
-                    {catalogStatus === "ready" && <span className="rounded-full bg-brand-50 px-2.5 py-1 text-xs font-bold text-brand-700">전체 {catalog.length}종</span>}
-                  </div>
-                  {catalogStatus === "loading" && <p role="status" className="text-sm text-ink-mute">장비마스터를 불러오는 중…</p>}
-                  {catalogStatus === "unavailable" && <div className="space-y-2">
-                    <p role="alert" className="text-sm text-attention-fg">장비마스터를 불러오지 못했습니다.</p>
-                    <button type="button" className={BUTTON} onClick={onReloadCatalog}>장비마스터 다시 불러오기</button>
-                  </div>}
-                  {catalogStatus === "ready" && <>
-                    <div className="grid gap-3 sm:grid-cols-[1fr_2fr]">
-                      <Field name="장비 분류"><select className={INPUT} value={selectedCategory} onChange={(event) => { setMasterCategory(event.target.value); setVisibleLimit(50); }}>
-                        <option value="">전체 분류 ({catalog.length}종)</option>
-                        {categories.map(([category, count]) => <option key={category} value={category}>{category} ({count}종)</option>)}
-                      </select></Field>
-                      <Field name="장비마스터 검색"><input className={INPUT} value={masterSearch} placeholder="예: FX3, CAM-001" onChange={(e) => { setMasterSearch(e.target.value); setVisibleLimit(50); }} /></Field>
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      <button type="button" className={BUTTON} disabled={loading || loadFailed || saving} onClick={() => openDraft()}>＋ 목록에 없거나 모델 모르는 실물</button>
-                      <button type="button" className={BUTTON} disabled={loading || loadFailed} onClick={exportResults}>품목별 실사 결과 CSV</button>
-                    </div>
-                  </>}
-                </section>
-                {catalogStatus === "ready" && <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-ink-mute">
-                  <span>{selectedCategory || "전체 분류"} · {reconciliationItems.length}종</span>
-                  {unassigned > 0 && <span>품목 확인 중 {unassigned}개</span>}
-                </div>}
-                <div className="space-y-2">
-                  {catalogStatus === "ready" && reconciliationItems.length === 0 && <p className="rounded-lg bg-white p-4 text-sm text-ink-mute">조건에 맞는 품목이 없습니다.</p>}
-                  {catalogStatus === "ready" && reconciliationItems.slice(0, visibleLimit).map((item) => {
-                    const counts = loading || loadFailed ? undefined : byItem.get(item.equipment_id);
-                    const check = loading || loadFailed ? undefined : checks[item.equipment_id];
-                    const current = check && currentAuditCheck(check, counts?.unitNumbers ?? NO_NUMBERS);
-                    const shownCount = loading || loadFailed ? "–" : counts?.found ?? (current && ["checked", "not_found"].includes(check.result) ? 0 : "미확인");
-                    const result = current ? CHECK_RESULTS[check.result] : check ? "실물 기록 변경 · 재대조" : null;
-                    return (
-                      <article key={item.equipment_id} className="space-y-2 rounded-lg bg-white p-3 text-xs ring-1 ring-line">
-                        <div className="flex flex-wrap items-baseline justify-between gap-2">
-                          <span className="text-sm font-bold">{item.name}<span className="ml-1 text-xs font-normal text-ink-mute">{item.equipment_id}</span></span>
-                          <span className="text-ink-soft">보유 {item.stock_total ?? "미기록"} · 실사 {shownCount} · 부착 {loading || loadFailed ? "–" : counts?.marked ?? 0}</span>
-                        </div>
-                        {counts && <p className="text-ink-mute">정상 {counts.conditions.normal} · 정비 {counts.conditions.repair} · 파손 {counts.conditions.damaged} · 상태 미확인 {counts.conditions.unknown}</p>}
-                        {result && check && <div><b>{result}</b>{check.note && <p className="mt-1 break-words text-ink-mute">{check.note}</p>}</div>}
-                        {checkDraft?.equipmentId === item.equipment_id ? (
-                          <form className="space-y-2 rounded-lg bg-paper p-2" onSubmit={saveCheck}>
-                            <Field name="확인 결과"><select className={INPUT} value={checkDraft.result} onChange={(e) => setCheckDraft({ ...checkDraft, result: e.target.value as CheckResult })}>
-                              {Object.entries(CHECK_RESULTS).filter(([value]) => value !== "not_found" || !counts).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-                            </select></Field>
-                            <Field name="확인 근거"><input className={INPUT} maxLength={400} required={checkDraft.result !== "checked" || !counts} placeholder="확인한 위치, 거래번호 또는 반납 예정일" value={checkDraft.note} onChange={(e) => setCheckDraft({ ...checkDraft, note: e.target.value })} /></Field>
-                            <div className="flex gap-2">
-                              <button type="submit" className={PRIMARY} disabled={saving}>결과 저장</button>
-                              <button type="button" className={BUTTON} disabled={saving} onClick={() => setCheckDraft(null)}>닫기</button>
-                            </div>
-                          </form>
-                        ) : (
-                          <div className="flex flex-wrap gap-2">
-                            <button className={PRIMARY + " px-3 text-xs"} disabled={loading || loadFailed || saving} onClick={() => openDraft(undefined, item)}>이 품목 실물 등록</button>
-                            <button className={BUTTON} disabled={loading || loadFailed || saving} onClick={() => setCheckDraft({ equipmentId: item.equipment_id, result: current ? check.result : counts ? "checked" : "uncertain", note: check?.note ?? "" })}>확인 결과·예외 기록</button>
-                          </div>
-                        )}
-                      </article>
-                    );
-                  })}
-                  {catalogStatus === "ready" && reconciliationItems.length > visibleLimit && <button className={BUTTON} onClick={() => setVisibleLimit(visibleLimit + 50)}>품목 더 보기</button>}
-                </div>
-              </div>}
-              {!loading && filter !== "reconcile" && displayed.length === 0 && <p className="rounded-lg bg-white p-4 text-sm text-ink-mute">아직 표시할 실사 기록이 없습니다.</p>}
-              {filter !== "reconcile" && displayed.slice(0, visibleLimit).map((unit) => (
-                <article key={unit.unitNo} className="rounded-xl bg-white p-3 ring-1 ring-line">
-                  <button className="flex w-full items-start justify-between gap-2 text-left" aria-expanded={expanded === unit.unitNo} disabled={saving} onClick={() => toggle(unit)}>
-                    <span className="min-w-0 break-words"><b className="text-sm">{unit.code} · {unit.description}</b><span className="mt-0.5 block text-xs text-ink-mute">{unit.location} · {CONDITIONS[unit.condition]}{!unit.equipmentId && " · 품목 확인 필요"}</span></span>
-                    <span className="shrink-0 rounded-full bg-paper px-2 py-1 text-xs font-bold">{unit.voidReason ? "발급 취소" : unit.markedAt ? "부착 완료" : "부착 대기"}</span>
-                  </button>
-                  {expanded === unit.unitNo && <div className="mt-2 space-y-2 border-t border-line pt-2 text-xs">
-                    {unit.voidReason && <p>취소 사유 · {unit.voidReason}</p>}
-                    {unit.equipmentId && <p>연결 품목 · {unit.equipmentId}</p>}
-                    {unit.serial && <p>제조사 시리얼 · {unit.serial}</p>}
-                    {unit.previousMark && <p>기존 번호 · {unit.previousMark}</p>}
-                    {unit.note && <p className="whitespace-pre-wrap break-words">{unit.note}</p>}
-                    {!unit.voidReason && <>
-                      {!unit.markedAt && <label className="flex items-center gap-2 rounded-lg bg-brand-50 p-2"><input type="checkbox" checked={verifiedCode} onChange={(e) => setVerifiedCode(e.target.checked)} />실물에 {unit.code}를 붙이고 화면의 번호와 대조했어요.</label>}
-                      <div className="flex flex-wrap gap-2">
-                        {unit.markedAt
-                          ? <button disabled={saving} className={BUTTON} onClick={() => void action(unit, "relabel")}>라벨 떨어짐 · 재부착</button>
-                          : <button disabled={saving || !verifiedCode} className={PRIMARY} onClick={() => void action(unit, "mark")}>부착 확인</button>}
-                        <button disabled={saving} className={BUTTON} onClick={() => openDraft(unit)}>기록 수정</button>
-                      </div>
-                      <Field name="현장 사진 · 장비와 모델명 또는 단자가 보이게">
-                        <input type="file" className="mt-2 block max-w-full" aria-label="현장 사진" accept="image/*" disabled={saving} onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          e.target.value = "";
-                          if (!file) return;
-                          void perform(async () => {
-                            const image = await compressInventoryAuditEvidence(file);
-                            const saved = await request("?unitNo=" + unit.unitNo + "&revision=" + unit.revision, { method: "PUT", headers: { "content-type": "image/jpeg" }, body: image });
-                            merge([saved.unit]);
-                            setPhotoUrl("");
-                            setNotice(unit.code + " · 사진 저장 완료");
-                          });
-                        }} />
-                      </Field>
-                    </>}
-                    {unit.hasPhoto && <button disabled={saving} className={BUTTON} onClick={() => void perform(async () => {
-                      const data = await request("?photo=" + unit.unitNo);
-                      setPhotoUrl(data.photoUrl);
-                    })}>저장 사진 보기</button>}
-                    {photoUrl && <a href={photoUrl} target="_blank" rel="noreferrer" className="ml-2 font-bold text-brand-700 underline">사진 열기</a>}
-                    {owner && !unit.voidReason && <details>
-                      <summary className="cursor-pointer text-ink-mute">잘못 발급한 번호 취소</summary>
-                      <Field name="취소 사유"><input className={INPUT} maxLength={400} value={voidReason} onChange={(e) => setVoidReason(e.target.value)} placeholder="예: 같은 실물을 두 번 발급함" /></Field>
-                      <button className={BUTTON + " mt-2"} disabled={saving || !voidReason.trim()} onClick={() => void action(unit, "void")}>번호 발급 취소</button>
-                    </details>}
-                  </div>}
-                </article>
-              ))}
-              {filter !== "reconcile" && displayed.length > visibleLimit && <button className={BUTTON} onClick={() => setVisibleLimit(visibleLimit + 50)}>실물 더 보기</button>}
-            </>
-          )}
+    <section ref={workspace} aria-labelledby="audit-workspace-title" className="mx-auto max-w-3xl scroll-mt-24 space-y-3">
+      <header className="flex flex-wrap items-start justify-between gap-2 rounded-xl bg-white p-3.5 ring-1 ring-line">
+        <div>
+          <h2 id="audit-workspace-title" className="text-base font-bold text-ink">재고 실사 · 번호 부착</h2>
+          <p className="mt-1 text-xs text-ink-mute">실사 {found}개 · 부착 {marked}개 · 대기 {pending}개 · 확인 필요 {review}개</p>
         </div>
-      </div>
-    </div>
+        {history.length > 0 && (
+          <details className="p-1.5 text-xs text-ink-mute">
+            <summary className="cursor-pointer font-semibold">이전 실사 기록</summary>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {history.map((session) => (
+                <button key={session.id} type="button" className={BUTTON} onClick={() => setPriorId(session.id)}>
+                  {new Date(session.started_at).toLocaleDateString("ko-KR", { timeZone: "Asia/Seoul" })} 기록 보기
+                </button>
+              ))}
+            </div>
+          </details>
+        )}
+      </header>
+      <details className="rounded-xl bg-white p-3 ring-1 ring-line">
+        <summary className="cursor-pointer text-sm font-bold">처음 하는 직원이라면</summary>
+        <ol className="mt-2 list-decimal space-y-1.5 pl-5 text-xs leading-relaxed text-ink-soft">
+          <li>장비마스터에서 오늘 확인할 분류를 골라요. 실물에 적힌 모델명과 같은 품목에서 실물 등록을 누르세요.</li>
+          <li>장비에 적힌 모델명을 찾으세요. 케이블 양쪽 단자와 길이를 기록해요. 모르겠으면 품목 연결을 비우고 외형을 적은 뒤 사진을 추가해요.</li>
+          <li>기존 번호가 보이면 먼저 검색해요. 같은 실물이 있으면 그 기록만 열어요. 제조사 시리얼과 빌리지 번호는 입력칸이 따로 있어요.</li>
+          <li>실물 확인을 저장하면 실사 수량에 포함돼요. 새 번호를 발급받은 뒤 케이블은 끝 가까운 피복에, 장비는 평평한 면에 붙여요. 단자·통풍구·조작부·제조사 표시는 가리지 않아요.</li>
+          <li>붙인 번호를 화면과 대조해 부착을 확인하고 제자리에 돌려놓아요. 선반에 없는 장비는 장비마스터에서 확인한 위치나 반납 근거를 남겨요.</li>
+        </ol>
+      </details>
+      {!draft && error && <p role="alert" className="rounded-lg bg-attention-bg p-3 text-sm font-semibold text-attention-fg">{error}</p>}
+      {notice && <p role="status" className="rounded-lg bg-checkin-bg p-3 text-xs font-semibold text-checkin-fg">{notice}</p>}
+      {loadFailed && <button className={BUTTON} disabled={saving || loading} onClick={() => void load()}>목록 다시 불러오기</button>}
+      <dialog
+        ref={draftDialog}
+        aria-labelledby="audit-draft-title"
+        className="fixed inset-0 m-auto max-h-[calc(100dvh-2rem)] w-11/12 max-w-xl overflow-y-auto rounded-xl bg-white p-4 text-ink shadow-pop backdrop:bg-ink/40"
+        onCancel={(event) => { event.preventDefault(); dismissDraft(); }}
+      >
+        {draft && <form onSubmit={save} className="space-y-3">
+          <h3 id="audit-draft-title" className="text-sm font-bold">{editing ? editing.code + " 실사 기록 수정" : "실물 확인 · 등록"}</h3>
+          {!draft.equipmentId && <Field name="장비마스터 품목 찾기"><input className={INPUT} value={itemSearch} onChange={(e) => setItemSearch(e.target.value)} placeholder="예: FX6, HDMI, CAM-001" /></Field>}
+          {draft.equipmentId && (
+            <div className="flex items-start justify-between gap-2 rounded-lg bg-brand-50 px-3 py-2 text-brand-700">
+              <div>
+                <p className="text-xs">장비마스터 품목</p>
+                <p className="font-bold">{linkedItem?.name ?? draft.description}</p>
+                <p className="text-xs">{draft.equipmentId}</p>
+              </div>
+              <button type="button" className={BUTTON + " shrink-0"} onClick={() => {
+                setDraft({ ...draft, equipmentId: null, description: draft.description === linkedItem?.name ? "" : draft.description });
+                setQuantity("1");
+              }}>품목 바꾸기</button>
+            </div>
+          )}
+          {!draft.equipmentId && itemSearch.trim() && (
+            <div className="space-y-1">
+              {items.map((item) => (
+                <button type="button" className={BUTTON + " block w-full text-left"} key={item.equipment_id} onClick={() => {
+                  setDraft({ ...draft, equipmentId: item.equipment_id, description: draft.description || item.name });
+                  setItemSearch("");
+                }}>{item.name} · {item.equipment_id}</button>
+              ))}
+              {items.length === 0 && <p className="text-xs text-ink-mute">맞는 품목이 없으면 아래에 외형을 적고 저장한 뒤 사진을 추가하세요.</p>}
+            </div>
+          )}
+          {(!draft.equipmentId || draft.description !== linkedItem?.name) && <Field name="실물 이름 또는 외형"><input className={INPUT} required maxLength={160} value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} placeholder="예: HDMI 양쪽 같은 모양 · 검정 · 2m" /></Field>}
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field name="현재 위치"><input className={INPUT} required maxLength={100} value={draft.location} onChange={(e) => setDraft({ ...draft, location: e.target.value })} placeholder="예: A-01 / 검은 케이스" /></Field>
+            <Field name="실물 상태"><select className={INPUT} value={draft.condition} onChange={(e) => setDraft({ ...draft, condition: e.target.value as AuditCondition })}>{Object.entries(CONDITIONS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></Field>
+            <Field name="제조사 시리얼 · 있으면"><input className={INPUT} maxLength={100} autoCapitalize="characters" value={draft.serial} onChange={(e) => setDraft({ ...draft, serial: e.target.value })} /></Field>
+            <Field name="기존 빌리지 번호 · 있으면"><input className={INPUT} maxLength={80} autoCapitalize="characters" value={draft.previousMark} onChange={(e) => setDraft({ ...draft, previousMark: e.target.value })} /></Field>
+          </div>
+          <Field name="현장 메모"><textarea className={INPUT} maxLength={400} required={draft.condition === "damaged"} value={draft.note} onChange={(e) => setDraft({ ...draft, note: e.target.value })} placeholder="빠진 구성품, 헷갈리는 부분, 파손 위치" /></Field>
+          {canBatch && (
+            <Field name="같은 품목·같은 상태로 발급할 수량 (최대 25개)"><input className={INPUT} type="number" min={1} max={25} required value={quantity} onChange={(e) => setQuantity(e.target.value)} /></Field>
+          )}
+          {error && <p role="alert" className="rounded-lg bg-attention-bg p-3 text-sm font-semibold text-attention-fg">{error}</p>}
+          <div className="flex gap-2">
+            <button type="submit" disabled={saving} className={PRIMARY}>{saving ? "저장 중…" : editing ? "수정 저장" : "실사 저장 · 번호 발급"}</button>
+            <button type="button" disabled={saving} className={BUTTON} onClick={dismissDraft}>목록으로</button>
+          </div>
+        </form>}
+      </dialog>
+      {newCodes.length > 0 && <div className="rounded-xl bg-brand-50 p-3 text-sm ring-1 ring-brand-200"><b>방금 발급한 번호</b><p className="mt-1 font-mono text-xs leading-loose">{newCodes.join(" · ")}</p><button className={BUTTON + " mt-1"} disabled={saving} onClick={() => void perform(async () => { await navigator.clipboard.writeText(newCodes.join("\n")); setNotice("번호를 줄마다 복사했습니다."); })}>라벨용 번호 복사</button></div>}
+      <nav aria-label="재고 실사 메뉴" className="flex flex-wrap gap-2">{(Object.keys(FILTERS) as Filter[]).map((key) => (
+        <button className={filter === key ? PRIMARY : BUTTON} aria-pressed={filter === key} key={key} onClick={() => { setFilter(key); setVisibleLimit(50); }}>{FILTERS[key]}</button>
+      ))}</nav>
+      {filter !== "reconcile" && <>
+        <input aria-label="실물 검색" className={INPUT} value={search} placeholder="빌리지 번호, 모델명, 위치, 시리얼 검색" onChange={(e) => { setSearch(e.target.value); setVisibleLimit(50); }} />
+        <div className="flex flex-wrap gap-2">
+          <button disabled={loading || saving} className={BUTTON} onClick={() => void load()}>새로고침</button>
+          <button disabled={loading || loadFailed || units.length === 0} className={BUTTON} onClick={() => exportUnits(units)}>실물별 CSV</button>
+        </div>
+      </>}
+      {loading && <p role="status" className="text-xs text-ink-mute">실사 기록을 불러오는 중…</p>}
+      {filter === "reconcile" && <div className="space-y-3">
+        <section className="space-y-3 rounded-xl bg-white p-4 ring-1 ring-line">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h3 className="font-bold">장비마스터</h3>
+              <p className="mt-1 text-xs leading-relaxed text-ink-soft">실물에 적힌 모델명과 맞는 품목을 찾아 등록하세요. 보유는 원장 기준, 실사는 실제 확인한 수량이에요.</p>
+            </div>
+            {catalogStatus === "ready" && <span className="rounded-full bg-brand-50 px-2.5 py-1 text-xs font-bold text-brand-700">전체 {catalog.length}종</span>}
+          </div>
+          {catalogStatus === "loading" && <p role="status" className="text-sm text-ink-mute">장비마스터를 불러오는 중…</p>}
+          {catalogStatus === "unavailable" && <div className="space-y-2">
+            <p role="alert" className="text-sm text-attention-fg">장비마스터를 불러오지 못했습니다.</p>
+            <button type="button" className={BUTTON} onClick={onReloadCatalog}>장비마스터 다시 불러오기</button>
+          </div>}
+          {catalogStatus === "ready" && <>
+            <div className="grid gap-3 sm:grid-cols-[1fr_2fr]">
+              <Field name="장비 분류"><select className={INPUT} value={selectedCategory} onChange={(event) => { setMasterCategory(event.target.value); setVisibleLimit(50); }}>
+                <option value="">전체 분류 ({catalog.length}종)</option>
+                {categories.map(([category, count]) => <option key={category} value={category}>{category} ({count}종)</option>)}
+              </select></Field>
+              <Field name="장비마스터 검색"><input className={INPUT} value={masterSearch} placeholder="예: FX3, CAM-001" onChange={(e) => { setMasterSearch(e.target.value); setVisibleLimit(50); }} /></Field>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className={BUTTON} disabled={loading || loadFailed || saving} onClick={() => openDraft()}>＋ 목록에 없거나 모델 모르는 실물</button>
+              <button type="button" className={BUTTON} disabled={loading || loadFailed} onClick={exportResults}>품목별 실사 결과 CSV</button>
+            </div>
+          </>}
+        </section>
+        {catalogStatus === "ready" && <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-ink-mute">
+          <span>{selectedCategory || "전체 분류"} · {reconciliationItems.length}종</span>
+          {unassigned > 0 && <span>품목 확인 중 {unassigned}개</span>}
+        </div>}
+        <div className="space-y-2">
+          {catalogStatus === "ready" && reconciliationItems.length === 0 && <p className="rounded-lg bg-white p-4 text-sm text-ink-mute">조건에 맞는 품목이 없습니다.</p>}
+          {catalogStatus === "ready" && reconciliationItems.slice(0, visibleLimit).map((item) => {
+            const counts = loading || loadFailed ? undefined : byItem.get(item.equipment_id);
+            const check = loading || loadFailed ? undefined : checks[item.equipment_id];
+            const current = check && currentAuditCheck(check, counts?.unitNumbers ?? NO_NUMBERS);
+            const shownCount = loading || loadFailed ? "–" : counts?.found ?? (current && ["checked", "not_found"].includes(check.result) ? 0 : "미확인");
+            const result = current ? CHECK_RESULTS[check.result] : check ? "실물 기록 변경 · 재대조" : null;
+            return (
+              <article key={item.equipment_id} className="space-y-2 rounded-lg bg-white p-3 text-xs ring-1 ring-line">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <span className="text-sm font-bold">{item.name}<span className="ml-1 text-xs font-normal text-ink-mute">{item.equipment_id}</span></span>
+                  <span className="text-ink-soft">보유 {item.stock_total ?? "미기록"} · 실사 {shownCount} · 부착 {loading || loadFailed ? "–" : counts?.marked ?? 0}</span>
+                </div>
+                {counts && <p className="text-ink-mute">정상 {counts.conditions.normal} · 정비 {counts.conditions.repair} · 파손 {counts.conditions.damaged} · 상태 미확인 {counts.conditions.unknown}</p>}
+                {result && check && <div><b>{result}</b>{check.note && <p className="mt-1 break-words text-ink-mute">{check.note}</p>}</div>}
+                {checkDraft?.equipmentId === item.equipment_id ? (
+                  <form className="space-y-2 rounded-lg bg-paper p-2" onSubmit={saveCheck}>
+                    <Field name="확인 결과"><select className={INPUT} value={checkDraft.result} onChange={(e) => setCheckDraft({ ...checkDraft, result: e.target.value as CheckResult })}>
+                      {Object.entries(CHECK_RESULTS).filter(([value]) => value !== "not_found" || !counts).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                    </select></Field>
+                    <Field name="확인 근거"><input className={INPUT} maxLength={400} required={checkDraft.result !== "checked" || !counts} placeholder="확인한 위치, 거래번호 또는 반납 예정일" value={checkDraft.note} onChange={(e) => setCheckDraft({ ...checkDraft, note: e.target.value })} /></Field>
+                    <div className="flex gap-2">
+                      <button type="submit" className={PRIMARY} disabled={saving}>결과 저장</button>
+                      <button type="button" className={BUTTON} disabled={saving} onClick={() => setCheckDraft(null)}>닫기</button>
+                    </div>
+                  </form>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    <button className={PRIMARY + " px-3 text-xs"} disabled={loading || loadFailed || saving} onClick={() => openDraft(undefined, item)}>이 품목 실물 등록</button>
+                    <button className={BUTTON} disabled={loading || loadFailed || saving} onClick={() => setCheckDraft({ equipmentId: item.equipment_id, result: current ? check.result : counts ? "checked" : "uncertain", note: check?.note ?? "" })}>확인 결과·예외 기록</button>
+                  </div>
+                )}
+              </article>
+            );
+          })}
+          {catalogStatus === "ready" && reconciliationItems.length > visibleLimit && <button className={BUTTON} onClick={() => setVisibleLimit(visibleLimit + 50)}>품목 더 보기</button>}
+        </div>
+      </div>}
+      {!loading && filter !== "reconcile" && displayed.length === 0 && <p className="rounded-lg bg-white p-4 text-sm text-ink-mute">아직 표시할 실사 기록이 없습니다.</p>}
+      {filter !== "reconcile" && displayed.slice(0, visibleLimit).map((unit) => (
+        <article key={unit.unitNo} className="rounded-xl bg-white p-3 ring-1 ring-line">
+          <button className="flex w-full items-start justify-between gap-2 text-left" aria-expanded={expanded === unit.unitNo} disabled={saving} onClick={() => toggle(unit)}>
+            <span className="min-w-0 break-words"><b className="text-sm">{unit.code} · {unit.description}</b><span className="mt-0.5 block text-xs text-ink-mute">{unit.location} · {CONDITIONS[unit.condition]}{!unit.equipmentId && " · 품목 확인 필요"}</span></span>
+            <span className="shrink-0 rounded-full bg-paper px-2 py-1 text-xs font-bold">{unit.voidReason ? "발급 취소" : unit.markedAt ? "부착 완료" : "부착 대기"}</span>
+          </button>
+          {expanded === unit.unitNo && <div className="mt-2 space-y-2 border-t border-line pt-2 text-xs">
+            {unit.voidReason && <p>취소 사유 · {unit.voidReason}</p>}
+            {unit.equipmentId && <p>연결 품목 · {unit.equipmentId}</p>}
+            {unit.serial && <p>제조사 시리얼 · {unit.serial}</p>}
+            {unit.previousMark && <p>기존 번호 · {unit.previousMark}</p>}
+            {unit.note && <p className="whitespace-pre-wrap break-words">{unit.note}</p>}
+            {!unit.voidReason && <>
+              {!unit.markedAt && <label className="flex items-center gap-2 rounded-lg bg-brand-50 p-2"><input type="checkbox" checked={verifiedCode} onChange={(e) => setVerifiedCode(e.target.checked)} />실물에 {unit.code}를 붙이고 화면의 번호와 대조했어요.</label>}
+              <div className="flex flex-wrap gap-2">
+                {unit.markedAt
+                  ? <button disabled={saving} className={BUTTON} onClick={() => void action(unit, "relabel")}>라벨 떨어짐 · 재부착</button>
+                  : <button disabled={saving || !verifiedCode} className={PRIMARY} onClick={() => void action(unit, "mark")}>부착 확인</button>}
+                <button disabled={saving} className={BUTTON} onClick={() => openDraft(unit)}>기록 수정</button>
+              </div>
+              <Field name="현장 사진 · 장비와 모델명 또는 단자가 보이게">
+                <input type="file" className="mt-2 block max-w-full" aria-label="현장 사진" accept="image/*" disabled={saving} onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  if (!file) return;
+                  void perform(async () => {
+                    const image = await compressInventoryAuditEvidence(file);
+                    const saved = await request("?unitNo=" + unit.unitNo + "&revision=" + unit.revision, { method: "PUT", headers: { "content-type": "image/jpeg" }, body: image });
+                    merge([saved.unit]);
+                    setPhotoUrl("");
+                    setNotice(unit.code + " · 사진 저장 완료");
+                  });
+                }} />
+              </Field>
+            </>}
+            {unit.hasPhoto && <button disabled={saving} className={BUTTON} onClick={() => void perform(async () => {
+              const data = await request("?photo=" + unit.unitNo);
+              setPhotoUrl(data.photoUrl);
+            })}>저장 사진 보기</button>}
+            {photoUrl && <a href={photoUrl} target="_blank" rel="noreferrer" className="ml-2 font-bold text-brand-700 underline">사진 열기</a>}
+            {owner && !unit.voidReason && <details>
+              <summary className="cursor-pointer text-ink-mute">잘못 발급한 번호 취소</summary>
+              <Field name="취소 사유"><input className={INPUT} maxLength={400} value={voidReason} onChange={(e) => setVoidReason(e.target.value)} placeholder="예: 같은 실물을 두 번 발급함" /></Field>
+              <button className={BUTTON + " mt-2"} disabled={saving || !voidReason.trim()} onClick={() => void action(unit, "void")}>번호 발급 취소</button>
+            </details>}
+          </div>}
+        </article>
+      ))}
+      {filter !== "reconcile" && displayed.length > visibleLimit && <button className={BUTTON} onClick={() => setVisibleLimit(visibleLimit + 50)}>실물 더 보기</button>}
+      {priorId && <InventoryAuditReview sessionId={priorId} readOnly onClose={() => setPriorId(null)} onChanged={loadHistory} />}
+    </section>
   );
 }
 
