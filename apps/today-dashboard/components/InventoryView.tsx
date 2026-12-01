@@ -798,7 +798,12 @@ export function InventoryView() {
       </header>
 
       <main className="flex-1 space-y-3.5 p-3 pb-24">
-        <InventoryUnitMarks catalog={activeRows.filter((row) => row.equipment_id !== SYS_EQUIPMENT_ID)} onLegacyLockChange={handleAuditLockChange} />
+        <InventoryUnitMarks
+          catalog={activeRows.filter((row) => row.equipment_id !== SYS_EQUIPMENT_ID)}
+          catalogStatus={phase}
+          onReloadCatalog={load}
+          onLegacyLockChange={handleAuditLockChange}
+        />
 
         {phase === "loading" && <div className="py-16 text-center text-[14px] text-ink-faint">불러오는 중…</div>}
 
