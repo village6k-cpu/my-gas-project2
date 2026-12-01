@@ -30,8 +30,6 @@ const FollowUpView = dynamic(() => import("@/components/FollowUpView").then((mod
   loading: () => <PaneLoading label="후속조치" />,
 });
 
-const IncidentView = dynamic(() => import("@/components/IncidentView").then(mod => mod.IncidentView), {ssr:false,loading:()=> <PaneLoading label="사건·주의" />});
-
 const OperationsView = dynamic(() => import("@/components/OperationsView").then((mod) => mod.OperationsView), {
   ssr: false,
   loading: () => <PaneLoading label="운영판" />,
@@ -72,8 +70,8 @@ const Pane = memo(function Pane({
   return <div className={active ? "" : "hidden"}>{passActive ? <View active={active} /> : <View />}</div>;
 });
 
-// PC(lg+): 좌측 레일(4섹션) + 가운데 선택 섹션 + 우측 오늘일정 고정(좁은 컬럼이라 더 잘 보임).
-// 모바일(<lg): 하단 탭바 5섹션 + 단일 콘텐츠(오늘일정 포함). 방문한 뷰는 mount 유지 → 전환 즉시.
+// PC(lg+): 좌측 레일 + 가운데 선택 섹션 + 우측 오늘일정 고정(좁은 컬럼이라 더 잘 보임).
+// 모바일(<lg): 하단 탭바 + 단일 콘텐츠(오늘일정 포함). 방문한 뷰는 mount 유지 → 전환 즉시.
 function useIsLg() {
   const [lg, setLg] = useState(false);
   useEffect(() => {
@@ -98,7 +96,7 @@ export function AppShell({ initial = "today" }: { initial?: NavKey }) {
     setView((current) => (current === next ? current : next));
   }, []);
 
-  // PC에선 오늘일정이 우측 고정이라 메인엔 4섹션만 — view가 today면 메인은 스케줄로.
+  // PC에서 오늘 일정은 우측에 표시하고 메인에는 스케줄을 연다.
   const mainView: NavKey = isLg && view === "today" ? "schedule" : view;
   const active: NavKey = isLg ? mainView : view;
 
@@ -124,7 +122,6 @@ export function AppShell({ initial = "today" }: { initial?: NavKey }) {
         {!isLg && pane("today", TodayView)}
         {pane("schedule", ScheduleView)}
         {pane("follow", FollowUpView, true)}
-        {pane("incidents", IncidentView, true)}
         {pane("operations", OperationsView, true)}
         {pane("payments", PaymentsView, true)}
         {pane("confirm", ConfirmView)}

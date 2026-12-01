@@ -1,8 +1,7 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { authFetch } from "@/lib/data/authFetch";
-import { ChevronRight, Refresh, Search } from "@/components/icons";
-import { ViewHeader } from "@/components/ViewHeader";
+import { ChevronRight, Search } from "@/components/icons";
 
 type Evidence = { source: string; item: string|null; link: string|null; body: string };
 type Case = {case_key:string;trade_id:string|null;occurred_at:string;evidence_hash:string;evidence:Evidence[];next_trade_id:string|null;next_at:string|null;next_item:string|null};
@@ -33,11 +32,11 @@ function stateTone(value:string) {
   if (value === "확인 필요" || value === "새 근거 확인") return "bg-attention-bg text-attention-fg";
   return "bg-paper text-ink-soft";
 }
-export function IncidentView({active=true}:{active?:boolean}){
+export function IncidentView({ active = true, refreshVersion = 0 }: { active?: boolean; refreshVersion?: number }) {
   const [data,setData]=useState<Data|null>(null),[err,setErr]=useState(""),[busy,setBusy]=useState(false);
   const [filter,setFilter]=useState<typeof filters[number]>("최근 확인"),[search,setSearch]=useState(""),[selected,setSelected]=useState(""),[note,setNote]=useState(""),[saving,setSaving]=useState(false);
   const load=useCallback(async(signal?:AbortSignal)=>{setBusy(true);try{const res=await authFetch("/api/incidents",{cache:"no-store",signal});const body=await res.json();if(!res.ok)throw Error(body.error||"조회 실패");if(!signal?.aborted){setData(body);setErr("")}}catch(e){if(!signal?.aborted)setErr(e instanceof Error?e.message:"조회 실패")}finally{if(!signal?.aborted)setBusy(false)}},[]);
-  useEffect(()=>{if(!active)return;const controller=new AbortController();void load(controller.signal);return ()=>controller.abort()},[active,load]);
+  useEffect(()=>{if(!active)return;const controller=new AbortController();void load(controller.signal);return ()=>controller.abort()},[active,load,refreshVersion]);
   const byKey=useMemo(()=>{const m=new Map<string,Review[]>();for(const r of data?.reviews||[]){const a=m.get(r.case_key)||[];a.push(r);m.set(r.case_key,a)}return m},[data]);
   const last=(c:Case)=>byKey.get(c.case_key)?.at(-1);
   const status=(c:Case)=>{const r=last(c);return !r?"검토 전":r.evidence_hash===c.evidence_hash?r.state:"새 근거 확인"};
@@ -97,24 +96,17 @@ export function IncidentView({active=true}:{active?:boolean}){
           </div>
         </>;
   return (
-    <section className="flex min-h-screen min-w-0 flex-col bg-paper">
-      <header className="safe-top sticky top-0 z-30 border-b border-line/70 bg-paper/95 backdrop-blur-md">
-        <ViewHeader title="사건·주의사항">
-          <button aria-label="새로고침" disabled={busy} onClick={()=>load()} className="tap flex h-9 w-9 items-center justify-center rounded-full bg-white text-ink-soft ring-1 ring-line/70">
-            <Refresh className={"h-4 w-4 "+(busy?"animate-spin":"")} />
-          </button>
-        </ViewHeader>
-        <div className="overflow-x-auto px-3 pb-2">
-          <div role="group" aria-label="사건 보기" className="flex w-max gap-1.5 p-px">
-            {filters.map(f => <button key={f} aria-pressed={filter === f}
-              className={"tap rounded-full px-3 py-2 text-[13px] font-extrabold "+(filter===f?"bg-ink text-white":"bg-white text-ink-soft ring-1 ring-line/70")}
-              onClick={()=>{setFilter(f);setSelected("");setNote("")}}>{f}</button>)}
-          </div>
+    <section aria-labelledby="incidents-title" className="min-w-0">
+      <div className="overflow-x-auto border-b border-line/50 px-3 py-2">
+        <div role="group" aria-label="사건 보기" className="flex w-max gap-1.5 p-px">
+          {filters.map(f => <button key={f} aria-pressed={filter === f}
+            className={"tap rounded-full px-3 py-2 text-[13px] font-extrabold "+(filter===f?"bg-ink text-white":"bg-white text-ink-soft ring-1 ring-line/70")}
+            onClick={()=>{setFilter(f);setSelected("");setNote("")}}>{f}</button>)}
         </div>
-      </header>
+      </div>
       <div className="min-w-0 space-y-3 px-3 pb-24 pt-4 lg:px-4">
         <div className="flex items-baseline justify-between gap-3 px-1">
-          <h1 className="text-[19px] font-extrabold tracking-tight text-ink">사건·주의사항</h1>
+          <h2 id="incidents-title" className="text-[19px] font-extrabold tracking-tight text-ink">사건·주의사항</h2>
           {data && <span className="text-sm font-bold tabular-nums text-ink-soft">{count}{filter==="반복 품목"?"개 품목":"건"}</span>}
         </div>
         <label className="flex items-center gap-2 rounded-xl border border-line bg-white px-3 focus-within:ring-2 focus-within:ring-accent-600">

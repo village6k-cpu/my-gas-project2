@@ -1,2 +1,5 @@
-import { AppShell } from "@/components/AppShell";
-export default function IncidentsPage(){return <AppShell initial="incidents" />}
+import { redirect } from "next/navigation";
+
+export default function IncidentsPage() {
+  redirect("/follow-ups?section=incidents");
+}

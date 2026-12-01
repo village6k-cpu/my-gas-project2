@@ -20,13 +20,12 @@ function sourceBlock(source, startMarker, endMarker) {
 test("후속조치 폴링: 숨김 pane·백그라운드 탭에서 멈추고 복귀 시 즉시 1회 로드한다", () => {
   const follow = read("components/FollowUpView.tsx");
   assert.match(follow, /active:\s*paneActive\s*=\s*true\s*\}:\s*\{\s*active\?:\s*boolean/, "active prop을 선택적으로 받아야 한다");
-  assert.match(follow, /if \(!paneActive\) return;/, "비활성 pane이면 인터벌을 걸지 않아야 한다");
-  assert.match(follow, /document\.hidden/, "백그라운드 탭 가드(document.hidden)가 있어야 한다");
-  assert.match(follow, /visibilitychange/, "탭 복귀 시 즉시 로드하는 리스너가 있어야 한다");
-  const polling = sourceBlock(follow, "if (!paneActive) return;", "const model = snapshot");
+  const polling = sourceBlock(follow, "if (!paneActive || !isInboxSection(section)) return;", "}, [paneActive]);");
+  assert.match(polling, /document\.hidden/, "백그라운드 탭 가드(document.hidden)가 있어야 한다");
+  assert.match(polling, /visibilitychange/, "탭 복귀 시 즉시 로드하는 리스너가 있어야 한다");
   const dependencies = polling.match(/\}, \[([^\]]+)\]\);/)[1].split(",").map(value => value.trim());
-  for (const name of ["status", "load", "paneActive"]) assert.ok(dependencies.includes(name), `${name}가 폴링 의존성에 포함되어야 한다`);
-  assert.match(follow, /section === "automation" \|\| section === "invoices" \|\| section === "owner"/, "독립 섹션에서는 일반 업무 폴링을 멈춘다");
+  for (const name of ["status", "after", "section", "load", "paneActive"]) assert.ok(dependencies.includes(name), `${name}가 폴링 의존성에 포함되어야 한다`);
+  assert.match(follow, /section === "now" \|\| section === "snoozed" \|\| section === "completed"/, "일반 업무 탭에서만 업무 목록을 폴링한다");
 });
 
 test("운영판 폴링: 숨김 pane에서 멈추고 active 전환 시 즉시 1회 로드한다", () => {

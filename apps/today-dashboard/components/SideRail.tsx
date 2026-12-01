@@ -5,12 +5,12 @@ import { signOut } from "@/components/AuthGate";
 import { VillageLogo } from "@/components/VillageLogo";
 import { NAV_ITEMS, type NavKey } from "@/components/navConfig";
 
-// PC(lg+) 좌측 세로 레일 — VILLAGE 로고 + 4섹션 네비 + 로그아웃. (오늘일정은 우측 고정이라 제외)
+// 데스크톱에서는 오늘 일정이 우측에 표시된다.
 const RAIL_ITEMS = NAV_ITEMS.filter((n) => n.key !== "today");
 
 export function SideRail({ view, onNav }: { view: NavKey; onNav: (k: NavKey) => void }) {
   return (
-    <nav className="hidden shrink-0 flex-col border-r border-line/60 bg-paper px-3 py-4 lg:flex lg:w-[176px]">
+    <nav aria-label="데스크톱 메뉴" className="hidden shrink-0 flex-col border-r border-line/60 bg-paper px-3 py-4 lg:flex lg:w-[176px]">
       <div className="px-2 pb-4">
         <VillageLogo size="md" />
       </div>
