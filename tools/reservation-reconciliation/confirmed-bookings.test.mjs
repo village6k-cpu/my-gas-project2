@@ -18,7 +18,7 @@ const job = {
 const [attempt] = confirmedAttempts(job);
 const trade = { trade_id: '261129-001', customer_phone: '01012345678', contract_status: '예약',
   checkout_at: attempt.pickup, return_at: attempt.dropoff };
-const items = [{ name: 'FX6', schedule_id: 'id-1' }, { name: 'Grip arm', schedule_id: 'id-2' }]
+const items = [{ name: 'FX6', schedule_id: '261129-001-01' }, { name: 'Grip arm', schedule_id: '261129-001-02' }]
   .map(item => ({ ...item, trade_id: trade.trade_id, qty: 1 }));
 const search = async sheet => sheet === '계약마스터'
   ? [[trade.trade_id, '테스트 고객', trade.customer_phone, '', '2026-11-29', '20:00', '2026-11-30', '20:00', 1, '예약']]
@@ -27,7 +27,7 @@ const search = async sheet => sheet === '계약마스터'
 const check = overrides => trackConfirmed({ attempts: [attempt], now, trades: [], items: [], search, ...overrides });
 
 test('a failed confirmed operation survives supersession and has its own owner alert and pickup deadline', async () => {
-  const [watch] = await check({});
+  const [watch] = await check({ search: async () => [] });
   assert.equal(watch.state, 'open');
   assert.equal(watch.reason, 'app_trade_unverified');
   const work = bookingWork(watch, now);
@@ -104,4 +104,68 @@ test('a newer cancellation closes only the exact trade after both ledgers agree'
   assert.equal(verified.state, 'cancelled');
   const [unverified] = await check({ attempts: [linked], trades: [cancelled] });
   assert.equal(unverified.state, 'open');
+});
+
+test('staff confirmation survives later equipment conversation, but a later staff cancellation supersedes it', () => {
+  const messages = [
+    { role: 'staff', message_id: 'confirm', text: '넵, 감독님 예약 확정해드렸습니다!' },
+    { role: 'customer', message_id: 'accessory', text: '조이포토 말씀하시는 건가요?' },
+    { role: 'staff', message_id: 'answer', text: '네네' }
+  ];
+  const captured = {
+    ...job, tool_receipts: [],
+    result: { content: JSON.stringify({ reservation_inquiry: { confirmed: true }, sheet_row_candidate: {
+      plan_complete: true, customer_name: '테스트 고객', phone: '01012345678', start_date: desired_period.start_date,
+      pickup_time: desired_period.start_time, end_date: desired_period.end_date, return_time: desired_period.end_time,
+      equipment: [{ item: 'FX6', quantity: 1 }, { item: 'Grip arm', quantity: 1 }]
+    } }) },
+    local_context: { turn_internal: { snapshot: { navigation: { conversation_evidence: {
+      capture_integrity: { ok: true }, messages
+    } } } } }
+  };
+  assert.equal(confirmedAttempts(captured)[0].status, 'captured_confirmation_no_commit');
+  messages.push({ role: 'staff', message_id: 'cancel', text: '요청하신 예약 취소해드렸습니다.' });
+  assert.equal(confirmedAttempts(captured).length, 0);
+});
+
+test('a proven GAS trade with no app row triggers repair and closes only after independent readback', async () => {
+  const linked = { ...attempt, tradeId: trade.trade_id };
+  const calls = [];
+  const repairProjection = async (id, ids) => {
+    calls.push([id, ids]);
+    throw Error('repair response lost');
+  };
+  const [fixed] = await check({ attempts: [linked], repairProjection, readAppTrade: async () => ({ trades: [trade], items }) });
+  assert.deepEqual(calls, [[trade.trade_id, ['261129-001-01', '261129-001-02']]]);
+  assert.equal(fixed.state, 'verified');
+  assert.equal(fixed.verifiedTradeId, trade.trade_id);
+  const [stillOpen] = await check({ attempts: [linked], repairProjection, readAppTrade: async () => ({ trades: [trade], items: items.slice(1) }) });
+  assert.equal(stillOpen.state, 'open');
+  assert.equal(stillOpen.reason, 'app_projection_unverified');
+  assert.equal(stillOpen.shouldNotify, true);
+});
+
+test('a request-only registration with commit uncertainty alerts the owner and performs no repair or replay', async () => {
+  const request = Array(16).fill('');
+  request[0] = 'RQ-261128-001';
+  request[11] = trade.customer_phone;
+  request[14] = '⚠️ 자동등록 처리중(재실행 금지) [op]';
+  const [watch] = await check({
+    attempts: [{ ...attempt, requestId: request[0], status: 'partial_success' }],
+    search: async sheet => sheet === '확인요청' ? [request] : [],
+    repairProjection: async () => assert.fail('there is no verified GAS trade to repair'),
+    readAppTrade: async () => assert.fail('nothing could have been repaired')
+  });
+  assert.equal(watch.state, 'open');
+  assert.equal(watch.reason, 'registration_outcome_uncertain');
+  assert.equal(watch.shouldNotify, true);
+  assert.match(bookingNotice(watch, 'UOWNER', now).text, /부분 적용 여부 확인 필요/);
+});
+
+test('an app outage keeps the open booking and uses an unavailable-read alert', async () => {
+  const [old] = await check({});
+  const [watch] = await check({ attempts: [], previous: [old], trades: undefined, items: undefined });
+  assert.equal(watch.state, 'open');
+  assert.equal(watch.reason, 'app_read_unavailable');
+  assert.equal(watch.shouldNotify, true);
 });

@@ -11,7 +11,8 @@ const nameKey = value => String(value || '').normalize('NFKC').toLowerCase().rep
 const active = value => !['취소', '거절', '제외', '삭제'].includes(value);
 const dateOf = value => String(value || '').match(/^\d{4}-\d{2}-\d{2}/)?.[0];
 const timeOf = value => String(value || '').match(/(?:^|[ T])(\d{1,2}:\d{2})/)?.[1].padStart(5, '0');
-const confirmedText = /예약(?:을|은|이)?\s*(?:정상적으로\s*)?(?:확정|완료)(?:해\s*드렸|해\s*드렸습니다|됐|되었|입니다|했습니다)/;
+const confirmedText = /예약(?:을|은|이)?\s*(?:정상적으로\s*)?(?:(?:확정|완료)\s*(?:해\s*드렸|됐|되었|입니다|했습니다)|해\s*(?:드렸|두었|뒀))/;
+const reversedConfirmation = /예약.{0,25}(?:확정|완료)\s*(?:전|후에|아니|되지 않)|예약.{0,25}(?:취소|철회)\s*(?:해\s*드렸|됐|되었|했습니다|입니다)/;
 const at = (day, time) => dateOf(day) && timeOf(time) ? `${dateOf(day)}T${timeOf(time)}:00+09:00` : null;
 const sameTime = (a, b) => Boolean(a && b) && Date.parse(a) === Date.parse(b);
 
@@ -43,9 +44,10 @@ export function confirmedAttempts(job) {
   if (!attempts.size && decision?.reservation_inquiry?.confirmed === true &&
       decision.inquiry_disposition !== 'declined' && plan?.plan_complete === true &&
       evidence?.capture_integrity?.ok === true) {
-    const lastStaff = evidence.messages?.filter(message => message.role === 'staff').at(-1);
-    if (lastStaff?.message_id && confirmedText.test(lastStaff.text || '')) {
-      const id = createHash('sha256').update(lastStaff.message_id).digest('hex');
+    const lastDecision = evidence.messages?.filter(message => message.role === 'staff'
+      && (confirmedText.test(message.text || '') || reversedConfirmation.test(message.text || ''))).at(-1);
+    if (lastDecision?.message_id && !reversedConfirmation.test(lastDecision.text || '')) {
+      const id = createHash('sha256').update(lastDecision.message_id).digest('hex');
       attempts.set('chat-' + id, {
         desired_period: { start_date: plan.start_date, start_time: plan.pickup_time,
           end_date: plan.end_date, end_time: plan.return_time },
@@ -93,9 +95,8 @@ function sameDecisionPlan(plan, registration) {
 
 function matchingTrades(attempt, trades) {
   return trades.filter(t => active(t.contract_status)
-    && (attempt.tradeId ? t.trade_id === attempt.tradeId
-      : attempt.phone.length >= 10 ? phone(t.customer_phone) === attempt.phone
-        : attempt.requestId && nameKey(t.customer_name) === nameKey(attempt.customer))
+    && (!attempt.tradeId || t.trade_id === attempt.tradeId)
+    && (attempt.phone.length >= 10 ? phone(t.customer_phone) === attempt.phone : Boolean(attempt.tradeId))
     && sameTime(t.checkout_at, attempt.pickup) && sameTime(t.return_at, attempt.dropoff));
 }
 
@@ -109,22 +110,58 @@ export function matchApp(attempt, trades, items) {
   return { trade, schedule };
 }
 
-export function gasReader(env, fetchImpl) {
+export function bookingGasClient(env, fetchImpl) {
   let values;
-  return async (sheet, col, query) => {
+  async function request(action, params = {}, body = {}) {
     values ||= Object.fromEntries(fs.readFileSync(env.VILLAGE_FINANCE_ENV, 'utf8').split(/\r?\n/)
       .map(line => line.match(/^([A-Z0-9_]+)\s*=\s*(.*)$/)).filter(Boolean)
       .map(([, key, value]) => [key, value.replace(/^(['"])(.*)\1$/, '$2')]));
     if (!values.VILLAGE2_API_URL || !values.VILLAGE2_API_KEY) throw Error('gas_read_config_missing');
     const url = new URL(values.VILLAGE2_API_URL);
-    for (const [key, value] of Object.entries({ action: 'search', sheet, col, query })) url.searchParams.set(key, value);
+    for (const [key, value] of Object.entries({ action, ...params })) url.searchParams.set(key, value);
     const response = await fetchImpl(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ key: values.VILLAGE2_API_KEY }), signal: AbortSignal.timeout(20000) });
+      body: JSON.stringify({ ...body, key: values.VILLAGE2_API_KEY }), signal: AbortSignal.timeout(15000) });
     if (!response.ok) throw Error('gas_read_failed');
-    const data = await response.json();
-    if (!Array.isArray(data.results)) throw Error('gas_read_incomplete');
-    return data.results.map(row => row.data);
+    return response.json();
+  }
+  return {
+    async search(sheet, col, query) {
+      const data = await request('search', { sheet, col, query });
+      if (!Array.isArray(data.results)) throw Error('gas_read_incomplete');
+      return data.results.map(row => row.data);
+    },
+    async repairProjection(id, scheduleIds) {
+      const status = await request('repairTradeProjection', {}, { tid: id, statusOnly: true });
+      const matchesSource = Array.isArray(status.sourceScheduleIds)
+        && status.sourceScheduleIds.length === scheduleIds.length
+        && scheduleIds.every(value => status.sourceScheduleIds.includes(value));
+      if (status.success !== true || status.tradeId !== id || !matchesSource
+          || !Array.isArray(status.claims) || status.claims.length
+          || status.queue?.parseError || status.queue?.degraded) return false;
+      if (!status.queue) {
+        const queued = await request('repairTradeProjection', {}, { tid: id });
+        if (queued.success !== true || queued.tradeId !== id || queued.projectionPending !== true) return false;
+      }
+      const drained = await request('repairTradeProjection', {}, { tid: id, drainPending: true });
+      return drained.success === true && drained.tradeId === id && drained.drainPerformed === true;
+    }
   };
+}
+
+async function readExactGasBooking(watch, id, search) {
+  const [contracts, schedules] = await Promise.all([
+    search('계약마스터', 'A', id), search('스케줄상세', 'B', id)
+  ]);
+  const exact = contracts.filter(row => row[0] === id);
+  const rows = schedules.filter(row => row[1] === id && active(row[9]));
+  if (exact.length !== 1 || exact[0][9] !== '예약' || watch.phone.length < 10
+      || phone(exact[0][2]) !== watch.phone || !rows.length) return null;
+  if (new Set(rows.map(row => row[0])).size !== rows.length || rows.some(row =>
+    !String(row[0]).startsWith(id + '-') || !sameTime(at(row[5], row[6]), watch.pickup)
+    || !sameTime(at(row[7], row[8]), watch.dropoff))) return null;
+  const topLevel = rows.filter(row => !row[2] || nameKey(row[2]) === nameKey(row[3]));
+  return sameItems(quantities(watch.plan.map(item => [item.name, item.quantity])),
+    quantities(topLevel.map(row => [row[3], row[4]]))) ? rows : null;
 }
 
 export async function verifyGas(attempt, app, search) {
@@ -154,7 +191,9 @@ export async function verifyGas(attempt, app, search) {
   return id;
 }
 
-export async function trackConfirmed({ attempts, previous = [], trades, items, search, now }) {
+export async function trackConfirmed({
+  attempts, previous = [], trades, items, search, now, repairProjection, readAppTrade
+}) {
   const watches = new Map(previous.map(watch => [watch.key, watch]));
   for (const attempt of [...attempts].sort((a, b) => Date.parse(a.sourceAt) - Date.parse(b.sourceAt))) {
     const old = watches.get(attempt.key);
@@ -165,8 +204,9 @@ export async function trackConfirmed({ attempts, previous = [], trades, items, s
     }
     if (old && Date.parse(old.sourceAt) > Date.parse(attempt.sourceAt)) continue;
     if (!old && Date.parse(attempt.dropoff) < Date.parse(now)) continue;
-    if (!old && ((attempt.status === 'ok' && matchingTrades(attempt, trades).length === 1)
-      || (attempt.status === 'captured_confirmation_no_commit' && matchApp(attempt, trades, items)))) continue;
+    if (!old && !trades && attempt.status === 'ok') continue;
+    if (!old && trades && (attempt.status === 'ok' || attempt.status === 'captured_confirmation_no_commit')
+      && matchApp(attempt, trades, items)) continue;
     if (old && (old.plan.length && !attempt.plan.length
       || !old.operationId.startsWith('chat-') && attempt.operationId.startsWith('chat-'))) continue;
     watches.set(attempt.key, { ...attempt, requestId: attempt.requestId || old?.requestId,
@@ -175,21 +215,28 @@ export async function trackConfirmed({ attempts, previous = [], trades, items, s
   const open = [...watches.values()].filter(watch => watch.state === 'open')
     .sort((a, b) => Date.parse(a.pickup) - Date.parse(b.pickup));
   for (let offset = 0; offset < open.length; offset += 3) {
-    await Promise.all(open.slice(offset, offset + 3).map(watch => checkRegistration(watch, trades, items, search, now)));
+    await Promise.all(open.slice(offset, offset + 3).map(watch =>
+      checkRegistration(watch, trades, items, search, now, repairProjection, readAppTrade)));
   }
   return [...watches.values()];
 }
 
-async function checkRegistration(watch, trades, items, search, now) {
-  watch.shouldNotify = !(watch.tradeId && trades.some(trade => trade.trade_id === watch.tradeId
-    && active(trade.contract_status)));
+async function checkRegistration(watch, trades, items, search, now, repairProjection, readAppTrade) {
+  if (!trades || !items) {
+    watch.reason = 'app_read_unavailable';
+    watch.shouldNotify ??= !watch.tradeId;
+    return;
+  }
+  watch.shouldNotify = matchingTrades(watch, trades).length !== 1;
   try {
-    if (watch.requestId && (!watch.phone || !watch.plan.length)) {
-      const requests = (await search('확인요청', 'A', watch.requestId)).filter(row => row[0] === watch.requestId);
+    let requests = [];
+    if (watch.requestId && (!watch.tradeId || !watch.phone)) {
+      requests = (await search('확인요청', 'A', watch.requestId))
+        .filter(row => row[0] === watch.requestId && active(row[14]) && row[14] !== '보류');
       const phones = [...new Set(requests.map(row => phone(row[11])).filter(Boolean))];
-      const ids = [...new Set(requests.map(row => tradeId(row[15])).filter(Boolean))];
+      const id = tradeId(requests[0]?.[15]);
       if (phones.length === 1) watch.phone ||= phones[0];
-      if (ids.length === 1) watch.tradeId ||= ids[0];
+      if (id && requests.every(row => row[15] === id)) watch.tradeId ||= id;
     }
     const cancelled = trades.find(trade => trade.trade_id === watch.tradeId && trade.contract_status === '취소'
       && sameTime(trade.checkout_at, watch.pickup) && sameTime(trade.return_at, watch.dropoff)
@@ -204,19 +251,57 @@ async function checkRegistration(watch, trades, items, search, now) {
         return;
       }
     }
-    const knownTrade = (watch.tradeId && trades.some(trade => trade.trade_id === watch.tradeId
-      && active(trade.contract_status))) || matchingTrades(watch, trades).length === 1;
+    const linkedAppTrade = watch.tradeId && trades.find(trade => trade.trade_id === watch.tradeId);
+    const knownTrade = matchingTrades(watch, trades).length === 1;
     watch.shouldNotify = !knownTrade;
-    const app = matchApp(watch, trades, items);
+    let app = matchApp(watch, trades, items);
     if (!app) {
       watch.reason = knownTrade ? 'app_schedule_unverified' : 'app_trade_unverified';
-      return;
+      if (!knownTrade && requests.some(row => /재실행 금지/.test(row[14] || ''))) {
+        watch.reason = 'registration_outcome_uncertain';
+      } else if (!knownTrade && requests.length && !watch.tradeId) {
+        watch.reason = 'pending_request_no_trade';
+      }
+      // Recover only the app projection of an existing, exact GAS booking.
+      // A pending request, an ambiguous match or a timed-out registration is
+      // not proof of a trade and must never start a second registration here.
+      if (!linkedAppTrade && !knownTrade && watch.phone.length >= 10 && watch.plan.length
+          && Date.parse(now) < Date.parse(watch.pickup)) {
+        let id = watch.tradeId;
+        if (!id) {
+          // The request link can be missing even after contract and schedule writes.
+          // Use the phone suffix only to search, then require exact identity and dates.
+          const contracts = await search('계약마스터', 'C', watch.phone.slice(-4));
+          const candidates = contracts.filter(row => tradeId(row[0]) && row[9] === '예약'
+            && phone(row[2]) === watch.phone && dateOf(row[4]) === dateOf(watch.pickup)
+            && dateOf(row[6]) === dateOf(watch.dropoff));
+          if (candidates.length === 1) id = candidates[0][0];
+        }
+        const source = id && !trades.some(trade => trade.trade_id === id)
+          ? await readExactGasBooking(watch, id, search) : null;
+        if (source) {
+          watch.reason = 'app_projection_unverified';
+          if (repairProjection && readAppTrade) {
+            try {
+              await repairProjection(id, source.map(row => row[0]));
+            } catch {
+              // The write response can be lost after it applies. Read before any next attempt.
+            }
+            const current = await readAppTrade(id);
+            app = matchApp({ ...watch, tradeId: id }, current.trades, current.items);
+          }
+        }
+      }
+      if (!app) return;
     }
     const id = await verifyGas(watch, app, search);
     if (id) {
       Object.assign(watch, { state: 'verified', verifiedTradeId: id, verifiedAt: now, reason: null });
     } else {
       watch.reason = 'gas_trade_or_schedule_unverified';
+      // An app trade found by partial-recovery readback still needs its request
+      // and ledger links checked. Keep any existing owner alert active.
+      if (watch.status === 'partial_success' || watch.status === 'receipt_missing') watch.shouldNotify = true;
     }
   } catch {
     watch.reason = 'gas_read_unavailable';

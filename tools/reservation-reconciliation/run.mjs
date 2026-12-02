@@ -1,16 +1,17 @@
-// Cost-bounded local auditor: reuses saved captures, performs no customer sends or reservation writes.
+// Reuses saved captures. Only verified existing GAS bookings can trigger an app projection repair.
 import fs from 'node:fs';import path from 'node:path';import {createHash} from 'node:crypto';import {fileURLToPath} from 'node:url';
 import {parseDecision,reconcileReservations,reconcileObligations} from './reconcile.mjs';
 import {publishReview} from './publish.mjs';
 import {readIngress,captureGaps} from './coverage.mjs';
-import {confirmedAttempts, gasReader, trackConfirmed} from './confirmed-bookings.mjs';
+import {confirmedAttempts, bookingGasClient, trackConfirmed} from './confirmed-bookings.mjs';
 import {publishConfirmedBookings} from './confirmed-booking-publication.mjs';
 const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
 const atomic=(file,data)=>{const temp=file+'.'+process.pid+'.tmp';fs.writeFileSync(temp,JSON.stringify(data),{mode:0o600});fs.renameSync(temp,file);};
 const read=(file,fallback)=>fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):fallback;
-export async function fetchRows(env,schema,table,select,order,fetchImpl=fetch){
+export async function fetchRows(env,schema,table,select,order,fetchImpl=fetch,tradeId){
   const rows=[];for(let offset=0;offset<100000;offset+=1000){
     const u=new URL(env.SUPABASE_URL+'/rest/v1/'+table);u.searchParams.set('select',select);u.searchParams.set('order',order);u.searchParams.set('limit','1000');u.searchParams.set('offset',String(offset));
+    if(tradeId)u.searchParams.set('trade_id','eq.'+tradeId);
     const r=await fetchImpl(u,{headers:{apikey:env.SUPABASE_SERVICE_ROLE_KEY,Authorization:'Bearer '+env.SUPABASE_SERVICE_ROLE_KEY,'Accept-Profile':schema},signal:AbortSignal.timeout(30000)});
     if(!r.ok)throw Error('canonical_read_failed:'+table+':'+r.status);const page=await r.json();if(!Array.isArray(page))throw Error('invalid_canonical_page');rows.push(...page);if(page.length<1000)return rows;
   }throw Error('canonical_snapshot_limit');
@@ -44,18 +45,48 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
     ]);
     const index={},jobs=[],dir=path.join(queueDir,'hermes-gateway');let readFiles=0;
     for(const name of fs.readdirSync(dir).filter(n=>/^[a-f0-9]{64}\.json$/.test(n))){
-      const file=path.join(dir,name),s=fs.statSync(file),old=previous.cacheVersion>=5?previous.index[name]:null;let entry;
-      const needsIdentityRefresh = previous.cacheVersion === 5 && old?.job?.confirmedAttempts?.some(attempt => !attempt.phone);
-      if(!needsIdentityRefresh&&old?.mtime===s.mtimeMs&&old.size===s.size&&(old.job || !(Date.parse(old.createdAt)>=cutoff||retainedRooms.has(old.room))))entry=old;
+      const file=path.join(dir,name),s=fs.statSync(file),old=previous.cacheVersion===7?previous.index[name]:null;let entry;
+      if(old?.mtime===s.mtimeMs&&old.size===s.size&&(old.job || !(Date.parse(old.createdAt)>=cutoff||retainedRooms.has(old.room))))entry=old;
       else{const raw=fs.readFileSync(file,'utf8'),j=JSON.parse(raw);readFiles++;entry={mtime:s.mtimeMs,size:s.size,createdAt:j.created_at,room:j.room_key};
         if(Date.parse(j.created_at)>=cutoff||retainedRooms.has(j.room_key))entry.job=compactJob(j,file,createHash('sha256').update(raw).digest('hex'));
       }
       index[name]=entry;if(entry.job&&(Date.parse(entry.createdAt)>=cutoff||retainedRooms.has(entry.room)))jobs.push(entry.job);
     }
-    // Fetch all pages; an interrupted read writes a failure heartbeat and never resolves old findings.
-    const [trades, items, ledger, links] = await Promise.all([
-      fetchRows(env,'village','trades','trade_id,customer_name,customer_phone,checkout_at,return_at,contract_status,updated_at','trade_id',fetchImpl),
-      fetchRows(env,'village','schedule_items','schedule_id,trade_id,name,qty,is_component,removed_at,checkout_state,updated_at','schedule_id',fetchImpl),
+    const readApp = async id => {
+      const [trades, items] = await Promise.all([
+        fetchRows(env,'village','trades','trade_id,customer_name,customer_phone,checkout_at,return_at,contract_status,updated_at','trade_id',fetchImpl,id),
+        fetchRows(env,'village','schedule_items','schedule_id,trade_id,name,qty,is_component,removed_at,checkout_state,updated_at','schedule_id',fetchImpl,id)
+      ]);
+      return { trades, items };
+    };
+    let app, appError;
+    try { app = await readApp(); } catch (error) { appError = error; }
+    const gas = bookingGasClient(env, fetchImpl);
+    const confirmedBookings = await trackConfirmed({
+      attempts: jobs.flatMap(job => job.confirmedAttempts || []), previous: previous.confirmedBookings,
+      trades: app?.trades, items: app?.items, search: gas.search, now,
+      repairProjection: publish ? gas.repairProjection : undefined, readAppTrade: readApp
+    });
+    // Persist and deliver alerts even if the general review or a canonical read fails.
+    atomic(path.join(outputDir, 'confirmed-bookings.json'), { checkedAt: now,
+      cases: confirmedBookings.map(({ key, customer, pickup, dropoff, requestId, state, reason, status,
+        verifiedTradeId, cancelledTradeId, verifiedAt, firstSeen }) => ({ key, customer, pickup, dropoff, requestId,
+        state, reason, status, verifiedTradeId, cancelledTradeId, verifiedAt, firstSeen })) });
+    if (confirmedBookings.length) atomic(stateFile, { ...previous, confirmedBookings });
+    let confirmedPublication = null;
+    try {
+      if (publish) confirmedPublication = await publishConfirmedBookings({
+        watches: confirmedBookings, env, outputDir, now, fetchImpl
+      });
+    } finally {
+      atomic(path.join(outputDir, 'confirmed-booking-health.json'), {
+        checkedAt: now, appRead: Boolean(app), publication: confirmedPublication,
+        open: confirmedBookings.filter(watch => watch.state === 'open').length
+      });
+    }
+    if (appError) throw appError;
+    const { trades, items } = app;
+    const [ledger, links] = await Promise.all([
       fetchRows(env,'village','equipment_ledger','equipment_id,name,aliases','equipment_id',fetchImpl),
       fetchRows(env,'village','inventory_identity_aliases','source_name,equipment_id,equipment_name','name_key',fetchImpl)
     ]);
@@ -68,20 +99,8 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
     const obligations=reconcileObligations({previous:previous.obligations,findings:report.findings,verifiedKeys:report.verifiedKeys,now});
     const result={...report,obligations,io:{storedJobs:Object.keys(index).length,readFiles,ingressBytesRead:ingress.bytesRead},status:'review_required'};
     atomic(path.join(outputDir,'report.json'),result);
-    const confirmedBookings = await trackConfirmed({
-      attempts: jobs.flatMap(job => job.confirmedAttempts || []), previous: previous.confirmedBookings,
-      trades, items, search: gasReader(env, fetchImpl), now
-    });
-    // The alert inbox contains only the details needed to act. Persist it before publishing
-    // the general review card so a failed secondary write cannot suppress an urgent alert.
-    atomic(path.join(outputDir, 'confirmed-bookings.json'), { checkedAt: now,
-      cases: confirmedBookings.map(({ key, customer, pickup, dropoff, requestId, state, reason, status,
-        verifiedTradeId, cancelledTradeId, verifiedAt, firstSeen }) => ({ key, customer, pickup, dropoff, requestId,
-        state, reason, status, verifiedTradeId, cancelledTradeId, verifiedAt, firstSeen })) });
-    atomic(stateFile, { ...previous, cacheVersion: 6, index, obligations, ingress, confirmedBookings });
-    const confirmedPublication = publish ? await publishConfirmedBookings({ watches: confirmedBookings, env, outputDir, now, fetchImpl }) : null;
     const publication=publish?await publishReview({report:result,env,now,lastFingerprint:previous.publishedFingerprint,fetchImpl}):{status:'disabled',fingerprint:previous.publishedFingerprint};
-    atomic(stateFile,{cacheVersion:6,index,obligations,ingress,confirmedBookings,publishedFingerprint:publication.fingerprint});
+    atomic(stateFile,{cacheVersion:7,index,obligations,ingress,confirmedBookings,publishedFingerprint:publication.fingerprint});
     const heartbeat={status:'ok',checkedAt:now,capturedRooms:report.coverage.capturedRooms,reviewCandidates:report.findings.length,
       openObligations:obligations.filter(o=>o.state==='open').length,allKakaoRoomsVerified:false,publication,confirmedPublication};
     atomic(path.join(outputDir,'health.json'),heartbeat);return heartbeat;

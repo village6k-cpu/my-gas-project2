@@ -8,12 +8,16 @@ const active = new Set(['open', 'in_progress', 'snoozed']);
 const schema = 'village-confirmed-booking-owner-notice/v1';
 const reasons = {
   app_trade_unverified: '헤이빌리에서 일치하는 거래번호 미확인',
+  pending_request_no_trade: '확인요청만 저장됐고 등록 거래번호가 없습니다',
+  registration_outcome_uncertain: '등록 응답이 끊겼고 거래번호가 미확인입니다. 부분 적용 여부 확인 필요',
+  app_projection_unverified: 'GAS 거래를 찾았으나 헤이빌리 자동 복구 결과를 아직 확인하지 못했습니다',
+  app_read_unavailable: '헤이빌리 조회 실패로 거래번호 확인 불가',
   app_schedule_unverified: '헤이빌리 장비 일정 불일치 또는 미확인',
   gas_trade_or_schedule_unverified: 'GAS 원장과 헤이빌리 일정의 일치 미확인',
   gas_read_unavailable: 'GAS 조회 실패로 등록 상태 미확인'
 };
 const operationStates = {
-  failed: '등록 실행 실패', partial_success: '등록 일부 단계만 실행됨',
+  failed: '등록 실행 실패', blocked: '등록 차단', partial_success: '등록 일부 단계만 실행됨',
   receipt_missing: '등록 실행 결과 미수신', captured_confirmation_no_commit: '등록 실행 기록 미확인'
 };
 const clean = value => String(value || '').replace(/[\r\n<>]/g, ' ').slice(0, 100);
@@ -138,7 +142,8 @@ export async function publishConfirmedBookings({ watches, env, outputDir, now, f
         headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'return=representation' },
         body: JSON.stringify({ ...(active.has(row.state) ? {} : { state: 'open', resolved_at: null, resolved_by: null,
           resolution_kind: null, resolution_evidence: {}, automation_state: 'needs_human' }),
-          summary: work.summary, due_at: work.due_at, payload: { ...row.payload, blocking_reason: work.payload.blocking_reason },
+          summary: work.summary, due_at: work.due_at, payload: { ...row.payload,
+            blocking_reason: work.payload.blocking_reason, owner_problem_summary: work.payload.owner_problem_summary },
           version: row.version + 1 }),
         signal: AbortSignal.timeout(15000) });
       if (!patched.ok || !(await patched.json())[0]?.id) throw Error('booking_follow_up_update_unverified');
