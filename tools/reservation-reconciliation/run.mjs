@@ -4,7 +4,7 @@ import {parseDecision,reconcileReservations,reconcileObligations} from './reconc
 import {publishReview} from './publish.mjs';
 import {readIngress,captureGaps} from './coverage.mjs';
 import {confirmedAttempts, bookingGasClient, trackConfirmed} from './confirmed-bookings.mjs';
-import {publishConfirmedBookings} from './confirmed-booking-publication.mjs';
+import {publishConfirmedBookings,readResolvedBookingLink} from './confirmed-booking-publication.mjs';
 const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
 const atomic=(file,data)=>{const temp=file+'.'+process.pid+'.tmp';fs.writeFileSync(temp,JSON.stringify(data),{mode:0o600});fs.renameSync(temp,file);};
 const read=(file,fallback)=>fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):fallback;
@@ -65,7 +65,8 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
     const confirmedBookings = await trackConfirmed({
       attempts: jobs.flatMap(job => job.confirmedAttempts || []), previous: previous.confirmedBookings,
       trades: app?.trades, items: app?.items, search: gas.search, now,
-      repairProjection: publish ? gas.repairProjection : undefined, readAppTrade: readApp
+      repairProjection: publish ? gas.repairProjection : undefined, readAppTrade: readApp,
+      readResolvedLink: watch => readResolvedBookingLink(watch, env, fetchImpl)
     });
     // Persist and deliver alerts even if the general review or a canonical read fails.
     atomic(path.join(outputDir, 'confirmed-bookings.json'), { checkedAt: now,

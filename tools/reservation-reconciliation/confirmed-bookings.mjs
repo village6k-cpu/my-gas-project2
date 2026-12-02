@@ -193,7 +193,7 @@ export async function verifyGas(attempt, app, search) {
 }
 
 export async function trackConfirmed({
-  attempts, previous = [], trades, items, search, now, repairProjection, readAppTrade
+  attempts, previous = [], trades, items, search, now, repairProjection, readAppTrade, readResolvedLink
 }) {
   const watches = new Map(previous.map(watch => [watch.key, watch]));
   for (const attempt of [...attempts].sort((a, b) => Date.parse(a.sourceAt) - Date.parse(b.sourceAt))) {
@@ -217,12 +217,12 @@ export async function trackConfirmed({
     .sort((a, b) => Date.parse(a.pickup) - Date.parse(b.pickup));
   for (let offset = 0; offset < open.length; offset += 3) {
     await Promise.all(open.slice(offset, offset + 3).map(watch =>
-      checkRegistration(watch, trades, items, search, now, repairProjection, readAppTrade)));
+      checkRegistration(watch, trades, items, search, now, repairProjection, readAppTrade, readResolvedLink)));
   }
   return [...watches.values()];
 }
 
-async function checkRegistration(watch, trades, items, search, now, repairProjection, readAppTrade) {
+async function checkRegistration(watch, trades, items, search, now, repairProjection, readAppTrade, readResolvedLink) {
   if (!trades || !items) {
     watch.reason = 'app_read_unavailable';
     watch.shouldNotify ??= !watch.tradeId;
@@ -255,6 +255,16 @@ async function checkRegistration(watch, trades, items, search, now, repairProjec
     const linkedId = tradeId(requests[0]?.[15]);
     if (phones.length === 1) watch.phone ||= phones[0];
     if (linkedId && requests.every(row => row[15] === linkedId)) watch.tradeId ||= linkedId;
+    if (!watch.tradeId && !watch.phone && readResolvedLink) {
+      let reviewedId;
+      try { reviewedId = tradeId(await readResolvedLink(watch)); } catch { /* Keep independent checks active. */ }
+      const reviewed = reviewedId && matchApp({ ...watch, tradeId: reviewedId }, trades, items);
+      if (reviewed && await verifyGas(watch, reviewed, search)) {
+        Object.assign(watch, { state: 'verified', tradeId: reviewedId, verifiedTradeId: reviewedId,
+          verifiedAt: now, reason: null, shouldNotify: false });
+        return;
+      }
+    }
     const cancelled = trades.find(trade => trade.trade_id === watch.tradeId && trade.contract_status === '취소'
       && sameTime(trade.checkout_at, watch.pickup) && sameTime(trade.return_at, watch.dropoff)
       && Date.parse(trade.updated_at) >= Date.parse(watch.sourceAt));

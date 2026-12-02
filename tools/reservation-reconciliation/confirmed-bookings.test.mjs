@@ -199,3 +199,12 @@ test('a lost response can locate the replacement request by the exact durable ma
   assert.equal(watch.reason, 'registration_outcome_uncertain');
   assert.equal(watch.shouldNotify, true);
 });
+
+test('a separately verified work resolution survives another scan only when both booking ledgers match', async () => {
+  const withoutContact = { ...attempt, phone: '', requestId: 'RQ-261128-001' };
+  const readResolvedLink = async () => trade.trade_id;
+  const verified = await check({ attempts: [withoutContact], trades: [trade], items, readResolvedLink });
+  assert.equal(verified[0].verifiedTradeId, trade.trade_id);
+  const incomplete = await check({ attempts: [withoutContact], trades: [trade], items: items.slice(0, 1), readResolvedLink });
+  assert.equal(incomplete[0].state, 'open');
+});

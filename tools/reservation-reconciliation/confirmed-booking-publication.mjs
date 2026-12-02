@@ -75,6 +75,22 @@ export function bookingWork(watch, now) {
   };
 }
 
+// Read-only bridge from a separately verified staff/audit resolution. The watch
+// rechecks the linked trade and its full current schedule before using this ID.
+export async function readResolvedBookingLink(watch, env, fetchImpl) {
+  const url = new URL(env.SUPABASE_URL + '/rest/v1/work_items_v2');
+  url.searchParams.set('work_key', 'eq.' + publicKey(watch));
+  url.searchParams.set('state', 'eq.resolved');
+  url.searchParams.set('resolution_kind', 'eq.operation_readback');
+  url.searchParams.set('select', 'resolution_evidence');
+  const headers = { apikey: env.SUPABASE_SERVICE_ROLE_KEY, Authorization: 'Bearer ' + env.SUPABASE_SERVICE_ROLE_KEY };
+  const response = await fetchImpl(url, { headers, signal: AbortSignal.timeout(8000) });
+  if (!response.ok) return null;
+  const rows = await response.json();
+  const proof = rows.length === 1 && rows[0].resolution_evidence?.sheet;
+  return proof?.status === 'readback_confirmed' ? proof.id : null;
+}
+
 export async function publishConfirmedBookings({ watches, env, outputDir, now, fetchImpl }) {
   const directory = path.join(outputDir, 'confirmed-booking-owner-notices');
   const owner = String(env.AI_WORKER_PRICING_OWNER_SLACK_USER_ID || '').trim();
