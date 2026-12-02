@@ -201,7 +201,7 @@ test('a lost response can locate the replacement request by the exact durable ma
 });
 
 test('a separately verified work resolution survives another scan only when both booking ledgers match', async () => {
-  const withoutContact = { ...attempt, phone: '', requestId: 'RQ-261128-001' };
+  const withoutContact = { ...attempt, customer: '카톡 표시명', phone: '', requestId: 'RQ-261128-001' };
   const readResolvedLink = async () => trade.trade_id;
   const verified = await check({ attempts: [withoutContact], trades: [trade], items, readResolvedLink });
   assert.equal(verified[0].verifiedTradeId, trade.trade_id);

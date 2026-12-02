@@ -258,8 +258,9 @@ async function checkRegistration(watch, trades, items, search, now, repairProjec
     if (!watch.tradeId && !watch.phone && readResolvedLink) {
       let reviewedId;
       try { reviewedId = tradeId(await readResolvedLink(watch)); } catch { /* Keep independent checks active. */ }
-      const reviewed = reviewedId && matchApp({ ...watch, tradeId: reviewedId }, trades, items);
-      if (reviewed && await verifyGas(watch, reviewed, search)) {
+      const linkedWatch = { ...watch, tradeId: reviewedId };
+      const reviewed = reviewedId && matchApp(linkedWatch, trades, items);
+      if (reviewed && await verifyGas(linkedWatch, reviewed, search)) {
         Object.assign(watch, { state: 'verified', tradeId: reviewedId, verifiedTradeId: reviewedId,
           verifiedAt: now, reason: null, shouldNotify: false });
         return;
