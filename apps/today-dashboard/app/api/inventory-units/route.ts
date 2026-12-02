@@ -142,9 +142,15 @@ export async function GET(req: NextRequest) {
       return json({ locked: Boolean(draft), history: history?.data ?? [] });
     }
     if (view === "checks") {
-      const { data, error } = await db.from(CHECKS).select(CHECK_FIELDS).order("equipment_id").limit(1000);
-      if (error) throw error;
-      return json({ checks: data });
+      const [checks, references] = await Promise.all([
+        db.from(CHECKS).select(CHECK_FIELDS).order("equipment_id").limit(1000),
+        db.from("inventory_unit_serial_refs").select("equipment_id").eq("serial_scope", "unit"),
+      ]);
+      if (checks.error) throw checks.error;
+      return json({
+        checks: checks.data,
+        serialReferenceEquipmentIds: [...new Set(references.data?.map((row) => row.equipment_id))],
+      });
     }
     const photo = req.nextUrl.searchParams.get("photo");
     if (photo !== null) {
@@ -270,6 +276,24 @@ export async function PATCH(req: NextRequest) {
       case "move":
         changes = { location: field(body.location, "현재 위치", 100, true) };
         break;
+      case "link-serial": {
+        const equipmentId = field(body.equipmentId, "품목", 80, true);
+        const serial = field(body.serial, "제조사 시리얼", 100, true);
+        const { data: reference, error: referenceError } = await db.from("inventory_unit_serial_refs")
+          .select("manufacturer_serial")
+          .eq("equipment_id", equipmentId).eq("serial_key", serial.toLowerCase())
+          .eq("serial_scope", "unit").maybeSingle();
+        if (referenceError) throw referenceError;
+        if (!reference) throw new UnitError("과거 재고 시트에서 시리얼을 다시 선택해 주세요.");
+        const { data, error } = await db.from(TABLE).update({
+          manufacturer_serial: reference.manufacturer_serial,
+          updated_at: now, updated_by: user.id, revision: revision + 1,
+        }).eq("unit_no", unitNo).eq("revision", revision).eq("equipment_id", equipmentId)
+          .eq("manufacturer_serial", "").eq("component_name", "").eq("void_reason", "").select(FIELDS).maybeSingle();
+        if (error) throw error;
+        if (!data) throw new UnitError("기존 기록이 바뀌었어요. 목록을 새로고침하고 다시 확인해 주세요.", 409);
+        return json({ unit: serialize(data) });
+      }
       case "relabel":
         changes = { marked_at: null, marked_by: null };
         break;

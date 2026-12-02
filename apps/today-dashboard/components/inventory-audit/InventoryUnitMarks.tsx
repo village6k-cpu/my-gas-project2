@@ -167,6 +167,9 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
   const [newLabels, setNewLabels] = useState<Pick<Unit, "code" | "fieldLabel" | "serial" | "location">[]>([]);
   const [extraSerials, setExtraSerials] = useState<Record<number, string>>({});
   const [serialReferences, setSerialReferences] = useState<{ id: string; rows: SerialReference[] | null } | null>(null);
+  const [serialReferenceEquipmentIds, setSerialReferenceEquipmentIds] = useState<Set<string>>(new Set());
+  const [comparingSerials, setComparingSerials] = useState(false);
+  const [selectedReference, setSelectedReference] = useState<SerialReference | null>(null);
 
   const draftOpen = draft !== null;
   const referenceEquipment = draft?.equipmentId;
@@ -215,6 +218,7 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
         before = page.next;
       }
       setChecks(Object.fromEntries((checkWorkspace.checks as AuditCheck[]).map((check) => [check.equipment_id, check])));
+      setSerialReferenceEquipmentIds(new Set(checkWorkspace.serialReferenceEquipmentIds ?? []));
       setUnits(rows);
     } catch (cause) {
       setLoadFailed(true);
@@ -289,6 +293,17 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
     !unit.voidReason && unit.unitNo !== editing?.unitNo && unit.equipmentId === referenceEquipment && unit.serial.trim()).map((unit) => [serialKey(unit.serial), unit])), [units, editing?.unitNo, referenceEquipment]);
   const openSerialIndex = draftSerials.findIndex((serial) => !serial.trim());
   const hasDraftSerial = draftSerials.some((serial) => Boolean(serial.trim()));
+  const unitsWithoutSerial = useMemo(() => {
+    const byItem = new Map<string, Unit[]>();
+    for (const unit of units) {
+      if (!unit.equipmentId || unit.voidReason || unit.componentName || unit.serial.trim()) continue;
+      const group = byItem.get(unit.equipmentId) ?? [];
+      group.push(unit);
+      byItem.set(unit.equipmentId, group);
+    }
+    return byItem;
+  }, [units]);
+  const linkTargets = referenceEquipment ? unitsWithoutSerial.get(referenceEquipment) ?? [] : [];
 
   function setSerialAt(index: number, serial: string) {
     if (index === 0) setDraft((previous) => previous && { ...previous, serial });
@@ -317,10 +332,12 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
     });
   }
 
-  function openDraft(unit?: Unit, item?: CatalogItem) {
+  function openDraft(unit?: Unit, item?: CatalogItem, compare = false) {
     setError("");
     setNotice("");
     setItemSearch("");
+    setComparingSerials(compare);
+    setSelectedReference(null);
     setEditing(unit ?? null);
     setQuantity("1");
     setExtraSerials({});
@@ -337,6 +354,17 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
     setVisibleLimit(50);
   }
 
+  function showSerialRecord(unit: Unit) {
+    if (saving || !unit.equipmentId) return;
+    showItemUnits(unit.equipmentId);
+    setSearch(unit.code);
+    setExpanded(unit.unitNo);
+    setLocationDraft(null);
+    setVerifiedCode(false);
+    setPhotoUrl("");
+    dismissDraft();
+  }
+
   function merge(changed: Unit[]) {
     const updated = new Map(changed.map((unit) => [unit.unitNo, unit]));
     setUnits((old) => [...changed, ...old.filter((unit) => !updated.has(unit.unitNo))].sort((a, b) => b.unitNo - a.unitNo));
@@ -349,6 +377,18 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
     try { await work(); }
     catch (cause) { setError(cause instanceof Error ? cause.message : "저장하지 못했습니다."); }
     finally { setSaving(false); }
+  }
+
+  async function linkSerial(unit: Unit, reference: SerialReference) {
+    await perform(async () => {
+      const result = await request("", jsonRequest("PATCH", {
+        action: "link-serial", unitNo: unit.unitNo, revision: unit.revision,
+        equipmentId: unit.equipmentId, serial: reference.serial,
+      }));
+      merge([result.unit]);
+      setSelectedReference(null);
+      setNotice(physicalLabel(unit) + "에 기존 시리얼을 연결했어요.");
+    });
   }
 
   async function save(event: FormEvent<HTMLFormElement>) {
@@ -475,7 +515,7 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
           <ol className="mt-1 list-decimal space-y-1 pl-5">
             <li>실물 위치·수량을 적고, 카메라에 적힌 시리얼과 같은 번호를 골라요.</li>
             <li>저장 후 화면에 나온 라벨을 붙이고 부착을 확인해요.</li>
-            <li>이미 발급한 장비는 실물 기록에서 위치나 시리얼을 수정해요. 실물이 없는데 반출 내역으로 설명되지 않으면 수량 차이·예외를 기록해요.</li>
+            <li>이미 발급한 장비는 기존 시리얼 대조·연결이나 실물 기록을 이용해요. 실물이 없는데 반출 내역으로 설명되지 않으면 수량 차이·예외를 기록해요.</li>
           </ol>
         </details>
       </aside>}
@@ -488,7 +528,47 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
         className="fixed inset-0 m-auto max-h-[calc(100dvh-2rem)] w-11/12 max-w-xl overflow-y-auto rounded-xl bg-white p-4 text-ink shadow-pop backdrop:bg-ink/40"
         onCancel={(event) => { event.preventDefault(); dismissDraft(); }}
       >
-        {draft && <form onSubmit={save} className="space-y-3">
+        {draft && comparingSerials ? <section className="space-y-3">
+          <h3 id="audit-draft-title" className="text-sm font-bold">기존 시리얼 대조·연결</h3>
+          <p className="text-sm font-semibold">{linkedItem?.name ?? draft.description}</p>
+          <p className="text-xs leading-relaxed text-ink-soft">본체에 적힌 제조사 시리얼을 목록에서 골라요. 이어서 해당 실물의 기존 라벨을 확인해 연결해요.</p>
+          {!matchingReferences && <p role="status" className="text-xs text-ink-soft">기존 시리얼을 불러오는 중…</p>}
+          {matchingReferences?.rows === null && <p role="alert" className="text-xs text-attention-fg">기존 시리얼을 불러오지 못했어요. 목록으로 돌아갔다가 다시 열어 주세요.</p>}
+          {matchingReferences?.rows && unitReferences.length === 0 && <p className="text-xs text-ink-soft">이 품목은 연결할 시트 시리얼이 없어요. 실물 기록을 열어 확인한 번호를 적을 수 있어요.</p>}
+          <div className="flex flex-wrap gap-2">
+            {unitReferences.map((reference) => {
+              const registered = existingBySerial.get(serialKey(reference.serial));
+              const selected = selectedReference?.serial === reference.serial;
+              return <button key={reference.serial} type="button" className={selected ? PRIMARY : BUTTON} disabled={saving}
+                aria-pressed={registered ? undefined : selected} onClick={() => {
+                  if (registered) showSerialRecord(registered);
+                  else setSelectedReference(reference);
+                }}>
+                {reference.label && `${reference.label} · `}{reference.serial}{registered && ` · ${physicalLabel(registered)} 보기`}
+              </button>;
+            })}
+          </div>
+          {selectedReference && <div className="space-y-2 rounded-lg bg-paper p-3 text-xs">
+            <p className="font-bold">시리얼 {selectedReference.serial}을 연결할 기존 라벨</p>
+            {!!linkTargets.length && <p className="text-ink-soft">실물의 라벨이나 기존 기록을 확인한 뒤 연결해요. 시트의 A·B 표시는 대조할 때 참고할 수 있어요.</p>}
+            {[...linkTargets].sort((a, b) => physicalLabel(a).localeCompare(physicalLabel(b), "ko", { numeric: true })).map((unit) => (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2" key={unit.unitNo}>
+                <span><b>{physicalLabel(unit)}</b><span className="ml-2 text-ink-soft">{unit.location}</span></span>
+                <button className={BUTTON} type="button" disabled={saving} onClick={() => void linkSerial(unit, selectedReference)}>이 라벨에 연결</button>
+              </div>
+            ))}
+            {linkTargets.length === 0 && <p className="text-ink-soft">시리얼이 비어 있는 기존 실물 기록은 모두 확인했어요.</p>}
+          </div>}
+          {error && <p role="alert" className="rounded-lg bg-attention-bg p-2 text-xs text-attention-fg">{error}</p>}
+          {notice && <p role="status" className="text-xs font-semibold text-brand-700">{notice}</p>}
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className={BUTTON} disabled={saving} onClick={() => {
+              if (referenceEquipment) showItemUnits(referenceEquipment);
+              dismissDraft();
+            }}>실물 기록 보기</button>
+            <button type="button" className={BUTTON} disabled={saving} onClick={dismissDraft}>목록으로</button>
+          </div>
+        </section> : draft && <form onSubmit={save} className="space-y-3">
           <h3 id="audit-draft-title" className="text-sm font-bold">{editing ? physicalLabel(editing) + " 실사 기록 수정" : "실물 등록·라벨 발급"}</h3>
           {!draft.equipmentId && <Field name="장비마스터 품목 찾기"><input className={INPUT} value={itemSearch} onChange={(e) => setItemSearch(e.target.value)} placeholder="예: FX6, HDMI, CAM-001" /></Field>}
           {draft.equipmentId && (
@@ -537,6 +617,7 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
             실물마다 위치가 달라요
           </label>}
           {matchingReferences?.rows === null && <p className="text-xs text-attention-fg">기존 시리얼 목록을 불러오지 못했습니다. 등록창을 다시 열어 조회할 수 있어요.</p>}
+          {!editing && !draft.componentName && linkTargets.length > 0 && <button className={BUTTON} type="button" onClick={() => setComparingSerials(true)}>이미 등록한 실물에 시리얼 연결</button>}
           {!draft.componentName && unitReferences.length > 0 && <section className="space-y-2 rounded-lg bg-paper p-3" aria-label="기존 제조사 시리얼">
             <h4 className="text-sm font-bold">기존 제조사 시리얼</h4>
             <p className="text-xs leading-relaxed text-ink-soft">{editing ? "지금 손에 든 실물에 적힌 시리얼과 일치하는 것만 골라요." : "오늘 직접 본 실물에 적힌 시리얼과 일치하는 것만 골라요. 앞의 문자는 이전 재고 시트에 있던 표시예요."}</p>
@@ -546,7 +627,9 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
                 const registered = existingBySerial.get(key);
                 const picked = draftSerials.some((value) => serialKey(value) === key);
                 return registered ? (
-                  <span key={key} className="rounded-lg px-2.5 py-2 text-xs text-ink-mute ring-1 ring-line">{serial} · {registered.code} 등록됨</span>
+                  <button key={key} type="button" className={BUTTON} disabled={saving} onClick={() => showSerialRecord(registered)}>
+                    {serial} · {physicalLabel(registered)} 기록 보기
+                  </button>
                 ) : (
                   <button key={key} type="button" aria-pressed={picked} className={picked ? PRIMARY + " text-xs" : BUTTON}
                     disabled={saving || (!editing && !picked && openSerialIndex < 0)}
@@ -565,7 +648,7 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
                 const registered = existingBySerial.get(serialKey(reference.serial));
                 return <li key={reference.serial} className="flex flex-wrap items-center gap-x-2 text-xs">
                   <span className="font-semibold">{reference.componentName}</span><span>{reference.serial}</span>
-                  {registered ? <span className="text-ink-mute">{registered.code} 등록됨</span>
+                  {registered ? <button type="button" className={BUTTON} disabled={saving} onClick={() => showSerialRecord(registered)}>{physicalLabel(registered)} 기록 보기</button>
                     : <button type="button" className={BUTTON} disabled={saving || hasDraftSerial}
                         onClick={() => selectComponentReference(reference)} aria-label={`${reference.componentName} 구성품 등록`}>구성품 등록</button>}
                   {reference.note && <p className="w-full text-ink-soft">{reference.note}</p>}
@@ -701,6 +784,7 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
           {catalogStatus === "ready" && reconciliationItems.slice(0, visibleLimit).map((item) => {
             const counts = loading || loadFailed ? undefined : byItem.get(item.equipment_id);
             const componentCount = loading || loadFailed ? 0 : componentsByEquipment.get(item.equipment_id) ?? 0;
+            const canLinkSerial = serialReferenceEquipmentIds.has(item.equipment_id) && unitsWithoutSerial.has(item.equipment_id);
             const check = loading || loadFailed ? undefined : checks[item.equipment_id];
             const current = check && currentAuditCheck(check, counts?.unitNumbers ?? NO_NUMBERS);
             const shownCount = loading || loadFailed ? "–" : counts?.found ?? (current && ["checked", "not_found"].includes(check.result) ? 0 : "미확인");
@@ -750,7 +834,8 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
                   </form>
                 ) : (
                   <div className="flex flex-wrap gap-2">
-                    <button className={PRIMARY + " px-3 text-xs"} disabled={loading || loadFailed || saving} onClick={() => openDraft(undefined, item)}>실물 등록·라벨 발급</button>
+                    {canLinkSerial && <button className={PRIMARY + " px-3 text-xs"} disabled={loading || loadFailed || saving} onClick={() => openDraft(undefined, item, true)}>기존 시리얼 대조·연결</button>}
+                    <button className={canLinkSerial ? BUTTON : PRIMARY + " px-3 text-xs"} disabled={loading || loadFailed || saving} onClick={() => openDraft(undefined, item)}>실물 등록·라벨 발급</button>
                     {Boolean(counts || componentCount) && <button className={BUTTON} onClick={() => showItemUnits(item.equipment_id)}>실물 기록·위치 수정</button>}
                     <button className="tap px-2 py-2.5 font-semibold text-ink-soft underline disabled:opacity-40" disabled={loading || loadFailed || saving} onClick={() => setCheckDraft({ equipmentId: item.equipment_id, result: current ? check.result : "uncertain", note: check?.note ?? "" })}>수량 차이·예외 기록</button>
                   </div>
