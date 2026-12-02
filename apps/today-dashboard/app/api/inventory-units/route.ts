@@ -13,7 +13,7 @@ const CHECKS = "inventory_unit_audit_checks";
 const CHECK_FIELDS = "equipment_id,result,note,unit_numbers,checked_at";
 const BUCKET = "inventory-audit-evidence";
 const PAGE_SIZE = 300;
-const FIELDS = "unit_no,equipment_id,component_name,description,location,condition,manufacturer_serial,previous_mark,note,marked_at,photo_path,void_reason,revision";
+const FIELDS = "unit_no,equipment_id,field_label,component_name,description,location,condition,manufacturer_serial,previous_mark,note,marked_at,photo_path,void_reason,revision";
 const CONDITIONS = ["unknown", "normal", "damaged", "repair"];
 
 type AuditCheckRow = { equipment_id: string; result: string; note: string; unit_numbers: number[]; checked_at: string };
@@ -21,6 +21,7 @@ type AuditCheckRow = { equipment_id: string; result: string; note: string; unit_
 type UnitRow = {
   unit_no: number;
   equipment_id: string | null;
+  field_label: string;
   component_name: string;
   description: string;
   location: string;
@@ -38,6 +39,7 @@ function serialize(row: UnitRow) {
   return {
     unitNo: row.unit_no,
     code: "VIL-" + String(row.unit_no).padStart(5, "0"),
+    fieldLabel: row.field_label,
     equipmentId: row.equipment_id,
     componentName: row.component_name,
     description: row.description,
@@ -96,6 +98,9 @@ function readDetails(body: Record<string, unknown>) {
   if (condition === "damaged" && !note) throw new UnitError("파손이 보이는 부분을 메모해 주세요.");
   const previousMark = field(body.previousMark, "기존 번호", 80);
   if (/^VIL-\d{5,}$/i.test(previousMark)) throw new UnitError("이미 빌리지 번호가 붙어 있습니다. 실물 목록에서 해당 번호를 검색해 주세요.");
+  if (/^(?:[A-Z]{2,5}-\d{3}|미분류)\s+(?:[A-Z]+|\d+)$/i.test(previousMark)) {
+    throw new UnitError("이미 현장 라벨이 붙어 있습니다. 실물 목록에서 해당 번호를 검색해 주세요.");
+  }
   return {
     equipment_id: equipmentId,
     description: field(body.description, "실물 이름 또는 외형", 160, true),
@@ -194,7 +199,20 @@ export async function POST(req: NextRequest) {
       const distinct = serials.filter(Boolean).map((serial) => serial.toLowerCase());
       if (new Set(distinct).size !== distinct.length) throw new UnitError("같은 제조사 시리얼이 두 칸 이상에 적혀 있습니다.");
     }
-    const { data, error } = serials
+    let locations: string[] | undefined;
+    if (body.locations !== undefined) {
+      if (quantity < 2 || !Array.isArray(body.locations) || body.locations.length !== quantity) {
+        throw new UnitError("실물 수량과 위치 칸 수를 맞춰 주세요.");
+      }
+      locations = body.locations.map((location, index) => field(location, `${index + 1}번 실물 위치`, 100, true));
+    }
+    const { data, error } = locations
+      ? await db.rpc("allocate_inventory_units_at_locations", {
+          p_actor: common.p_actor, p_request_id: common.p_request_id, p_equipment_id: common.p_equipment_id,
+          p_description: common.p_description, p_locations: locations, p_condition: common.p_condition,
+          p_serials: serials ?? Array.from({ length: quantity }, () => ""), p_note: common.p_note,
+        })
+      : serials
       ? await db.rpc("allocate_inventory_units_with_serials", { ...common, p_serials: serials })
       : await db.rpc("allocate_inventory_units", {
           ...common, p_quantity: quantity, p_serial: details.manufacturer_serial, p_previous_mark: details.previous_mark,
@@ -248,6 +266,9 @@ export async function PATCH(req: NextRequest) {
       case "mark":
         if (body.confirmed !== true) throw new UnitError("실물에 붙인 번호를 확인해 주세요.");
         changes = { marked_at: now, marked_by: user.id };
+        break;
+      case "move":
+        changes = { location: field(body.location, "현재 위치", 100, true) };
         break;
       case "relabel":
         changes = { marked_at: null, marked_by: null };

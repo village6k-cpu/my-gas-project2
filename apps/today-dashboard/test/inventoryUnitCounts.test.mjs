@@ -51,3 +51,16 @@ test("set components get individual label counts without increasing complete set
   assert.equal(withSet.byEquipment.get(equipmentId).found, 1);
   assert.deepEqual(withSet.byEquipment.get(equipmentId).unitNumbers, [1]);
 });
+
+test("only units last recorded in the return zone count there, and a shelf move keeps the same unit", () => {
+  const returned = { ...camera, unitNo: 7, location: " 반납존 / 왼쪽 " };
+  const otherModel = { ...camera, unitNo: 8, equipmentId: "CAM-002", location: "반납 구역" };
+  const stopped = { ...returned, unitNo: 9, voidReason: "중복" };
+  const component = { ...returned, unitNo: 10, componentName: "케이지" };
+  const before = countAuditUnits([camera, returned, otherModel, stopped, component]);
+  assert.equal(before.byEquipment.get("CAM-001").inReturnZone, 1);
+  assert.equal(before.byEquipment.get("CAM-002").inReturnZone, 1);
+  const after = countAuditUnits([camera, { ...returned, location: "3번 선반" }]);
+  assert.equal(after.byEquipment.get("CAM-001").inReturnZone, 0);
+  assert.deepEqual(after.byEquipment.get("CAM-001").unitNumbers, [1, 7]);
+});
