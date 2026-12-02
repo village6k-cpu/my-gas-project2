@@ -178,6 +178,7 @@ function todayPicks(rows: LedgerRow[], limit = 10): LedgerRow[] {
 }
 
 export function InventoryView() {
+  const [ledgerOpen, setLedgerOpen] = useState(false);
   const [rows, setRows] = useState<LedgerRow[]>([]);
   const [phase, setPhase] = useState<"loading" | "ready" | "unavailable">("loading");
   // 전체 실사 잠금 — unknown(조회 전)/locked(실사 진행 중)/unlocked. 조회 실패는 잠금이 아니다:
@@ -737,9 +738,23 @@ export function InventoryView() {
 
   return (
     <div className="flex min-h-screen flex-col bg-paper">
+      <main hidden={ledgerOpen} className="safe-top p-3 pb-24">
+        <InventoryUnitMarks
+          catalog={activeRows.filter((row) => row.equipment_id !== SYS_EQUIPMENT_ID)}
+          catalogStatus={phase}
+          onReloadCatalog={load}
+          onLegacyLockChange={handleAuditLockChange}
+          onOpenLedger={() => {
+            setLedgerOpen(true);
+            window.scrollTo(0, 0);
+          }}
+        />
+      </main>
+      {ledgerOpen && <>
       <header className="safe-top sticky top-0 z-40 bg-paper/90 backdrop-blur-md ring-1 ring-line/70">
-        <ViewHeader title="재고">
-          <span className="hidden text-[12px] text-ink-faint sm:inline">재고관리대장</span>
+        <ViewHeader title="재고관리대장">
+          <button type="button" onClick={() => setLedgerOpen(false)}
+            className="tap min-h-9 rounded-lg px-2 text-xs font-bold text-brand-700">재고 실사로</button>
           <button
             onClick={load}
             className={`tap flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white ring-1 ring-line/60 text-ink-soft ${phase === "loading" ? "animate-spin" : ""}`}
@@ -798,13 +813,6 @@ export function InventoryView() {
       </header>
 
       <main className="flex-1 space-y-3.5 p-3 pb-24">
-        <InventoryUnitMarks
-          catalog={activeRows.filter((row) => row.equipment_id !== SYS_EQUIPMENT_ID)}
-          catalogStatus={phase}
-          onReloadCatalog={load}
-          onLegacyLockChange={handleAuditLockChange}
-        />
-
         {phase === "loading" && <div className="py-16 text-center text-[14px] text-ink-faint">불러오는 중…</div>}
 
         {phase === "unavailable" && (
@@ -1110,6 +1118,7 @@ export function InventoryView() {
           </>
         )}
       </main>
+      </>}
 
       {toast && (
         <div
