@@ -228,6 +228,8 @@ async function checkRegistration(watch, trades, items, search, now, repairProjec
     return;
   }
   watch.shouldNotify = matchingTrades(watch, trades).length !== 1;
+  delete watch.locatedTradeId;
+  delete watch.locatedPickup;
   try {
     let requests = [];
     if (watch.requestId && (!watch.tradeId || !watch.phone)) {
@@ -252,8 +254,25 @@ async function checkRegistration(watch, trades, items, search, now, repairProjec
       }
     }
     const linkedAppTrade = watch.tradeId && trades.find(trade => trade.trade_id === watch.tradeId);
+    const exactActiveLink = linkedAppTrade && active(linkedAppTrade.contract_status)
+      && (!watch.phone || phone(linkedAppTrade.customer_phone) === watch.phone);
     const knownTrade = matchingTrades(watch, trades).length === 1;
-    watch.shouldNotify = !knownTrade;
+    watch.shouldNotify = !knownTrade && !exactActiveLink;
+    if (exactActiveLink && !knownTrade) {
+      // A new pickup on the same exact transaction must not sound a missing-trade alarm.
+      // Re-read the current schedule separately before sending a correction to an old alert.
+      watch.reason = 'app_period_changed';
+      const schedule = items.filter(row => row.trade_id === linkedAppTrade.trade_id
+        && !row.removed_at && row.checkout_state !== 'excluded');
+      if (schedule.length && await verifyGas({
+        ...watch, pickup: linkedAppTrade.checkout_at, dropoff: linkedAppTrade.return_at, requestId: null
+      }, { trade: linkedAppTrade, schedule }, search)) {
+        watch.locatedTradeId = linkedAppTrade.trade_id;
+        watch.locatedPickup = new Date(Date.parse(linkedAppTrade.checkout_at) + 9 * 3600000)
+          .toISOString().slice(0, 19) + '+09:00';
+      }
+      return;
+    }
     let app = matchApp(watch, trades, items);
     if (!app) {
       watch.reason = knownTrade ? 'app_schedule_unverified' : 'app_trade_unverified';

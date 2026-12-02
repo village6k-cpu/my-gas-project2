@@ -12,6 +12,7 @@ const reasons = {
   registration_outcome_uncertain: '등록 응답이 끊겼고 거래번호가 미확인입니다. 부분 적용 여부 확인 필요',
   app_projection_unverified: 'GAS 거래를 찾았으나 헤이빌리 자동 복구 결과를 아직 확인하지 못했습니다',
   app_read_unavailable: '헤이빌리 조회 실패로 거래번호 확인 불가',
+  app_period_changed: '같은 거래번호가 있으나 현재 대여 일정이 최초 확답과 다릅니다',
   app_schedule_unverified: '헤이빌리 장비 일정 불일치 또는 미확인',
   gas_trade_or_schedule_unverified: 'GAS 원장과 헤이빌리 일정의 일치 미확인',
   gas_read_unavailable: 'GAS 조회 실패로 등록 상태 미확인'
@@ -28,20 +29,23 @@ const publicKey = watch => 'confirmed-booking-watch:' + watch.key;
 export function bookingNotice(watch, owner, now, kind = 'open') {
   const verified = kind === 'verified';
   const cancelled = kind === 'cancelled';
+  const located = kind === 'located';
   const key = digest(publicKey(watch) + ':' + kind);
   const clientMsgId = key.slice(0, 8) + '-' + key.slice(8, 12) + '-4' + key.slice(13, 16)
     + '-a' + key.slice(17, 20) + '-' + key.slice(20, 32);
   const lines = [
-    cancelled ? '카톡 확답 건 후속 취소 확인' : verified ? '카톡 확답 건 등록 확인 완료'
+    located ? '정정 · 카톡 확답 건의 실제 거래번호 확인'
+      : cancelled ? '카톡 확답 건 후속 취소 확인' : verified ? '카톡 확답 건 등록 확인 완료'
       : kind === 'deadline' ? '반출 임박 · 카톡 확답 건 등록 확인 필요' : '긴급 · 카톡 확답 건 예약 등록 확인 필요',
     '고객: ' + clean(watch.customer),
-    '반출: ' + displayTime(watch.pickup) + ' KST',
+    '반출: ' + displayTime(located ? watch.locatedPickup : watch.pickup) + ' KST',
     '확인요청: ' + (watch.requestId || '미확인'),
-    verified ? '거래번호: ' + watch.verifiedTradeId + ' · GAS와 헤이빌리 장비 일정 대조 완료'
+    located ? '거래번호: ' + watch.locatedTradeId + ' · 변경된 반출 시각과 GAS·헤이빌리 장비 행 대조 완료'
+      : verified ? '거래번호: ' + watch.verifiedTradeId + ' · GAS와 헤이빌리 장비 일정 대조 완료'
       : cancelled ? '거래번호: ' + watch.cancelledTradeId + ' · GAS와 헤이빌리에서 후속 취소 확인'
         : '확인 필요: ' + [operationStates[watch.status], reasons[watch.reason] || '등록 결과 미확인']
         .filter(Boolean).join(' · '),
-    ...(verified || cancelled ? [] : [
+    ...(verified || cancelled || located ? [] : [
       Date.parse(watch.pickup) <= Date.parse(now) ? '약속한 반출 시각이 지났습니다. 현장 대응과 등록 상태를 확인해 주세요.'
         : '반출 준비 전에 등록 상태를 확인해 주세요.',
       'GAS와 헤이빌리에서 실제 반영을 확인할 때까지 추적합니다.'
@@ -104,8 +108,12 @@ export async function publishConfirmedBookings({ watches, env, outputDir, now, f
         fs.writeFileSync(temporary, JSON.stringify({ ...saved, state: 'cancelled' }), { mode: 0o600 });
         fs.renameSync(temporary, file);
       }
-      if (['verified', 'cancelled'].includes(watch.state) && deliverable?.state === 'sent') {
-        await queuePricingOwnerNotice(directory, bookingNotice(watch, owner, now, watch.state));
+      if (deliverable?.state === 'sent') {
+        if (['verified', 'cancelled'].includes(watch.state)) {
+          await queuePricingOwnerNotice(directory, bookingNotice(watch, owner, now, watch.state));
+        } else if (watch.locatedTradeId && watch.locatedPickup) {
+          await queuePricingOwnerNotice(directory, bookingNotice(watch, owner, now, 'located'));
+        }
       }
     }
   }

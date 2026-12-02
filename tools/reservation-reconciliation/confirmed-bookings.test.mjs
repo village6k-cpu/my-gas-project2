@@ -169,3 +169,15 @@ test('an app outage keeps the open booking and uses an unavailable-read alert', 
   assert.equal(watch.reason, 'app_read_unavailable');
   assert.equal(watch.shouldNotify, true);
 });
+
+test('the exact linked trade with a later pickup is not reported as missing', async () => {
+  const later = { ...trade, checkout_at: '2026-11-29T21:00:00+09:00' };
+  const readLater = async sheet => (await search(sheet)).map(row => sheet === '스케줄상세'
+    ? row.map((value, index) => index === 6 ? '21:00' : value) : row);
+  const [watch] = await check({ attempts: [{ ...attempt, tradeId: later.trade_id }], trades: [later], items, search: readLater });
+  assert.equal(watch.state, 'open');
+  assert.equal(watch.reason, 'app_period_changed');
+  assert.equal(watch.shouldNotify, false);
+  assert.equal(watch.locatedTradeId, later.trade_id);
+  assert.match(bookingNotice(watch, 'UOWNER', now, 'located').text, /21:00 KST/);
+});
