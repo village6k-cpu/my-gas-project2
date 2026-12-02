@@ -181,3 +181,21 @@ test('the exact linked trade with a later pickup is not reported as missing', as
   assert.equal(watch.locatedTradeId, later.trade_id);
   assert.match(bookingNotice(watch, 'UOWNER', now, 'located').text, /21:00 KST/);
 });
+
+test('a lost response can locate the replacement request by the exact durable marker and dates', async () => {
+  const operationId = '12345678-1234-4123-a123-123456789abc';
+  const replacement = Array(16).fill('');
+  replacement.splice(0, 5, 'RQ-261128-002', desired_period.start_date, desired_period.start_time,
+    desired_period.end_date, desired_period.end_time);
+  replacement[11] = trade.customer_phone;
+  replacement[14] = '⚠️ 자동등록 처리중(재실행 금지) [' + operationId + ']';
+  const [watch] = await check({
+    attempts: [{ ...attempt, operationId, requestId: 'RQ-261128-001', status: 'partial_success' }],
+    search: async (sheet, col) => sheet === '확인요청' && col === 'O' ? [replacement] : [],
+    repairProjection: async () => assert.fail('the operation marker does not authorize replay')
+  });
+  assert.equal(watch.requestId, replacement[0]);
+  assert.equal(watch.state, 'open');
+  assert.equal(watch.reason, 'registration_outcome_uncertain');
+  assert.equal(watch.shouldNotify, true);
+});

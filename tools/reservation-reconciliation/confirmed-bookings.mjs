@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { parseDecision } from './reconcile.mjs';
 
 const operationType = 'confirmed_reservation_commit';
+const canonicalOperationId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const requestId = value => /^RQ-\d{6}-\d+$/i.test(value || '') ? value.toUpperCase() : null;
 const tradeId = value => /^\d{6}-\d+$/.test(value || '') ? value : null;
 const phone = value => String(value || '').replace(/[^0-9]/g, '').replace(/^82(?=10)/, '0')
@@ -235,11 +236,25 @@ async function checkRegistration(watch, trades, items, search, now, repairProjec
     if (watch.requestId && (!watch.tradeId || !watch.phone)) {
       requests = (await search('확인요청', 'A', watch.requestId))
         .filter(row => row[0] === watch.requestId && active(row[14]) && row[14] !== '보류');
-      const phones = [...new Set(requests.map(row => phone(row[11])).filter(Boolean))];
-      const id = tradeId(requests[0]?.[15]);
-      if (phones.length === 1) watch.phone ||= phones[0];
-      if (id && requests.every(row => row[15] === id)) watch.tradeId ||= id;
     }
+    if (!requests.length && !watch.tradeId && ['partial_success', 'receipt_missing'].includes(watch.status)
+        && canonicalOperationId.test(watch.operationId)) {
+      // A replacement RQ can be written after the operation fence, before its
+      // ID comes back. Its no-replay marker is persisted by the same GAS operation.
+      const marker = '자동등록 처리중(재실행 금지) [' + watch.operationId + ']';
+      const replacements = (await search('확인요청', 'O', marker)).filter(row =>
+        requestId(row[0]) && String(row[14]).includes(marker)
+        && sameTime(at(row[1], row[2]), watch.pickup) && sameTime(at(row[3], row[4]), watch.dropoff)
+        && (!watch.phone || phone(row[11]) === watch.phone));
+      if (replacements.length && replacements.every(row => row[0] === replacements[0][0])) {
+        requests = replacements;
+        watch.requestId = replacements[0][0];
+      }
+    }
+    const phones = [...new Set(requests.map(row => phone(row[11])).filter(Boolean))];
+    const linkedId = tradeId(requests[0]?.[15]);
+    if (phones.length === 1) watch.phone ||= phones[0];
+    if (linkedId && requests.every(row => row[15] === linkedId)) watch.tradeId ||= linkedId;
     const cancelled = trades.find(trade => trade.trade_id === watch.tradeId && trade.contract_status === '취소'
       && sameTime(trade.checkout_at, watch.pickup) && sameTime(trade.return_at, watch.dropoff)
       && Date.parse(trade.updated_at) >= Date.parse(watch.sourceAt));
