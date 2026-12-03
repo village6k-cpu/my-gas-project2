@@ -16,7 +16,8 @@ type Details = { equipmentId: string | null; componentName: string; description:
 type Unit = Details & { unitNo: number; code: string; fieldLabel?: string; markedAt: string | null; hasPhoto: boolean; photoSlots: UnitPhotoSlot[]; voidReason: string; revision: number };
 type Filter = "all" | "pending" | "review" | "reconcile";
 type LegacySession = { id: string; started_at: string };
-type AuditCheck = { equipment_id: string; result: CheckResult; note: string; unit_numbers: number[]; checked_at: string };
+type AuditCheck = { equipment_id: string; result: CheckResult; note: string; unit_numbers: number[]; checked_at: string; counted_total: number | null };
+type CheckDraft = { equipmentId: string; result: CheckResult; note: string; total: string; applyToLedger: boolean; mode: "quantity" | "exception" };
 type CheckResult = "checked" | "rented" | "offsite" | "not_found" | "uncertain";
 
 const CHECK_RESULTS: Record<CheckResult, string> = {
@@ -122,12 +123,14 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
   onLegacyLockChange(locked: boolean): void;
   onOpenLedger(): void;
 }) {
+  const [ledgerLocked, setLedgerLocked] = useState<boolean | null>(null);
   const [history, setHistory] = useState<LegacySession[]>([]);
   const [priorId, setPriorId] = useState<string | null>(null);
 
   const loadHistory = useCallback(async () => {
     try {
       const data = await request("?view=legacy");
+      setLedgerLocked(data.locked);
       onLegacyLockChange(data.locked);
       setHistory(data.history);
     } catch {
@@ -139,7 +142,7 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
 
   const [units, setUnits] = useState<Unit[]>([]);
   const [checks, setChecks] = useState<Record<string, AuditCheck>>({});
-  const [checkDraft, setCheckDraft] = useState<{ equipmentId: string; result: CheckResult; note: string } | null>(null);
+  const [checkDraft, setCheckDraft] = useState<CheckDraft | null>(null);
   const [owner, setOwner] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -502,16 +505,23 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
   async function saveCheck(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!checkDraft) return;
-    const { equipmentId, result, note } = checkDraft;
+    const { equipmentId, result, note, total, applyToLedger } = checkDraft;
+    const countedTotal = result === "checked" && total.trim() ? Number(total) : null;
+    const updateLedger = result === "checked" && applyToLedger;
+    if (result === "checked" && countedTotal === null) return;
     await perform(async () => {
       const saved = await request("", jsonRequest("PATCH", {
         equipmentId, result, note, action: "audit-check",
         unitNumbers: byItem.get(equipmentId)?.unitNumbers ?? NO_NUMBERS,
         previousCheckedAt: checks[equipmentId]?.checked_at ?? null,
+        countedTotal, applyToLedger: updateLedger,
+        expectedLedgerTotal: catalog.find((item) => item.equipment_id === equipmentId)?.stock_total ?? null,
       }));
       setChecks((previous) => ({ ...previous, [equipmentId]: saved.check }));
       setCheckDraft(null);
-      setNotice("품목별 실사 결과를 저장했습니다.");
+      if (updateLedger) onReloadCatalog();
+      setNotice(countedTotal === null ? "품목별 실사 결과를 저장했어요."
+        : `실사 완료 · ${countedTotal}개 저장${updateLedger ? " · 대장에도 반영" : ""}`);
     });
   }
 
@@ -527,8 +537,9 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
       const counts = byItem.get(item.equipment_id);
       const check = checks[item.equipment_id];
       const current = check && currentAuditCheck(check, counts?.unitNumbers ?? NO_NUMBERS);
+      const actual = current && check.result === "checked" ? check.counted_total : null;
       rows.push([
-        item.equipment_id, item.name, String(item.stock_total ?? ""), String(counts?.found ?? (current && ["checked", "not_found"].includes(check.result) ? 0 : "")),
+        item.equipment_id, item.name, String(item.stock_total ?? ""), String(actual ?? counts?.found ?? (current && ["checked", "not_found"].includes(check.result) ? 0 : "")),
         String(counts?.marked ?? 0), String(counts?.conditions.normal ?? 0), String(counts?.conditions.repair ?? 0),
         String(counts?.conditions.damaged ?? 0), String(counts?.conditions.unknown ?? 0),
         current ? CHECK_RESULTS[check.result] : check ? "기록 변경 · 재대조" : counts ? "실물 기록 있음" : "미확인",
@@ -891,20 +902,26 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
           </details>
           {catalogStatus === "ready" && (reconciliationItems.length ? (
             <ul className="divide-y divide-line overflow-hidden rounded-xl bg-white ring-1 ring-line">
-              {reconciliationItems.slice(0, visibleLimit).map((item) => (
-                <li key={item.equipment_id}>
-                  <button type="button" className="tap flex min-h-16 w-full items-center justify-between gap-3 px-4 py-2.5 text-left hover:bg-paper"
-                    onClick={() => { setSelectedEquipmentId(item.equipment_id); setCheckDraft(null); }}>
-                    <span className="min-w-0">
-                      <b className="block text-sm text-ink">{item.name}</b>
-                      <span className="text-xs text-ink-mute">{item.stock_total == null ? "보유 미기록" : `보유 ${item.stock_total}개`}</span>
-                    </span>
-                    {isComplete(item.equipment_id)
-                      ? <span className={COMPLETE_BADGE}>✓ 실사 완료</span>
-                      : <span aria-hidden="true" className="shrink-0 text-sm font-bold text-brand-700">확인 ›</span>}
-                  </button>
-                </li>
-              ))}
+              {reconciliationItems.slice(0, visibleLimit).map((item) => {
+                const completed = isComplete(item.equipment_id);
+                const actual = completed ? checks[item.equipment_id].counted_total : null;
+                return (
+                  <li key={item.equipment_id}>
+                    <button type="button" className="tap flex min-h-16 w-full items-center justify-between gap-3 px-4 py-2.5 text-left hover:bg-paper"
+                      onClick={() => { setSelectedEquipmentId(item.equipment_id); setCheckDraft(null); }}>
+                      <span className="min-w-0">
+                        <b className="block text-sm text-ink">{item.name}</b>
+                        <span className="text-xs text-ink-mute">{actual != null
+                          ? `실사 ${actual}${catalogCategory(item) === "카메라" ? "대" : "개"}`
+                          : item.stock_total == null ? "보유 미기록" : `대장 ${item.stock_total}개`}</span>
+                      </span>
+                      {completed
+                        ? <span className={COMPLETE_BADGE}>✓ 실사 완료</span>
+                        : <span aria-hidden="true" className="shrink-0 text-sm font-bold text-brand-700">확인 ›</span>}
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           ) : <p className="rounded-lg bg-white p-4 text-sm text-ink-mute">일치하는 장비가 없어요. 본체 표기와 맞는 모델명을 적어 주세요.</p>)}
           {catalogStatus === "ready" && reconciliationItems.length > visibleLimit &&
@@ -920,17 +937,20 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
             const isFx3 = item.equipment_id === FX3_EQUIPMENT_ID;
             const completed = isComplete(item.equipment_id);
             const canLinkSerial = serialReferenceEquipmentIds.has(item.equipment_id) && unitsWithoutSerial.has(item.equipment_id);
-            const allRegistered = Boolean(counts && item.stock_total != null && counts.found >= item.stock_total);
             const check = loading || loadFailed ? undefined : checks[item.equipment_id];
+            const actual = completed ? check?.counted_total : null;
+            const basis = actual ?? item.stock_total;
+            const allRegistered = Boolean(counts && basis != null && counts.found >= basis);
             const current = check && currentAuditCheck(check, counts?.unitNumbers ?? NO_NUMBERS);
-            const shownCount = loading || loadFailed ? "–" : counts?.found ?? (current && ["checked", "not_found"].includes(check.result) ? 0 : "미확인");
+            const shownCount = loading || loadFailed ? "–" : actual ?? counts?.found ?? (current && ["checked", "not_found"].includes(check.result) ? 0 : "미확인");
             const result = current ? CHECK_RESULTS[check.result] : check ? "실물 기록 변경 · 재대조" : null;
-            const remaining = !loading && !loadFailed && item.stock_total != null
-              ? Math.max(0, item.stock_total - (counts?.found ?? 0)) : null;
+            const remaining = !loading && !loadFailed && basis != null
+              ? Math.max(0, basis - (counts?.found ?? 0)) : null;
             const checkout = checkouts?.items[item.equipment_id];
             const out = checkout?.quantity ?? 0;
-            const needsReview = checkout?.needsReview || (checkout?.lost ?? 0) > 0 || (item.stock_total != null && out > item.stock_total);
-            const expected = checkouts && !needsReview && item.stock_total != null ? item.stock_total - out : "–";
+            const needsReview = checkout?.needsReview || (checkout?.lost ?? 0) > 0 || (basis != null && out > basis);
+            const expected = checkouts && !needsReview && basis != null ? basis - out : "–";
+            const quantitySuffix = catalogCategory(item) === "카메라" ? "대" : "개";
             return (
               <article key={item.equipment_id} className="space-y-3 rounded-xl bg-white p-4 text-xs ring-1 ring-line">
                 <div>
@@ -938,7 +958,7 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
                     <h3 ref={selectedTitle} tabIndex={-1} className="text-lg font-bold outline-none">{item.name}</h3>
                     {completed && <span className={COMPLETE_BADGE}>✓ 실사 완료</span>}
                   </div>
-                  <p className="mt-1 text-ink-mute">{item.equipment_id} · 보유 {item.stock_total ?? "미기록"} · 실사 {shownCount}</p>
+                  <p className="mt-1 text-ink-mute">{item.equipment_id} · 대장 {item.stock_total ?? "미기록"} · 실사 {shownCount}{typeof shownCount === "number" && quantitySuffix}</p>
                 </div>
                 <dl className="grid grid-cols-3 gap-2 rounded-lg bg-paper px-2.5 py-2 text-center">
                   <div><dt className="text-ink-soft">매장 예상</dt><dd className="mt-0.5 text-base font-bold tabular-nums">{expected}</dd></div>
@@ -953,25 +973,58 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
                 </dl>
                 {needsReview && <p className="text-attention-fg">수량 확인 필요{!!checkout?.lost && ` · 분실 기록 ${checkout.lost}개`}</p>}
                 <div className="space-y-2">
-                  <p className="text-xs leading-relaxed text-ink-soft">
+                  {(actual !== 0 || isFx3) && <p className="text-xs leading-relaxed text-ink-soft">
                     {isFx3 ? "실물 라벨을 고르고 본체에 적힌 시리얼을 연결해요."
                       : canLinkSerial ? "이미 등록한 장비는 본체 시리얼을 골라 기존 라벨에 연결해요."
-                      : allRegistered ? "원장 보유 수량만큼 실사 기록이 있어요. 기존 라벨과 위치를 확인해요."
+                      : allRegistered ? "등록한 실물의 라벨과 위치를 확인해요."
                       : "지금 손에 든 실물의 위치와 개수를 적어요."}
-                  </p>
-                  <button type="button" className={PRIMARY + " min-h-11 w-full"} disabled={loading || loadFailed || saving}
+                  </p>}
+                  <button type="button" className={actual === 0 ? BUTTON : PRIMARY + " min-h-11 w-full"} disabled={loading || loadFailed || saving}
                     onClick={() => {
                       if (!isFx3 && !canLinkSerial && allRegistered) showItemUnits(item.equipment_id);
                       else openDraft(undefined, item, isFx3 || canLinkSerial);
                     }}>
-                    {isFx3 ? "라벨·시리얼 연결하기" : canLinkSerial ? "기존 시리얼 연결하기" : allRegistered ? "등록한 실물 보기" : "실물 등록하기"}
+                    {isFx3 ? "라벨·시리얼 연결하기" : canLinkSerial ? "기존 시리얼 연결하기" : allRegistered ? "등록한 실물 보기" : actual === 0 ? "새로 찾은 실물 등록" : "실물 등록하기"}
                   </button>
                 </div>
-                {!completed && checkDraft?.equipmentId !== item.equipment_id && <button type="button" className={BUTTON}
-                  disabled={loading || loadFailed || saving} onClick={() => setCheckDraft({ equipmentId: item.equipment_id, result: "checked", note: "" })}>
-                  실사 완료 표시
-                </button>}
-                <details className="border-t border-line pt-2" open={checkDraft?.equipmentId === item.equipment_id || undefined}>
+                {checkDraft?.equipmentId === item.equipment_id ? (
+                  <form className="space-y-2 rounded-lg bg-paper p-3" onSubmit={saveCheck}>
+                    {checkDraft.mode === "exception" && <Field name="확인 결과"><select className={INPUT} value={checkDraft.result}
+                      onChange={(e) => setCheckDraft({ ...checkDraft, result: e.target.value as CheckResult, applyToLedger: false })}>
+                      {Object.entries(CHECK_RESULTS).filter(([value]) => value !== "not_found" || !counts)
+                        .map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                    </select></Field>}
+                    {checkDraft.result === "checked" && <>
+                      <Field name={`확인한 총 보유 수량 (${quantitySuffix})`}>
+                        <input className={INPUT} type="number" inputMode="numeric" min={0} max={9999} step={1} required
+                          value={checkDraft.total} onChange={(e) => setCheckDraft({ ...checkDraft, total: e.target.value })} />
+                      </Field>
+                      <p className="text-ink-soft">매장과 반납존, 반출 중인 장비까지 포함해 확인한 총수량을 적어요. 없으면 0을 적어요.</p>
+                      {ledgerLocked === false && <label className="flex items-center gap-2 font-semibold">
+                        <input type="checkbox" checked={checkDraft.applyToLedger}
+                          onChange={(e) => setCheckDraft({ ...checkDraft, applyToLedger: e.target.checked })} />
+                        대장 보유 수량에도 반영
+                      </label>}
+                      {ledgerLocked === true && item.stock_total !== Number(checkDraft.total) &&
+                        <p className="text-ink-soft">이전 전수실사로 대장이 잠겨 있어요. 실사 수량은 지금 저장할 수 있어요.</p>}
+                    </>}
+                    <Field name={checkDraft.result === "checked" ? "메모 · 선택" : "확인 근거"}>
+                      <input className={INPUT} maxLength={400} required={checkDraft.result !== "checked"} value={checkDraft.note}
+                        onChange={(e) => setCheckDraft({ ...checkDraft, note: e.target.value })} />
+                    </Field>
+                    <div className="flex flex-wrap gap-2">
+                      <button type="submit" className={PRIMARY} disabled={saving}>
+                        {checkDraft.result === "checked" ? "수량 저장·실사 완료" : "결과 저장"}
+                      </button>
+                      <button type="button" className={BUTTON} disabled={saving} onClick={() => setCheckDraft(null)}>닫기</button>
+                    </div>
+                  </form>
+                ) : <button type="button" className={BUTTON} disabled={loading || loadFailed || saving} onClick={() => {
+                  setError("");
+                  setCheckDraft({ equipmentId: item.equipment_id, result: "checked", note: check?.result === "checked" ? check.note : "",
+                    total: String(actual ?? counts?.found ?? ""), applyToLedger: false, mode: "quantity" });
+                }}>{completed ? "실사 수량 수정" : "실사 수량 입력"}</button>}
+                <details className="border-t border-line pt-2">
                   <summary className="cursor-pointer py-2 text-sm font-semibold text-ink-soft">이 장비의 기록·다른 작업</summary>
                   <div className="mt-2 space-y-2">
                     <p className="text-ink-mute">부착 {loading || loadFailed ? "–" : counts?.marked ?? 0}{remaining != null && remaining > 0 && ` · 미등록 ${remaining}개`}{componentCount > 0 && ` · 구성품 실사 ${componentCount}개`}</p>
@@ -982,25 +1035,15 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
                       title={`이전 반납 확인 필요 ${checkout.olderRentals.length}건`} rentals={checkout.olderRentals} checkedAt={checkouts.checkedAt} />}
                     {counts && <p className="text-ink-mute">정상 {counts.conditions.normal} · 정비 {counts.conditions.repair} · 파손 {counts.conditions.damaged} · 상태 미확인 {counts.conditions.unknown}</p>}
                     {result && check && <div><b>{result}</b>{check.note && <p className="mt-1 break-words text-ink-mute">{check.note}</p>}</div>}
-                    {checkDraft?.equipmentId === item.equipment_id ? (
-                      <form className="space-y-2 rounded-lg bg-paper p-2" onSubmit={saveCheck}>
-                        {checkDraft.result === "checked" && <p className="text-ink-soft">매장 실물과 반출·반납존 수량을 대조했으면 완료를 저장해요.</p>}
-                        <Field name="확인 결과"><select className={INPUT} value={checkDraft.result} onChange={(e) => setCheckDraft({ ...checkDraft, result: e.target.value as CheckResult })}>
-                          {Object.entries(CHECK_RESULTS).filter(([value]) => value !== "not_found" || !counts).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-                        </select></Field>
-                        <Field name="확인 근거"><input className={INPUT} maxLength={400} required={checkDraft.result !== "checked" || !counts} placeholder="확인한 위치, 거래번호 또는 반납 예정일" value={checkDraft.note} onChange={(e) => setCheckDraft({ ...checkDraft, note: e.target.value })} /></Field>
-                        <div className="flex gap-2">
-                          <button type="submit" className={PRIMARY} disabled={saving}>{checkDraft.result === "checked" ? "완료 저장" : "결과 저장"}</button>
-                          <button type="button" className={BUTTON} disabled={saving} onClick={() => setCheckDraft(null)}>닫기</button>
-                        </div>
-                      </form>
-                    ) : (
-                      <div className="flex flex-wrap gap-2">
-                        {!isFx3 && (canLinkSerial || allRegistered) && <button className={BUTTON} disabled={loading || loadFailed || saving} onClick={() => openDraft(undefined, item)}>새 실물 등록</button>}
-                        {Boolean(counts || componentCount) && (isFx3 || !allRegistered || canLinkSerial) && <button className={BUTTON} onClick={() => showItemUnits(item.equipment_id)}>실물 기록·위치 수정</button>}
-                        <button className="tap px-2 py-2.5 font-semibold text-ink-soft underline disabled:opacity-40" disabled={loading || loadFailed || saving} onClick={() => setCheckDraft({ equipmentId: item.equipment_id, result: current ? check.result : "uncertain", note: check?.note ?? "" })}>수량 차이·예외 기록</button>
-                      </div>
-                    )}
+                    <div className="flex flex-wrap gap-2">
+                      {!isFx3 && (canLinkSerial || allRegistered) && <button className={BUTTON} disabled={loading || loadFailed || saving} onClick={() => openDraft(undefined, item)}>새 실물 등록</button>}
+                      {Boolean(counts || componentCount) && (isFx3 || !allRegistered || canLinkSerial) && <button className={BUTTON} onClick={() => showItemUnits(item.equipment_id)}>실물 기록·위치 수정</button>}
+                      <button className="tap px-2 py-2.5 font-semibold text-ink-soft underline disabled:opacity-40" disabled={loading || loadFailed || saving} onClick={() => {
+                        setError("");
+                        setCheckDraft({ equipmentId: item.equipment_id, result: current && check.result !== "checked" ? check.result : "uncertain",
+                          note: check?.note ?? "", total: String(actual ?? counts?.found ?? ""), applyToLedger: false, mode: "exception" });
+                      }}>수량 차이·예외 기록</button>
+                    </div>
                   </div>
                 </details>
               </article>

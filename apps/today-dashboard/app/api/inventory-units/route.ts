@@ -11,13 +11,13 @@ export const dynamic = "force-dynamic";
 
 const TABLE = "inventory_units";
 const CHECKS = "inventory_unit_audit_checks";
-const CHECK_FIELDS = "equipment_id,result,note,unit_numbers,checked_at";
+const CHECK_FIELDS = "equipment_id,result,note,unit_numbers,checked_at,counted_total";
 const BUCKET = "inventory-audit-evidence";
 const PAGE_SIZE = 300;
 const FIELDS = "unit_no,equipment_id,field_label,component_name,description,location,condition,manufacturer_serial,previous_mark,note,marked_at,photo_path,location_photo_path,serial_photo_path,void_reason,revision";
 const CONDITIONS = ["unknown", "normal", "damaged", "repair"];
 
-type AuditCheckRow = { equipment_id: string; result: string; note: string; unit_numbers: number[]; checked_at: string };
+type AuditCheckRow = { equipment_id: string; result: string; note: string; unit_numbers: number[]; checked_at: string; counted_total: number | null };
 
 type UnitRow = {
   unit_no: number;
@@ -67,6 +67,10 @@ class UnitError extends Error {
 function failure(error: unknown) {
   if (error instanceof UnitError) return json({ error: error.message }, error.status);
   const code = (error as { code?: string } | null)?.code;
+  const message = (error as { message?: string } | null)?.message;
+  if (message === "inventory ledger locked") return json({ error: "이전 전수실사가 열려 있어 대장을 수정할 수 없어요. 대장 반영 체크를 풀고 실사 수량을 저장해 주세요." }, 409);
+  if (message === "inventory ledger changed") return json({ error: "대장 수량이 바뀌었어요. 장비 목록을 새로고침하고 확인해 주세요." }, 409);
+  if (message === "inventory maintenance exceeds total") return json({ error: "정비 중 수량이 새 보유 수량보다 많아요. 정비 중 수량을 먼저 확인해 주세요." }, 400);
   if (code === "40001") return json({ error: "실사 기록이 변경되었습니다. 새로고침 후 다시 확인해 주세요." }, 409);
   if (code === "23505" && (error as { message?: string }).message?.includes("inventory_units_field_label_key")) {
     return json({ error: "이 라벨은 이미 등록됐어요. 목록에서 기존 실물 기록을 확인해 주세요." }, 409);
@@ -277,16 +281,24 @@ export async function PATCH(req: NextRequest) {
       if (!Array.isArray(body.unitNumbers) || body.unitNumbers.length > 10000) throw new UnitError("품목별 실사 수량을 다시 불러와 주세요.");
       const unitNumbers = body.unitNumbers.map((number) => unsigned(number));
       if (result === "not_found" && unitNumbers.length) throw new UnitError("이미 기록한 실물이 있습니다. 수량 차이는 위치·수량 확인 필요로 남겨 주세요.");
-      if ((result !== "checked" || unitNumbers.length === 0) && !note) throw new UnitError("확인한 위치 또는 반납 예정 등 확인 근거를 적어 주세요.");
+      const countedTotal = body.countedTotal == null ? null : unsigned(body.countedTotal, 0);
+      if (countedTotal !== null && (countedTotal > 9999 || result !== "checked")) throw new UnitError("확인한 총수량을 0부터 9999 사이로 입력해 주세요.");
+      const applyToLedger = body.applyToLedger === true;
+      const expectedLedgerTotal = applyToLedger && body.expectedLedgerTotal !== null
+        ? unsigned(body.expectedLedgerTotal, 0) : null;
+      if (applyToLedger && countedTotal === null) throw new UnitError("확인한 총수량을 입력해 주세요.");
+      if ((result !== "checked" || (unitNumbers.length === 0 && countedTotal === null)) && !note) throw new UnitError("확인한 위치 또는 반납 예정 등 확인 근거를 적어 주세요.");
       if (body.previousCheckedAt !== null && (typeof body.previousCheckedAt !== "string" || !Number.isFinite(Date.parse(body.previousCheckedAt)))) throw new UnitError("품목별 결과를 다시 불러와 주세요.");
-      const { data, error } = await getInventoryAuditServiceClient().rpc("record_inventory_unit_audit_check", {
+      const { data, error } = await getInventoryAuditServiceClient().rpc("record_inventory_unit_audit_quantity", {
         p_actor: user.id, p_equipment_id: equipmentId, p_result: result, p_note: note,
         p_unit_numbers: unitNumbers, p_previous_checked_at: body.previousCheckedAt,
+        p_counted_total: countedTotal, p_apply_to_ledger: applyToLedger,
+        p_expected_ledger_total: expectedLedgerTotal, p_actor_label: user.email ?? user.id,
       }).single().overrideTypes<AuditCheckRow>();
       if (error) throw error;
       if (!data) throw new UnitError("실사 결과 저장을 확인하지 못했습니다.", 503);
-      const { equipment_id, result: savedResult, note: savedNote, unit_numbers, checked_at } = data;
-      return json({ check: { equipment_id, result: savedResult, note: savedNote, unit_numbers, checked_at } });
+      const { equipment_id, result: savedResult, note: savedNote, unit_numbers, checked_at, counted_total } = data;
+      return json({ check: { equipment_id, result: savedResult, note: savedNote, unit_numbers, checked_at, counted_total } });
     }
     const unitNo = unsigned(body.unitNo);
     const revision = unsigned(body.revision);
