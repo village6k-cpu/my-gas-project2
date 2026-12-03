@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { NextRequest } from "next/server";
+import { FX3_EQUIPMENT_ID, FX3_LETTERS, UNIT_PHOTO_COLUMNS, UNIT_PHOTO_SLOTS, readUnitPhotoSlot } from "@/lib/inventory-audit/fieldEvidence";
 import { isUuid } from "@/lib/inventory-audit/staff";
 import { isInventoryOwner, requireInventoryUser } from "@/lib/server/inventoryAuditAuth";
 import { getInventoryAuditServiceClient } from "@/lib/server/inventoryAuditDb";
@@ -13,7 +14,7 @@ const CHECKS = "inventory_unit_audit_checks";
 const CHECK_FIELDS = "equipment_id,result,note,unit_numbers,checked_at";
 const BUCKET = "inventory-audit-evidence";
 const PAGE_SIZE = 300;
-const FIELDS = "unit_no,equipment_id,field_label,component_name,description,location,condition,manufacturer_serial,previous_mark,note,marked_at,photo_path,void_reason,revision";
+const FIELDS = "unit_no,equipment_id,field_label,component_name,description,location,condition,manufacturer_serial,previous_mark,note,marked_at,photo_path,location_photo_path,serial_photo_path,void_reason,revision";
 const CONDITIONS = ["unknown", "normal", "damaged", "repair"];
 
 type AuditCheckRow = { equipment_id: string; result: string; note: string; unit_numbers: number[]; checked_at: string };
@@ -31,11 +32,14 @@ type UnitRow = {
   note: string;
   marked_at: string | null;
   photo_path: string | null;
+  location_photo_path: string | null;
+  serial_photo_path: string | null;
   void_reason: string;
   revision: number;
 };
 
 function serialize(row: UnitRow) {
+  const photoSlots = UNIT_PHOTO_SLOTS.filter((slot) => Boolean(row[UNIT_PHOTO_COLUMNS[slot]]));
   return {
     unitNo: row.unit_no,
     code: "VIL-" + String(row.unit_no).padStart(5, "0"),
@@ -49,7 +53,8 @@ function serialize(row: UnitRow) {
     previousMark: row.previous_mark,
     note: row.note,
     markedAt: row.marked_at,
-    hasPhoto: Boolean(row.photo_path),
+    hasPhoto: photoSlots.length > 0,
+    photoSlots,
     voidReason: row.void_reason,
     revision: row.revision,
   };
@@ -63,6 +68,9 @@ function failure(error: unknown) {
   if (error instanceof UnitError) return json({ error: error.message }, error.status);
   const code = (error as { code?: string } | null)?.code;
   if (code === "40001") return json({ error: "실사 기록이 변경되었습니다. 새로고침 후 다시 확인해 주세요." }, 409);
+  if (code === "23505" && (error as { message?: string }).message?.includes("inventory_units_field_label_key")) {
+    return json({ error: "이 라벨은 이미 등록됐어요. 목록에서 기존 실물 기록을 확인해 주세요." }, 409);
+  }
   if (code === "23505") return json({ error: "이미 등록된 기존 번호 또는 같은 품목의 제조사 시리얼입니다. 실물 목록에서 번호를 검색해 주세요." }, 409);
   if (code === "22023" || code === "23503") return json({ error: "품목 또는 입력값을 다시 확인해 주세요." }, 400);
   if (code === "42501") return json({ error: "이 요청을 처리할 권한이 없습니다." }, 403);
@@ -82,6 +90,22 @@ function field(value: unknown, label: string, max: number, required = false) {
   const text = typeof value === "string" ? value.trim() : "";
   if ((required && !text) || text.length > max) throw new UnitError(label + " 입력을 확인해 주세요.");
   return text;
+}
+
+function photoSlot(req: NextRequest) {
+  const slot = readUnitPhotoSlot(req.nextUrl.searchParams.get("slot"));
+  if (!slot) throw new UnitError("사진 종류를 다시 선택해 주세요.");
+  return slot;
+}
+
+function readFx3Link(body: Record<string, unknown>) {
+  const letter = field(body.letter, "FX3 라벨", 1, true);
+  if (!FX3_LETTERS.includes(letter)) throw new UnitError("A부터 Z 사이의 라벨을 선택해 주세요.");
+  return {
+    field_label: FX3_EQUIPMENT_ID + " " + letter,
+    location: field(body.location, "현재 위치", 100, true),
+    manufacturer_serial: field(body.serial, "제조사 시리얼", 100, true),
+  };
 }
 
 async function readBody(req: NextRequest): Promise<Record<string, unknown>> {
@@ -154,10 +178,12 @@ export async function GET(req: NextRequest) {
     }
     const photo = req.nextUrl.searchParams.get("photo");
     if (photo !== null) {
-      const { data, error } = await db.from(TABLE).select("photo_path").eq("unit_no", unsigned(photo)).maybeSingle();
+      const column = UNIT_PHOTO_COLUMNS[photoSlot(req)];
+      const { data, error } = await db.from(TABLE).select(column).eq("unit_no", unsigned(photo)).maybeSingle();
       if (error) throw error;
-      if (!data?.photo_path) throw new UnitError("등록된 사진이 없습니다.", 404);
-      const result = await db.storage.from(BUCKET).createSignedUrl(data.photo_path, 120);
+      const path = data && (data as Partial<UnitRow>)[column];
+      if (!path) throw new UnitError("등록된 사진이 없습니다.", 404);
+      const result = await db.storage.from(BUCKET).createSignedUrl(path, 120);
       if (result.error) throw result.error;
       return json({ photoUrl: result.data.signedUrl });
     }
@@ -181,6 +207,16 @@ export async function POST(req: NextRequest) {
   try {
     const body = await readBody(req);
     if (!isUuid(body.requestId)) throw new UnitError("발급 요청을 다시 열어 주세요.");
+    if (body.action === "fx3-link") {
+      const details = readFx3Link(body);
+      const { data, error } = await getInventoryAuditServiceClient().rpc("allocate_fx3_inventory_unit", {
+        p_actor: user.id, p_request_id: body.requestId, p_field_label: details.field_label,
+        p_location: details.location, p_serial: details.manufacturer_serial,
+      }).single().overrideTypes<UnitRow>();
+      if (error) throw error;
+      if (!data) throw new UnitError("FX3 실물 기록을 확인하지 못했습니다.", 503);
+      return json({ unit: serialize(data) }, 201);
+    }
     const quantity = unsigned(body.quantity);
     const details = readDetails(body);
     const componentName = field(body.componentName, "구성품", 120);
@@ -294,6 +330,22 @@ export async function PATCH(req: NextRequest) {
         if (!data) throw new UnitError("기존 기록이 바뀌었어요. 목록을 새로고침하고 다시 확인해 주세요.", 409);
         return json({ unit: serialize(data) });
       }
+      case "fx3-link": {
+        const details = readFx3Link(body);
+        const originalLabel = field(body.originalLabel, "기존 라벨", 80, true);
+        if (details.field_label !== originalLabel && body.relabelConfirmed !== true) {
+          throw new UnitError("기존 라벨을 바꾸는지 확인해 주세요.");
+        }
+        let query = db.from(TABLE).update({
+          ...details, updated_at: now, updated_by: user.id, revision: revision + 1,
+        }).eq("unit_no", unitNo).eq("revision", revision).eq("equipment_id", FX3_EQUIPMENT_ID)
+          .eq("field_label", originalLabel).eq("component_name", "").eq("void_reason", "");
+        if (details.field_label !== originalLabel) query = query.is("marked_at", null);
+        const { data, error } = await query.select(FIELDS).maybeSingle();
+        if (error) throw error;
+        if (!data) throw new UnitError("실물 기록이 변경됐거나 기존 라벨이 부착 확인됐어요. 목록을 다시 확인해 주세요.", 409);
+        return json({ unit: serialize(data) });
+      }
       case "relabel":
         changes = { marked_at: null, marked_by: null };
         break;
@@ -319,6 +371,8 @@ export async function PUT(req: NextRequest) {
   try {
     const unitNo = unsigned(req.nextUrl.searchParams.get("unitNo"));
     const revision = unsigned(req.nextUrl.searchParams.get("revision"));
+    const slot = photoSlot(req);
+    const column = UNIT_PHOTO_COLUMNS[slot];
     const size = Number(req.headers.get("content-length"));
     if (req.headers.get("content-type") !== "image/jpeg" || size > 3_500_000) throw new UnitError("사진을 다시 선택해 주세요.");
     const bytes = Buffer.from(await req.arrayBuffer());
@@ -330,13 +384,13 @@ export async function PUT(req: NextRequest) {
       .eq("unit_no", unitNo).eq("void_reason", "").maybeSingle();
     if (readError) throw readError;
     const digest = createHash("sha256").update(bytes).digest("hex");
-    const path = "unit-marks/" + unitNo + "/" + digest + ".jpg";
-    if (current?.photo_path === path) return json({ unit: serialize(current) });
+    const path = "unit-marks/" + unitNo + "/" + (slot === "extra" ? "" : slot + "/") + digest + ".jpg";
+    if (current?.[column] === path) return json({ unit: serialize(current) });
     if (!current || current.revision !== revision) throw new UnitError("이미 변경된 기록입니다. 목록을 새로고침해 주세요.", 409);
     const { error: uploadError } = await db.storage.from(BUCKET).upload(path, bytes, { contentType: "image/jpeg", upsert: true });
     if (uploadError) throw uploadError;
     const { data, error } = await db.from(TABLE).update({
-      photo_path: path, updated_at: new Date().toISOString(), updated_by: user.id, revision: revision + 1,
+      [column]: path, updated_at: new Date().toISOString(), updated_by: user.id, revision: revision + 1,
     }).eq("unit_no", unitNo).eq("revision", revision).eq("void_reason", "").select(FIELDS).maybeSingle();
     if (error) throw error;
     if (!data) throw new UnitError("이미 변경된 기록입니다. 목록을 새로고침해 주세요.", 409);
