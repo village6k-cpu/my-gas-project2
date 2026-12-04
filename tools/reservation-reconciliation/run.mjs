@@ -6,6 +6,7 @@ import {readIngress,captureGaps} from './coverage.mjs';
 import {confirmedAttempts, bookingGasClient, trackConfirmed} from './confirmed-bookings.mjs';
 import {publishConfirmedBookings,readResolvedBookingLink} from './confirmed-booking-publication.mjs';
 const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
+const captureCacheVersion = 8;
 const atomic=(file,data)=>{const temp=file+'.'+process.pid+'.tmp';fs.writeFileSync(temp,JSON.stringify(data),{mode:0o600});fs.renameSync(temp,file);};
 const read=(file,fallback)=>fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):fallback;
 export async function fetchRows(env,schema,table,select,order,fetchImpl=fetch,tradeId){
@@ -45,7 +46,7 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
     ]);
     const index={},jobs=[],dir=path.join(queueDir,'hermes-gateway');let readFiles=0;
     for(const name of fs.readdirSync(dir).filter(n=>/^[a-f0-9]{64}\.json$/.test(n))){
-      const file=path.join(dir,name),s=fs.statSync(file),old=previous.cacheVersion===7?previous.index[name]:null;let entry;
+      const file=path.join(dir,name),s=fs.statSync(file),old=previous.cacheVersion===captureCacheVersion?previous.index[name]:null;let entry;
       if(old?.mtime===s.mtimeMs&&old.size===s.size&&(old.job || !(Date.parse(old.createdAt)>=cutoff||retainedRooms.has(old.room))))entry=old;
       else{const raw=fs.readFileSync(file,'utf8'),j=JSON.parse(raw);readFiles++;entry={mtime:s.mtimeMs,size:s.size,createdAt:j.created_at,room:j.room_key};
         if(Date.parse(j.created_at)>=cutoff||retainedRooms.has(j.room_key))entry.job=compactJob(j,file,createHash('sha256').update(raw).digest('hex'));
@@ -101,7 +102,7 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
     const result={...report,obligations,io:{storedJobs:Object.keys(index).length,readFiles,ingressBytesRead:ingress.bytesRead},status:'review_required'};
     atomic(path.join(outputDir,'report.json'),result);
     const publication=publish?await publishReview({report:result,env,now,lastFingerprint:previous.publishedFingerprint,fetchImpl}):{status:'disabled',fingerprint:previous.publishedFingerprint};
-    atomic(stateFile,{cacheVersion:7,index,obligations,ingress,confirmedBookings,publishedFingerprint:publication.fingerprint});
+    atomic(stateFile,{cacheVersion:captureCacheVersion,index,obligations,ingress,confirmedBookings,publishedFingerprint:publication.fingerprint});
     const heartbeat={status:'ok',checkedAt:now,capturedRooms:report.coverage.capturedRooms,reviewCandidates:report.findings.length,
       openObligations:obligations.filter(o=>o.state==='open').length,allKakaoRoomsVerified:false,publication,confirmedPublication};
     atomic(path.join(outputDir,'health.json'),heartbeat);return heartbeat;

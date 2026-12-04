@@ -208,3 +208,69 @@ test('a separately verified work resolution survives another scan only when both
   const incomplete = await check({ attempts: [withoutContact], trades: [trade], items: items.slice(0, 1), readResolvedLink });
   assert.equal(incomplete[0].state, 'open');
 });
+
+test('a right-aligned staff confirmation with incomplete intake and no registration receipt is tracked', async () => {
+  const messages = [
+    { role: 'unknown', message_id: 'customer', text: 'FX6으로 부탁합니다',
+      layout: { left: 55, right: 168, viewport_width: 1280 } },
+    { role: 'unknown', message_id: 'confirmation', text: '넵, 감독님 예약 확정해드렸습니다!',
+      layout: { left: 1052, right: 1260, viewport_width: 1280 } }
+  ];
+  const captured = {
+    ...job, tool_receipts: [],
+    result: { content: JSON.stringify({ inquiry_disposition: 'already_applied', reservation_inquiry: { confirmed: true },
+      sheet_row_candidate: { plan_complete: false, customer_name: '테스트 고객', phone: trade.customer_phone,
+        start_date: desired_period.start_date, pickup_time: desired_period.start_time,
+        end_date: desired_period.end_date, return_time: desired_period.end_time,
+        equipment: [{ item: 'FX6', quantity: 1 }] } }) },
+    local_context: { turn_internal: { snapshot: { navigation: { conversation_evidence: {
+      capture_integrity: { ok: true }, messages
+    } } } } }
+  };
+  const [pending] = confirmedAttempts(captured);
+  assert.equal(pending.status, 'captured_confirmation_no_commit');
+  assert.equal(pending.planComplete, false);
+  const [open] = await check({ attempts: [pending], search: async () => [],
+    repairProjection: async () => assert.fail('cannot repair an incomplete plan') });
+  assert.equal(open.state, 'open');
+  assert.equal(open.shouldNotify, true);
+
+  messages[1].layout = { left: 55, right: 260, viewport_width: 1280 };
+  assert.deepEqual(confirmedAttempts(captured), []);
+  messages[1].layout = { left: 1052, right: 1260, viewport_width: 1280 };
+  messages[1].role = 'customer';
+  assert.deepEqual(confirmedAttempts(captured), []);
+  messages[1].role = 'unknown';
+  messages.push({ role: 'unknown', message_id: 'cancel', text: '예약 취소해드렸습니다.',
+    layout: { left: 1030, right: 1260, viewport_width: 1280 } });
+  assert.deepEqual(confirmedAttempts(captured), []);
+});
+
+test('an apparent match from the app alone does not skip independent registration verification', async () => {
+  const [open] = await check({
+    attempts: [{ ...attempt, status: 'captured_confirmation_no_commit' }], trades: [trade], items,
+    search: async () => []
+  });
+  assert.equal(open.state, 'open');
+  assert.equal(open.reason, 'gas_trade_or_schedule_unverified');
+  const [verified] = await check({
+    attempts: [{ ...attempt, status: 'captured_confirmation_no_commit' }], trades: [trade], items
+  });
+  assert.equal(verified.verifiedTradeId, trade.trade_id);
+});
+
+test('an existing app trade with missing schedule is repaired only after the full GAS plan matches', async () => {
+  const calls = [];
+  const [verified] = await check({ trades: [trade], items: items.slice(0, 1),
+    repairProjection: async (id, ids) => calls.push([id, ids]),
+    readAppTrade: async () => ({ trades: [trade], items }) });
+  assert.deepEqual(calls, [[trade.trade_id, items.map(item => item.schedule_id)]]);
+  assert.equal(verified.verifiedTradeId, trade.trade_id);
+});
+
+test('an app outage rechecks link state and alerts when a prior suppression is no longer current', async () => {
+  const [open] = await check({ attempts: [], trades: undefined, items: undefined,
+    previous: [{ ...attempt, tradeId: trade.trade_id, firstSeen: now, state: 'open', shouldNotify: false }] });
+  assert.equal(open.reason, 'app_read_unavailable');
+  assert.equal(open.shouldNotify, true);
+});

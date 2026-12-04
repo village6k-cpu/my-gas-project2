@@ -26,6 +26,23 @@ const displayTime = value => value.slice(0, 16).replace('T', ' ');
 const digest = value => createHash('sha256').update(value).digest('hex');
 const publicKey = watch => 'confirmed-booking-watch:' + watch.key;
 
+function replaceUnsentNotice(file, notice) {
+  const temporary = file + '.' + process.pid + '.tmp';
+  fs.writeFileSync(temporary, JSON.stringify(notice), { mode: 0o600 });
+  fs.renameSync(temporary, file);
+}
+
+async function queueCurrentNotice(directory, notice) {
+  const file = path.join(directory, notice.key + '.json');
+  if (!fs.existsSync(file)) return queuePricingOwnerNotice(directory, notice);
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (saved.state === 'cancelled' && !saved.slackTs) {
+    replaceUnsentNotice(file, notice);
+  } else if (saved.state === 'pending' && notice.text !== saved.text) {
+    replaceUnsentNotice(file, { ...saved, text: notice.text });
+  }
+}
+
 export function bookingNotice(watch, owner, now, kind = 'open') {
   const verified = kind === 'verified';
   const cancelled = kind === 'cancelled';
@@ -107,11 +124,11 @@ export async function publishConfirmedBookings({ watches, env, outputDir, now, f
     const queued = path.join(directory, open.key + '.json');
     const deliverable = fs.existsSync(queued) ? JSON.parse(fs.readFileSync(queued, 'utf8')) : null;
     if (watch.state === 'open' && watch.shouldNotify !== false) {
-      await queuePricingOwnerNotice(directory, open);
+      await queueCurrentNotice(directory, open);
       const timeLeft = Date.parse(watch.pickup) - Date.parse(now);
       if (deliverable?.state === 'sent' && timeLeft <= 60 * 60_000
           && Date.parse(watch.pickup) - Date.parse(deliverable.sentAt) > 60 * 60_000) {
-        await queuePricingOwnerNotice(directory, deadline);
+        await queueCurrentNotice(directory, deadline);
       }
     }
     if (watch.state === 'verified' || watch.state === 'cancelled' || watch.shouldNotify === false) {
@@ -120,9 +137,7 @@ export async function publishConfirmedBookings({ watches, env, outputDir, now, f
         if (!fs.existsSync(file)) continue;
         const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
         if (saved.state !== 'pending') continue;
-        const temporary = file + '.' + process.pid + '.tmp';
-        fs.writeFileSync(temporary, JSON.stringify({ ...saved, state: 'cancelled' }), { mode: 0o600 });
-        fs.renameSync(temporary, file);
+        replaceUnsentNotice(file, { ...saved, state: 'cancelled' });
       }
       if (deliverable?.state === 'sent') {
         if (['verified', 'cancelled'].includes(watch.state)) {
@@ -134,7 +149,9 @@ export async function publishConfirmedBookings({ watches, env, outputDir, now, f
     }
   }
   // Direct owner notification takes precedence over the app's follow-up write.
-  const delivery = await flushPricingOwnerNotices(directory, { token, schema, fetchImpl, maxRetryDelayMs: 300_000 });
+  const delivery = await flushPricingOwnerNotices(directory, {
+    token, schema, fetchImpl, now: Date.parse(now), maxRetryDelayMs: 300_000
+  });
   const store = createWorkOrchestratorStore({ supabaseUrl: env.SUPABASE_URL,
     serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetchImpl });
 
@@ -142,7 +159,7 @@ export async function publishConfirmedBookings({ watches, env, outputDir, now, f
   for (const watch of watches) {
     const filter = new URL(env.SUPABASE_URL + '/rest/v1/work_items_v2');
     filter.searchParams.set('work_key', 'eq.' + publicKey(watch));
-    filter.searchParams.set('select', 'id,state,version,payload,due_at');
+    filter.searchParams.set('select', 'id,state,version,payload,summary,due_at');
     const headers = { apikey: env.SUPABASE_SERVICE_ROLE_KEY, Authorization: 'Bearer ' + env.SUPABASE_SERVICE_ROLE_KEY };
     const response = await fetchImpl(filter, { headers, signal: AbortSignal.timeout(15000) });
     const rows = await response.json();
@@ -159,7 +176,8 @@ export async function publishConfirmedBookings({ watches, env, outputDir, now, f
           noticeText: 'The automated operation was confirmed by authoritative readback.' } });
       if (!resolved.applied || resolved.row.state !== 'resolved') throw Error('booking_follow_up_resolution_unverified');
     } else if (row && watch.state === 'open'
-      && (!active.has(row.state) || row.payload?.blocking_reason !== work.payload.blocking_reason)) {
+      && (!active.has(row.state) || row.payload?.blocking_reason !== work.payload.blocking_reason
+        || row.summary !== work.summary || row.due_at !== work.due_at && Date.parse(row.due_at) !== Date.parse(work.due_at))) {
       filter.searchParams.set('id', 'eq.' + row.id);
       filter.searchParams.set('version', 'eq.' + row.version);
       const patched = await fetchImpl(filter, { method: 'PATCH',

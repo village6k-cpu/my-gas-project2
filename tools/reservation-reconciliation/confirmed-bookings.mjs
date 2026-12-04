@@ -12,15 +12,27 @@ const nameKey = value => String(value || '').normalize('NFKC').toLowerCase().rep
 const active = value => !['취소', '거절', '제외', '삭제'].includes(value);
 const dateOf = value => String(value || '').match(/^\d{4}-\d{2}-\d{2}/)?.[0];
 const timeOf = value => String(value || '').match(/(?:^|[ T])(\d{1,2}:\d{2})/)?.[1].padStart(5, '0');
-const confirmedText = /예약(?:을|은|이)?\s*(?:정상적으로\s*)?(?:(?:확정|완료)\s*(?:해\s*드렸|됐|되었|입니다|했습니다)|해\s*(?:드렸|두었|뒀))/;
+const confirmedText = /예약(?:을|은|이)?\s*(?:정상적으로\s*)?(?:(?:확정|완료)\s*(?:해\s*드렸|해\s*드리겠|됐|되었|입니다|했습니다|하겠습니다)|해\s*(?:드렸|두었|뒀))/;
+const shortConfirmation = /^(?:네[,.!]?\s*)?(?:그렇게\s*(?:해서\s*)?)?확정\s*(?:해\s*드렸습니다|해\s*드리겠습니다|했습니다)[.!\s]*$/;
 const reversedConfirmation = /예약.{0,25}(?:확정|완료)\s*(?:전|후에|아니|되지 않)|예약.{0,25}(?:취소|철회)\s*(?:해\s*드렸|됐|되었|했습니다|입니다)/;
 const at = (day, time) => dateOf(day) && timeOf(time) ? `${dateOf(day)}T${timeOf(time)}:00+09:00` : null;
 const sameTime = (a, b) => Boolean(a && b) && Date.parse(a) === Date.parse(b);
+
+function isStaffBubble(message) {
+  if (message.role === 'staff') return true;
+  if (message.role !== 'unknown') return false;
+  // Native Kakao captures can omit sender metadata. Only use clearly
+  // right-aligned bubbles as escalation evidence, never as write authority.
+  const { left, right, viewport_width: width } = message.layout || {};
+  return [left, right, width].every(Number.isFinite) && width > 0
+    && left >= width * 0.3 && left < right && right >= width * 0.95 && right <= width;
+}
 
 export function confirmedAttempts(job) {
   const attempts = new Map();
   const decision = parseDecision(job.result?.content);
   const plan = decision?.sheet_row_candidate;
+  const inquiry = decision?.reservation_inquiry;
   for (const operation of [...(job.tool_operation_history || []), job.tool_operation]) {
     if (operation?.tool !== operationType || !operation.operation_id) continue;
     const { desired_period, request_id } = operation.registration_target || {};
@@ -40,20 +52,25 @@ export function confirmedAttempts(job) {
     });
   }
   const evidence = job.local_context?.turn_internal?.snapshot?.navigation?.conversation_evidence;
-  // Before the commit fence exists, only act on a complete structured plan with
-  // explicit staff confirmation in the captured room. This is an alert, never authorization to write.
-  if (!attempts.size && decision?.reservation_inquiry?.confirmed === true &&
-      decision.inquiry_disposition !== 'declined' && plan?.plan_complete === true &&
+  // An incomplete equipment plan can still contain a confirmed rental
+  // period. Preserve that obligation without authorizing a registration.
+  if (!attempts.size && inquiry?.confirmed === true &&
+      inquiry.is_reservation_inquiry !== false && inquiry.is_test_message !== true &&
+      decision.inquiry_disposition !== 'declined' && plan &&
       evidence?.capture_integrity?.ok === true) {
-    const lastDecision = evidence.messages?.filter(message => message.role === 'staff'
-      && (confirmedText.test(message.text || '') || reversedConfirmation.test(message.text || ''))).at(-1);
+    const lastDecision = evidence.messages?.filter(message => {
+      const text = (message.text || '').trim();
+      return isStaffBubble(message) && (confirmedText.test(text) || reversedConfirmation.test(text)
+        || inquiry.is_reservation_inquiry === true && shortConfirmation.test(text));
+    }).at(-1);
     if (lastDecision?.message_id && !reversedConfirmation.test(lastDecision.text || '')) {
       const id = createHash('sha256').update(lastDecision.message_id).digest('hex');
       attempts.set('chat-' + id, {
-        desired_period: { start_date: plan.start_date, start_time: plan.pickup_time,
-          end_date: plan.end_date, end_time: plan.return_time },
+        desired_period: { start_date: plan.start_date || inquiry.rental_start, start_time: plan.pickup_time || inquiry.pickup_time,
+          end_date: plan.end_date || inquiry.rental_end, end_time: plan.return_time || inquiry.return_time },
         plan: (plan.equipment || []).map(line => ({ name: line.item || line.name, quantity: line.quantity })),
-        customer: plan.customer_name, phone: plan.phone, status: 'captured_confirmation_no_commit'
+        customer: plan.customer_name, phone: plan.phone, status: 'captured_confirmation_no_commit',
+        planComplete: plan.plan_complete === true
       });
     }
   }
@@ -66,7 +83,7 @@ export function confirmedAttempts(job) {
     return [{ key, room: job.room_key, operationId, sourceAt: attempt.at || job.created_at || job.updated_at,
       customer: attempt.customer || job.local_context?.job?.customerName || '고객명 확인 필요',
       phone: phone(attempt.phone), requestId: requestId(attempt.request_id), tradeId: tradeId(attempt.trade_id),
-      plan: attempt.plan || [], pickup, dropoff, status: attempt.status }];
+      plan: attempt.plan || [], planComplete: attempt.planComplete, pickup, dropoff, status: attempt.status }];
   });
 }
 
@@ -205,16 +222,18 @@ export async function trackConfirmed({
     }
     if (old && Date.parse(old.sourceAt) > Date.parse(attempt.sourceAt)) continue;
     if (!old && Date.parse(attempt.dropoff) < Date.parse(now)) continue;
-    if (!old && !trades && attempt.status === 'ok') continue;
-    if (!old && trades && (attempt.status === 'ok' || attempt.status === 'captured_confirmation_no_commit')
-      && matchApp(attempt, trades, items)) continue;
     if (old && (old.plan.length && !attempt.plan.length
       || !old.operationId.startsWith('chat-') && attempt.operationId.startsWith('chat-'))) continue;
     watches.set(attempt.key, { ...attempt, requestId: attempt.requestId || old?.requestId,
       firstSeen: old?.firstSeen || now, state: 'open' });
   }
+  const currentTime = Date.parse(now);
   const open = [...watches.values()].filter(watch => watch.state === 'open')
-    .sort((a, b) => Date.parse(a.pickup) - Date.parse(b.pickup));
+    .sort((a, b) => {
+      const aPickup = Date.parse(a.pickup);
+      const bPickup = Date.parse(b.pickup);
+      return Number(aPickup < currentTime) - Number(bPickup < currentTime) || aPickup - bPickup;
+    });
   for (let offset = 0; offset < open.length; offset += 3) {
     await Promise.all(open.slice(offset, offset + 3).map(watch =>
       checkRegistration(watch, trades, items, search, now, repairProjection, readAppTrade, readResolvedLink)));
@@ -225,10 +244,11 @@ export async function trackConfirmed({
 async function checkRegistration(watch, trades, items, search, now, repairProjection, readAppTrade, readResolvedLink) {
   if (!trades || !items) {
     watch.reason = 'app_read_unavailable';
-    watch.shouldNotify ??= !watch.tradeId;
+    watch.shouldNotify = true;
     return;
   }
-  watch.shouldNotify = matchingTrades(watch, trades).length !== 1;
+  // While reads are unresolved, do not reuse a prior scan's alarm suppression.
+  watch.shouldNotify = true;
   delete watch.locatedTradeId;
   delete watch.locatedPickup;
   try {
@@ -282,7 +302,8 @@ async function checkRegistration(watch, trades, items, search, now, repairProjec
     const linkedAppTrade = watch.tradeId && trades.find(trade => trade.trade_id === watch.tradeId);
     const exactActiveLink = linkedAppTrade && active(linkedAppTrade.contract_status)
       && (!watch.phone || phone(linkedAppTrade.customer_phone) === watch.phone);
-    const knownTrade = matchingTrades(watch, trades).length === 1;
+    const matching = matchingTrades(watch, trades);
+    const knownTrade = matching.length === 1;
     watch.shouldNotify = !knownTrade && !exactActiveLink;
     if (exactActiveLink && !knownTrade) {
       // A new pickup on the same exact transaction must not sound a missing-trade alarm.
@@ -310,9 +331,11 @@ async function checkRegistration(watch, trades, items, search, now, repairProjec
       // Recover only the app projection of an existing, exact GAS booking.
       // A pending request, an ambiguous match or a timed-out registration is
       // not proof of a trade and must never start a second registration here.
-      if (!linkedAppTrade && !knownTrade && watch.phone.length >= 10 && watch.plan.length
+      const canRepairProjection = Boolean(repairProjection && readAppTrade);
+      const canCheckSource = matching.length === 0 || knownTrade && canRepairProjection;
+      if (canCheckSource && watch.planComplete !== false && watch.phone.length >= 10 && watch.plan.length
           && Date.parse(now) < Date.parse(watch.pickup)) {
-        let id = watch.tradeId;
+        let id = matching[0]?.trade_id || watch.tradeId;
         if (!id) {
           // The request link can be missing even after contract and schedule writes.
           // Use the phone suffix only to search, then require exact identity and dates.
@@ -322,11 +345,11 @@ async function checkRegistration(watch, trades, items, search, now, repairProjec
             && dateOf(row[6]) === dateOf(watch.dropoff));
           if (candidates.length === 1) id = candidates[0][0];
         }
-        const source = id && !trades.some(trade => trade.trade_id === id)
+        const source = id && (!trades.some(trade => trade.trade_id === id) || knownTrade)
           ? await readExactGasBooking(watch, id, search) : null;
         if (source) {
           watch.reason = 'app_projection_unverified';
-          if (repairProjection && readAppTrade) {
+          if (canRepairProjection) {
             try {
               await repairProjection(id, source.map(row => row[0]));
             } catch {
@@ -346,7 +369,7 @@ async function checkRegistration(watch, trades, items, search, now, repairProjec
       watch.reason = 'gas_trade_or_schedule_unverified';
       // An app trade found by partial-recovery readback still needs its request
       // and ledger links checked. Keep any existing owner alert active.
-      if (watch.status === 'partial_success' || watch.status === 'receipt_missing') watch.shouldNotify = true;
+      if (watch.status !== 'ok') watch.shouldNotify = true;
     }
   } catch {
     watch.reason = 'gas_read_unavailable';

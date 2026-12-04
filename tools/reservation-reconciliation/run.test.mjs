@@ -51,3 +51,43 @@ test('an app outage still delivers the direct booking alert and persists its rec
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a cancelled unsent alert is rearmed with the current request when registration is still blocked', async () => {
+  const { bookingNotice, bookingWork, publishConfirmedBookings } = await import('./confirmed-booking-publication.mjs');
+  const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reservation-rearmed-alert-'));
+  try {
+    const now = '2026-12-05T01:00:00Z';
+    const watch = {
+      key: 'case', room: 'chat:1', operationId: 'operation', firstSeen: now,
+      pickup: '2026-12-05T10:45:00+09:00', customer: '테스트', requestId: 'RQ-261205-001',
+      state: 'open', reason: 'pending_request_no_trade', shouldNotify: true
+    };
+    const saved = bookingNotice({ ...watch, requestId: 'RQ-261204-001' }, 'UOWNER', now);
+    const directory = path.join(outputDir, 'confirmed-booking-owner-notices');
+    fs.mkdirSync(directory);
+    const receipt = path.join(directory, saved.key + '.json');
+    fs.writeFileSync(receipt, JSON.stringify({ ...saved, state: 'cancelled' }));
+
+    const env = { SUPABASE_URL: 'https://example.invalid', SUPABASE_SERVICE_ROLE_KEY: 'test',
+      AI_WORKER_PRICING_OWNER_SLACK_USER_ID: 'UOWNER', SLACK_CARD_MENTION_USER_IDS: 'UOWNER',
+      SLACK_BOT_TOKEN: 'test' };
+    const work = bookingWork(watch, now);
+    const delivery = [];
+    const fetchImpl = async (input, options) => {
+      if (new URL(input).hostname === 'slack.com') {
+        delivery.push(JSON.parse(options.body));
+        return { ok: true, json: async () => ({ ok: true, ts: '1234567890.123456' }) };
+      }
+      assert.equal(options.method, undefined);
+      return { ok: true, json: async () => [{ id: 'existing', state: 'open', ...work }] };
+    };
+    await publishConfirmedBookings({ watches: [watch], env, outputDir, now, fetchImpl });
+    await publishConfirmedBookings({ watches: [watch], env, outputDir, now, fetchImpl });
+    assert.equal(delivery.length, 1);
+    assert.match(delivery[0].text, /RQ-261205-001/);
+    assert.equal(delivery[0].client_msg_id, saved.clientMsgId);
+    assert.equal(JSON.parse(fs.readFileSync(receipt)).state, 'sent');
+  } finally {
+    fs.rmSync(outputDir, { recursive: true, force: true });
+  }
+});
