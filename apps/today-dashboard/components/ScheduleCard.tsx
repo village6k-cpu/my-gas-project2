@@ -42,11 +42,13 @@ export const ScheduleCard = memo(function ScheduleCard({
   date,
   tab,
   defaultOpen = false,
+  keepOpenOnCompletion = false,
 }: {
   trade: Trade;
   date: string;
   tab: TabKey;
   defaultOpen?: boolean;
+  keepOpenOnCompletion?: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   const [completing, setCompleting] = useState(false);
@@ -110,8 +112,8 @@ export const ScheduleCard = memo(function ScheduleCard({
 
   // 완료되면 상세 자동 접힘 (처리됨 느낌)
   useEffect(() => {
-    if (done) setOpen(false);
-  }, [done]);
+    if (done && !keepOpenOnCompletion) setOpen(false);
+  }, [done, keepOpenOnCompletion]);
 
   useEffect(() => {
     ensureTradePhotos([trade.tradeId]);

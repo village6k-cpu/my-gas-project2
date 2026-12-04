@@ -1,15 +1,16 @@
 "use client";
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import Link from "next/link";
+import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
-import type { Trade } from "@/lib/domain/types";
+import type { Phase, Trade } from "@/lib/domain/types";
 import type { GroupMode, TLItem } from "@/lib/domain/timeline";
 import { DAY, computeConflicts, dateOnlyMs, daysBetween, groupItems, revenueByDay, statusBar } from "@/lib/domain/timeline";
 import { removeItem, resizeEquipment, shiftEquipmentDates } from "@/lib/data/store";
 import { ledgerStockFor, useLedgerStocks, type LedgerStock } from "@/lib/data/equipmentStock";
 import { parseYmd, shortDate, timeLabel } from "@/lib/domain/status";
 import { ChevronRight, Doc, Plus } from "./icons";
+import { ScheduleCard } from "./ScheduleCard";
 import { TradeActions } from "./TradeActions";
 
 const ROW_H = 40;
@@ -412,7 +413,7 @@ export const VillageTimeline = memo(function VillageTimeline({
         <button onClick={() => setColW((w) => Math.min(220, Math.round(w * 1.3)))} className="tap flex h-8 w-8 items-center justify-center rounded-lg text-[18px] font-bold text-ink-soft">＋</button>
       </div>
 
-      {sel && <BarSheet it={sel} trade={selectedTrade} onClose={() => setSel(null)} />}
+      {sel && <BarSheet key={sel.tradeId} it={sel} trade={selectedTrade} today={today} onClose={() => setSel(null)} />}
 
       {menu && (
         <>
@@ -466,11 +467,62 @@ function StockBadge({ ledger }: { ledger: LedgerStock }) {
   );
 }
 
-function BarSheet({ it, trade, onClose }: { it: TLItem; trade?: Trade; onClose: () => void }) {
+function BarSheet({ it, trade, today, onClose }: { it: TLItem; trade?: Trade; today: string; onClose: () => void }) {
   const fmt = (iso: string) => `${shortDate(iso)} ${timeLabel(iso)}`;
   const unit = unitBadge(it);
   const { byName } = useLedgerStocks();
   const ledger = ledgerStockFor(byName, it.label); // 확신 매칭일 때만 표시
+  const [phase, setPhase] = useState<Phase | null>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const showingCard = phase !== null;
+
+  useEffect(() => {
+    if (showingCard) closeButton.current?.focus();
+  }, [showingCard]);
+
+  if (phase) {
+    return createPortal(
+      <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 sm:items-center sm:p-4" onClick={onClose}>
+        <section
+          role="dialog"
+          aria-modal="true"
+          aria-label="거래 반출·반납 카드"
+          className="flex max-h-[92dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl bg-paper shadow-pop sm:rounded-2xl"
+          onClick={(event) => event.stopPropagation()}
+          onKeyDown={(event) => {
+            // 사진이나 고객 상세처럼 포털로 열린 하위 창의 키 입력은 해당 창에서 처리한다.
+            if (event.key === "Escape" && event.currentTarget.contains(event.target as Node)) onClose();
+          }}
+        >
+          <div className="flex items-center justify-between gap-3 border-b border-line/60 bg-white p-3">
+            <div role="group" aria-label="거래 작업 단계" className="flex gap-1 rounded-lg bg-paper p-1">
+              {(["checkout", "checkin"] as const).map((step) => (
+                <button
+                  key={step}
+                  type="button"
+                  aria-pressed={step === phase}
+                  className={`tap rounded-md px-4 py-2 text-[13px] font-bold ${step === phase ? "bg-brand-600 text-white" : "text-ink-soft"}`}
+                  onClick={() => setPhase(step)}
+                >
+                  {step === "checkout" ? "반출" : "반납"}
+                </button>
+              ))}
+            </div>
+            <button ref={closeButton} type="button" className="tap rounded-lg px-3 py-2 text-[13px] font-bold text-ink-soft" onClick={onClose}>닫기</button>
+          </div>
+          <div key={phase} className="min-h-0 overflow-y-auto overscroll-contain px-3 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
+            {trade ? (
+              <ScheduleCard trade={trade} date={today} tab={phase} defaultOpen keepOpenOnCompletion />
+            ) : (
+              <p className="p-4 text-center text-[14px] text-ink-mute">해당 거래를 불러올 수 없습니다.</p>
+            )}
+          </div>
+        </section>
+      </div>,
+      document.body,
+    );
+  }
+
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 sm:items-center" onClick={onClose}>
       <div className="animate-pop w-full max-w-md rounded-t-2xl bg-white p-5 shadow-pop sm:rounded-2xl" onClick={(e) => e.stopPropagation()}>
@@ -505,9 +557,20 @@ function BarSheet({ it, trade, onClose }: { it: TLItem; trade?: Trade; onClose: 
         </div>
         <div className="mt-4 flex gap-2">
           <button onClick={onClose} className="tap flex-1 rounded-xl bg-line/40 py-3 text-[14px] font-bold text-ink-soft">닫기</button>
-          <Link href={`/?tid=${it.tradeId}`} className="tap flex-1 rounded-xl bg-brand-600 py-3 text-center text-[14px] font-bold text-white shadow-sm">
+          <button
+            type="button"
+            disabled={!trade}
+            onClick={() => {
+              if (!trade) return;
+              const checkin = trade.setupDone || trade.returnDone || !!trade.packingDispatchedAt ||
+                trade.contractStatus === "반출" || trade.contractStatus === "반납완료" ||
+                Date.parse(trade.returnAt) <= Date.now();
+              setPhase(checkin ? "checkin" : "checkout");
+            }}
+            className="tap flex-1 rounded-xl bg-brand-600 py-3 text-center text-[14px] font-bold text-white shadow-sm disabled:opacity-50"
+          >
             이 거래 보기
-          </Link>
+          </button>
         </div>
         {trade && (
           <div className="mt-3 border-t border-line pt-3">
