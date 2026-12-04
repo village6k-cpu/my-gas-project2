@@ -9,6 +9,7 @@ import test from 'node:test';
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const scriptPath = path.join(repoRoot, 'scripts', 'windows', 'sync-kakao-hermes-plugin.ps1');
 const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+const windowsIntegrationTest = process.platform === 'win32' ? test : test.skip;
 
 function psLiteral(value) {
   return `'${String(value).replaceAll("'", "''")}'`;
@@ -92,7 +93,7 @@ function runSync({ source, hermesHome, planOnly = false, expectOk = true }) {
   return `${result.stdout}\n${result.stderr}`;
 }
 
-test('PlanOnly reports the exact reviewed manifest and merged config without creating plugin state', () => {
+windowsIntegrationTest('PlanOnly reports the exact reviewed manifest and merged config without creating plugin state', () => {
   const fixture = makeFixture();
   const result = runSync({ ...fixture, planOnly: true });
   const target = path.join(fixture.profile, 'plugins', 'kakao_village');
@@ -118,7 +119,7 @@ test('PlanOnly reports the exact reviewed manifest and merged config without cre
   assert.equal(existsSync(path.join(fixture.profile, 'plugin-state', 'kakao_village.json')), false);
 });
 
-test('sync atomically installs only reviewed files, preserves config, and is idempotent', () => {
+windowsIntegrationTest('sync atomically installs only reviewed files, preserves config, and is idempotent', () => {
   const fixture = makeFixture();
   const first = runSync(fixture);
   const target = path.join(fixture.profile, 'plugins', 'kakao_village');
@@ -142,7 +143,7 @@ test('sync atomically installs only reviewed files, preserves config, and is ide
 
 for (const itemIndent of ['  ', '    ']) {
   for (const alreadyEnabled of [true, false]) {
-    test(`sync preserves ${itemIndent.length}-space enabled lists with existing=${alreadyEnabled}`, () => {
+    windowsIntegrationTest(`sync preserves ${itemIndent.length}-space enabled lists with existing=${alreadyEnabled}`, () => {
       const fixture = makeFixture();
       const configPath = path.join(fixture.profile, 'config.yaml');
       const enabledLines = [
@@ -166,7 +167,7 @@ for (const itemIndent of ['  ', '    ']) {
   }
 }
 
-test('sync preserves inline enabled comments and does not read sibling lists as enabled', () => {
+windowsIntegrationTest('sync preserves inline enabled comments and does not read sibling lists as enabled', () => {
   const fixture = makeFixture();
   const configPath = path.join(fixture.profile, 'config.yaml');
   writeFileSync(configPath, 'plugins:\n  enabled: [existing_plugin] # keep inline comment\n  disabled:\n    - kakao_village\n');
@@ -178,7 +179,7 @@ test('sync preserves inline enabled comments and does not read sibling lists as 
   assert.equal(runSync(fixture).changed, false);
 });
 
-test('sync rejects malformed enabled data before changing the profile or installing files', () => {
+windowsIntegrationTest('sync rejects malformed enabled data before changing the profile or installing files', () => {
   for (const enabled of [
     '  enabled:\n  - kakao_village\n    - kakao_village',
     '  enabled: kakao_village',
@@ -196,13 +197,13 @@ test('sync rejects malformed enabled data before changing the profile or install
   }
 });
 
-test('sync refuses dirty reviewed sources', () => {
+windowsIntegrationTest('sync refuses dirty reviewed sources', () => {
   const fixture = makeFixture();
   writeFileSync(path.join(fixture.source, 'adapter.py'), 'VALUE = "dirty"\n');
   assert.match(runSync({ ...fixture, expectOk: false }), /dirty|tracked|source/i);
 });
 
-test('sync ignores only generated Python cache dirt and rejects other untracked source', () => {
+windowsIntegrationTest('sync ignores only generated Python cache dirt and rejects other untracked source', () => {
   const fixture = makeFixture();
   const cache = path.join(fixture.source, '__pycache__');
   mkdirSync(cache);
@@ -216,7 +217,7 @@ test('sync ignores only generated Python cache dirt and rejects other untracked 
   assert.match(runSync({ ...fixture, planOnly: true, expectOk: false }), /dirty|untracked|source/i);
 });
 
-test('sync refuses missing descriptors, binaries, secrets, and source reparse escapes', () => {
+windowsIntegrationTest('sync refuses missing descriptors, binaries, secrets, and source reparse escapes', () => {
   for (const unsafe of ['missing_descriptor', 'binary', 'secret', 'reparse']) {
     const fixture = makeFixture();
     if (unsafe === 'missing_descriptor') {
@@ -239,7 +240,7 @@ test('sync refuses missing descriptors, binaries, secrets, and source reparse es
   }
 });
 
-test('sync refuses a source that would remove the registered reservation change capability', () => {
+windowsIntegrationTest('sync refuses a source that would remove the registered reservation change capability', () => {
   for (const incomplete of ['missing_tool', 'missing_registration', 'missing_route']) {
     const fixture = makeFixture();
     if (incomplete === 'missing_tool') {
@@ -262,14 +263,14 @@ test('sync refuses a source that would remove the registered reservation change 
   }
 });
 
-test('sync refuses a reviewed plugin that silently drops native business reads', () => {
+windowsIntegrationTest('sync refuses a reviewed plugin that silently drops native business reads', () => {
   const fixture = makeFixture();
   execFileSync('git', ['rm', path.join('migration', 'hermes', 'plugins', 'kakao_village', 'read_tool.py')], {cwd:fixture.sourceRepo});
   git(fixture.sourceRepo, 'commit', '-m', 'remove read capability');
   assert.match(runSync({...fixture,planOnly:true,expectOk:false}), /native read capability/i);
 });
 
-test('sync refuses a target whose profile plugin parent escapes through a reparse point', () => {
+windowsIntegrationTest('sync refuses a target whose profile plugin parent escapes through a reparse point', () => {
   const fixture = makeFixture();
   const outside = path.join(fixture.root, 'outside-target');
   mkdirSync(outside);
