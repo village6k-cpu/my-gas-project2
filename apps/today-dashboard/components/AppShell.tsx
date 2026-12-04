@@ -118,14 +118,14 @@ export function AppShell({ initial = "today" }: { initial?: NavKey }) {
   return (
     <div className="lg:flex lg:h-screen lg:overflow-hidden">
       <SideRail view={mainView} onNav={handleNav} />
-      <main className="relative flex-1 lg:min-h-0 lg:overflow-y-auto">
+      <main data-dashboard-scroll className="relative flex-1 lg:min-h-0 lg:overflow-y-auto">
         {!isLg && pane("today", TodayView)}
         {pane("schedule", ScheduleView)}
         {pane("follow", FollowUpView, true)}
         {pane("operations", OperationsView, true)}
         {pane("payments", PaymentsView, true)}
         {pane("confirm", ConfirmView)}
-        {pane("inventory", InventoryView)}
+        {pane("inventory", InventoryView, true)}
         {pane("dojang", DojangView)}
       </main>
       {isLg && (

@@ -177,7 +177,7 @@ function todayPicks(rows: LedgerRow[], limit = 10): LedgerRow[] {
   return [...attention, ...unverified, ...verified].slice(0, limit);
 }
 
-export function InventoryView() {
+export function InventoryView({ active = true }: { active?: boolean }) {
   const [ledgerOpen, setLedgerOpen] = useState(false);
   const [rows, setRows] = useState<LedgerRow[]>([]);
   const [phase, setPhase] = useState<"loading" | "ready" | "unavailable">("loading");
@@ -190,6 +190,7 @@ export function InventoryView() {
   const [filter, setFilter] = useState<FilterKey>("all");
   const [q, setQ] = useState("");
   const [userEmail, setUserEmail] = useState<string | null>(null);
+  const [workspaceAccount, setWorkspaceAccount] = useState<string | null | undefined>(supabase ? undefined : "local");
 
   // 확인(검증) 인라인 스테퍼 — 한 번에 한 행만 펼침. 같은 장비가 두 섹션에 보여도 누른 쪽만 펼침("섹션:장비ID")
   // 비고/문제 편집 패널은 "edit:장비ID" — 같은 openKey를 쓰므로 스테퍼와 동시에 열리지 않음
@@ -251,7 +252,10 @@ export function InventoryView() {
 
   useEffect(() => {
     load();
-    supabase?.auth.getSession().then(({ data }) => setUserEmail(data.session?.user?.email ?? null)).catch(() => {});
+    supabase?.auth.getSession().then(({ data }) => {
+      setUserEmail(data.session?.user?.email ?? null);
+      setWorkspaceAccount(data.session?.user?.id ?? null);
+    }).catch(() => setWorkspaceAccount(null));
   }, [load]);
 
   // 보관종료 행은 모든 목록/칩/검증률/오늘 확인에서 제외 — 하단 "보관됨 보기"에서만 노출
@@ -739,7 +743,10 @@ export function InventoryView() {
   return (
     <div className="flex min-h-screen flex-col bg-paper">
       <main hidden={ledgerOpen} className="safe-top p-3 pb-24">
-        <InventoryUnitMarks
+        {workspaceAccount === undefined ? <p role="status" className="text-sm text-ink-mute">실사 작업을 불러오는 중…</p> : <InventoryUnitMarks
+          key={workspaceAccount}
+          storageScope={workspaceAccount}
+          active={active && !ledgerOpen}
           catalog={activeRows.filter((row) => row.equipment_id !== SYS_EQUIPMENT_ID)}
           catalogStatus={phase}
           onReloadCatalog={load}
@@ -748,7 +755,7 @@ export function InventoryView() {
             setLedgerOpen(true);
             window.scrollTo(0, 0);
           }}
-        />
+        />}
       </main>
       {ledgerOpen && <>
       <header className="safe-top sticky top-0 z-40 bg-paper/90 backdrop-blur-md ring-1 ring-line/70">

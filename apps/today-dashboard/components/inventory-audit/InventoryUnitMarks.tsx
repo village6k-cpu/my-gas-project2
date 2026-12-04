@@ -3,15 +3,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { authFetch } from "@/lib/data/authFetch";
 import { InventoryAuditReview } from "@/components/inventory-audit/InventoryAuditReview";
+import { InventorySerialTable } from "@/components/inventory-audit/InventorySerialTable";
 import { countAuditUnits, currentAuditCheck, isReturnZone, RETURN_ZONE, type AuditCondition } from "@/lib/inventory-audit/unitCounts";
 import { FX3_EQUIPMENT_ID, FX3_LETTERS, UNIT_PHOTO_SLOTS, type UnitPhotoSlot } from "@/lib/inventory-audit/fieldEvidence";
 import { compressInventoryAuditEvidence } from "@/lib/inventory-audit/compressEvidence";
 import type { CurrentCheckoutRef, CurrentCheckouts } from "@/lib/inventory-audit/currentCheckouts";
 import { reservationDay, timeLabel } from "@/lib/domain/status";
+import { readFieldWorkspace, serialKey, WORKSPACE_KEY, WORKSPACE_SCROLL_KEY, writeFieldWorkspace, type SerialReference } from "@/lib/inventory-audit/fieldWorkspace";
 
-type CatalogItem = { equipment_id: string; name: string; aliases: string[]; category: string | null; stock_total: number | null };
+type CatalogItem = { equipment_id: string; name: string; aliases: string[]; category: string | null; stock_total: number | null; stock_maint?: number };
 type CatalogStatus = "loading" | "ready" | "unavailable";
-type SerialReference = { serial: string; label: string; scope: "unit" | "component" | "review"; componentName: string; note: string };
 type Details = { equipmentId: string | null; componentName: string; description: string; location: string; condition: AuditCondition; serial: string; previousMark: string; note: string };
 type Unit = Details & { unitNo: number; code: string; fieldLabel?: string; markedAt: string | null; hasPhoto: boolean; photoSlots: UnitPhotoSlot[]; voidReason: string; revision: number };
 type Filter = "all" | "pending" | "review" | "reconcile";
@@ -19,6 +20,33 @@ type LegacySession = { id: string; started_at: string };
 type AuditCheck = { equipment_id: string; result: CheckResult; note: string; unit_numbers: number[]; checked_at: string; counted_total: number | null };
 type CheckDraft = { equipmentId: string; result: CheckResult; note: string; total: string; applyToLedger: boolean; mode: "quantity" | "exception" };
 type CheckResult = "checked" | "rented" | "offsite" | "not_found" | "uncertain";
+type NewLabel = Pick<Unit, "code" | "fieldLabel" | "serial" | "location">;
+type WorkspaceResume = {
+  checkDraft: CheckDraft | null;
+  filter: Filter;
+  search: string;
+  returnZoneEquipment: string | null;
+  masterSearch: string;
+  masterCategory: string;
+  selectedEquipmentId: string | null;
+  outOnly: boolean;
+  visibleLimit: number;
+  expanded: number | null;
+  draft: Details | null;
+  editing: Unit | null;
+  quantity: string;
+  requestId: string;
+  itemSearch: string;
+  separateLocations: boolean;
+  perUnitLocations: Record<number, string>;
+  locationDraft: { unitNo: number; location: string } | null;
+  newLabels: NewLabel[];
+  newLabelsEquipmentId: string | null;
+  extraSerials: Record<number, string>;
+  comparingSerials: boolean;
+  fx3Letter: string;
+  selectedReference: SerialReference | null;
+};
 
 const CHECK_RESULTS: Record<CheckResult, string> = {
   checked: "현장 확인 완료", rented: "반납 확인 대기", offsite: "외부 수리·보관", not_found: "보관 위치 확인 · 실물 없음", uncertain: "위치·수량 확인 필요",
@@ -36,10 +64,6 @@ const INPUT = "mt-1 w-full rounded-lg bg-white px-3 py-2.5 text-sm text-ink ring
 const BUTTON = "tap rounded-lg bg-white px-3 py-2.5 text-xs font-bold text-brand-700 ring-1 ring-brand-200 disabled:opacity-40";
 const PRIMARY = "tap rounded-lg bg-brand-600 px-4 py-2.5 text-sm font-bold text-white disabled:opacity-40";
 const CHECKOUT_ISSUES = { name: "품목 연결 확인", quantity: "수량 확인", packing: "구성품 반출 확인" };
-
-function serialKey(serial: string) {
-  return serial.trim().toLowerCase();
-}
 
 function physicalLabel(unit: Pick<Unit, "code" | "fieldLabel">) {
   return unit.fieldLabel || unit.code;
@@ -116,13 +140,18 @@ function CheckoutRecords({ title, rentals, checkedAt }: { title: string; rentals
   );
 }
 
-export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, onLegacyLockChange, onOpenLedger }: {
+export function InventoryUnitMarks({ active = true, storageScope, catalog, catalogStatus, onReloadCatalog, onLegacyLockChange, onOpenLedger }: {
+  active?: boolean;
+  storageScope: string | null;
   catalog: CatalogItem[];
   catalogStatus: CatalogStatus;
   onReloadCatalog(): void;
   onLegacyLockChange(locked: boolean): void;
   onOpenLedger(): void;
 }) {
+  const workspaceKey = storageScope ? `${WORKSPACE_KEY}:${storageScope}` : null;
+  const scrollKey = storageScope ? `${WORKSPACE_SCROLL_KEY}:${storageScope}` : null;
+  const [resume] = useState(() => workspaceKey ? readFieldWorkspace<WorkspaceResume>(workspaceKey) : null);
   const [ledgerLocked, setLedgerLocked] = useState<boolean | null>(null);
   const [history, setHistory] = useState<LegacySession[]>([]);
   const [priorId, setPriorId] = useState<string | null>(null);
@@ -142,61 +171,82 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
 
   const [units, setUnits] = useState<Unit[]>([]);
   const [checks, setChecks] = useState<Record<string, AuditCheck>>({});
-  const [checkDraft, setCheckDraft] = useState<CheckDraft | null>(null);
+  const [checkDraft, setCheckDraft] = useState<CheckDraft | null>(resume?.checkDraft ?? null);
   const [owner, setOwner] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [filter, setFilter] = useState<Filter>("reconcile");
-  const [search, setSearch] = useState("");
-  const [returnZoneEquipment, setReturnZoneEquipment] = useState<string | null>(null);
-  const [masterSearch, setMasterSearch] = useState("");
-  const [masterCategory, setMasterCategory] = useState("카메라");
-  const [selectedEquipmentId, setSelectedEquipmentId] = useState<string | null>(null);
-  const [outOnly, setOutOnly] = useState(false);
+  const [filter, setFilter] = useState<Filter>(resume?.filter ?? "reconcile");
+  const [search, setSearch] = useState(resume?.search ?? "");
+  const [returnZoneEquipment, setReturnZoneEquipment] = useState<string | null>(resume?.returnZoneEquipment ?? null);
+  const [masterSearch, setMasterSearch] = useState(resume?.masterSearch ?? "");
+  const [masterCategory, setMasterCategory] = useState(resume?.masterCategory ?? "카메라");
+  const [selectedEquipmentId, setSelectedEquipmentId] = useState<string | null>(resume?.selectedEquipmentId ?? null);
+  const [outOnly, setOutOnly] = useState(resume?.outOnly ?? false);
   const [checkoutState, setCheckoutState] = useState<CurrentCheckouts | "unavailable" | null>(null);
   const [loadingCheckouts, setLoadingCheckouts] = useState(false);
   const checkoutRequest = useRef(false);
   const workspace = useRef<HTMLElement>(null);
   const selectedTitle = useRef<HTMLHeadingElement>(null);
+  const focusSelected = useRef(false);
+  const [initialScroll] = useState(() => scrollKey ? readFieldWorkspace<number>(scrollKey) ?? 0 : 0);
+  const scrollPosition = useRef(initialScroll);
   const draftDialog = useRef<HTMLDialogElement>(null);
-  const [visibleLimit, setVisibleLimit] = useState(50);
-  const [expanded, setExpanded] = useState<number | null>(null);
+  const [visibleLimit, setVisibleLimit] = useState(resume?.visibleLimit ?? 50);
+  const [expanded, setExpanded] = useState<number | null>(resume?.expanded ?? null);
   const [verifiedCode, setVerifiedCode] = useState(false);
   const [voidReason, setVoidReason] = useState("");
   const [photoPreview, setPhotoPreview] = useState<{ unitNo: number; slot: UnitPhotoSlot; url: string } | null>(null);
-  const [draft, setDraft] = useState<Details | null>(null);
-  const [editing, setEditing] = useState<Unit | null>(null);
-  const [quantity, setQuantity] = useState("1");
-  const [requestId, setRequestId] = useState("");
-  const [itemSearch, setItemSearch] = useState("");
-  const [separateLocations, setSeparateLocations] = useState(false);
-  const [perUnitLocations, setPerUnitLocations] = useState<Record<number, string>>({});
-  const [locationDraft, setLocationDraft] = useState<{ unitNo: number; location: string } | null>(null);
-  const [newLabels, setNewLabels] = useState<Pick<Unit, "code" | "fieldLabel" | "serial" | "location">[]>([]);
-  const [extraSerials, setExtraSerials] = useState<Record<number, string>>({});
-  const [serialReferences, setSerialReferences] = useState<{ id: string; rows: SerialReference[] | null } | null>(null);
+  const [draft, setDraft] = useState<Details | null>(resume?.draft ?? null);
+  const [editing, setEditing] = useState<Unit | null>(resume?.editing ?? null);
+  const [quantity, setQuantity] = useState(resume?.quantity ?? "1");
+  const [requestId, setRequestId] = useState(resume?.requestId ?? "");
+  const [itemSearch, setItemSearch] = useState(resume?.itemSearch ?? "");
+  const [separateLocations, setSeparateLocations] = useState(resume?.separateLocations ?? false);
+  const [perUnitLocations, setPerUnitLocations] = useState<Record<number, string>>(resume?.perUnitLocations ?? {});
+  const [locationDraft, setLocationDraft] = useState<WorkspaceResume["locationDraft"]>(resume?.locationDraft ?? null);
+  const [newLabels, setNewLabels] = useState<NewLabel[]>(resume?.newLabels ?? []);
+  const [newLabelsEquipmentId, setNewLabelsEquipmentId] = useState<string | null>(resume?.newLabelsEquipmentId ?? null);
+  const [extraSerials, setExtraSerials] = useState<Record<number, string>>(resume?.extraSerials ?? {});
+  const [serialReferences, setSerialReferences] = useState<Record<string, SerialReference[] | null>>({});
+  const serialRequests = useRef(new Set<string>());
   const [serialReferenceEquipmentIds, setSerialReferenceEquipmentIds] = useState<Set<string>>(new Set());
-  const [comparingSerials, setComparingSerials] = useState(false);
-  const [fx3Letter, setFx3Letter] = useState("");
-  const [selectedReference, setSelectedReference] = useState<SerialReference | null>(null);
+  const [comparingSerials, setComparingSerials] = useState(resume?.comparingSerials ?? false);
+  const [fx3Letter, setFx3Letter] = useState(resume?.fx3Letter ?? "");
+  const [selectedReference, setSelectedReference] = useState<SerialReference | null>(resume?.selectedReference ?? null);
 
-  const draftOpen = draft !== null;
-  const referenceEquipment = draft?.equipmentId;
   useEffect(() => {
-    if (!referenceEquipment) return;
-    let current = true;
-    void request("?view=serial-references&equipmentId=" + encodeURIComponent(referenceEquipment))
+    if (!workspaceKey) return;
+    writeFieldWorkspace(workspaceKey, {
+      checkDraft, filter, search, returnZoneEquipment, masterSearch, masterCategory, selectedEquipmentId, outOnly,
+      visibleLimit, expanded, draft, editing: draft ? editing : null, quantity, requestId, itemSearch, separateLocations,
+      perUnitLocations, locationDraft, newLabels, newLabelsEquipmentId, extraSerials, comparingSerials, fx3Letter, selectedReference,
+    } satisfies WorkspaceResume);
+  }, [workspaceKey, checkDraft, filter, search, returnZoneEquipment, masterSearch, masterCategory, selectedEquipmentId, outOnly,
+    visibleLimit, expanded, draft, editing, quantity, requestId, itemSearch, separateLocations, perUnitLocations,
+    locationDraft, newLabels, newLabelsEquipmentId, extraSerials, comparingSerials, fx3Letter, selectedReference]);
+
+  const draftOpen = active && draft !== null && !loading && !loadFailed;
+  const referenceEquipment = draft?.equipmentId;
+  const selectedReferences = selectedEquipmentId ? serialReferences[selectedEquipmentId] : undefined;
+  const draftReferences = referenceEquipment ? serialReferences[referenceEquipment] : undefined;
+  const loadSerialReferences = useCallback((equipmentId: string) => {
+    if (serialRequests.current.has(equipmentId)) return;
+    serialRequests.current.add(equipmentId);
+    void request("?view=serial-references&equipmentId=" + encodeURIComponent(equipmentId))
       .then((data: { references: SerialReference[] }) => {
-        if (current) setSerialReferences({ id: referenceEquipment, rows: data.references });
+        setSerialReferences(previous => ({ ...previous, [equipmentId]: data.references }));
       })
-      .catch(() => {
-        if (current) setSerialReferences({ id: referenceEquipment, rows: null });
-      });
-    return () => { current = false; };
-  }, [referenceEquipment]);
+      .catch(() => { setSerialReferences(previous => ({ ...previous, [equipmentId]: null })); })
+      .finally(() => { serialRequests.current.delete(equipmentId); });
+  }, []);
+  useEffect(() => {
+    if (!active) return;
+    if (selectedEquipmentId && selectedReferences === undefined) loadSerialReferences(selectedEquipmentId);
+    if (referenceEquipment && draftReferences === undefined) loadSerialReferences(referenceEquipment);
+  }, [active, referenceEquipment, draftReferences, selectedEquipmentId, selectedReferences, loadSerialReferences]);
   useEffect(() => {
     const dialog = draftDialog.current;
     if (!dialog) return;
@@ -204,9 +254,20 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
     if (!draftOpen && dialog.open) dialog.close();
   }, [draftOpen]);
 
+  const readyToRestoreScroll = !loading && catalogStatus !== "loading" &&
+    (filter !== "reconcile" || !selectedEquipmentId || selectedReferences !== undefined || loadFailed);
   useEffect(() => {
-    if (newLabels.length > 0) workspace.current?.scrollIntoView({ block: "start" });
-  }, [newLabels]);
+    if (!active || !readyToRestoreScroll) return;
+    const container = window.matchMedia("(min-width: 1024px)").matches
+      ? workspace.current?.closest<HTMLElement>("[data-dashboard-scroll]") ?? window : window;
+    container.scrollTo({ top: scrollPosition.current, behavior: "instant" });
+    const remember = () => {
+      scrollPosition.current = container instanceof HTMLElement ? container.scrollTop : window.scrollY;
+      if (scrollKey) writeFieldWorkspace(scrollKey, scrollPosition.current);
+    };
+    container.addEventListener("scroll", remember, { passive: true });
+    return () => container.removeEventListener("scroll", remember);
+  }, [active, readyToRestoreScroll, scrollKey]);
 
   function dismissDraft() {
     if (saving) return;
@@ -254,7 +315,7 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
     }
   }, []);
   useEffect(() => {
-    if (filter !== "reconcile") return;
+    if (!active || filter !== "reconcile") return;
     const refreshVisible = () => { if (!document.hidden) void loadCheckouts(); };
     refreshVisible();
     const timer = window.setInterval(refreshVisible, 60_000);
@@ -263,7 +324,7 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", refreshVisible);
     };
-  }, [filter, loadCheckouts]);
+  }, [active, filter, loadCheckouts]);
 
   const checkouts = checkoutState === "unavailable" ? null : checkoutState;
   const { byEquipment: byItem, componentsByEquipment, found, marked, unassigned } = useMemo(() => countAuditUnits(units), [units]);
@@ -288,16 +349,18 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
   }, [catalog]);
   const selectedCategory = categories.some(([category]) => category === masterCategory) ? masterCategory : "";
   const selectedEquipment = catalog.find((item) => item.equipment_id === selectedEquipmentId);
+  const selectedUnits = useMemo(() => units.filter(unit => unit.equipmentId === selectedEquipmentId), [units, selectedEquipmentId]);
   const isModelSearch = Boolean(masterSearch.trim());
   const reconciliationItems = catalog.filter((item) =>
     (isModelSearch || !selectedCategory || catalogCategory(item) === selectedCategory) && matchesItem(item, masterSearch) &&
-    (!outOnly || !checkouts || (checkouts.items[item.equipment_id]?.quantity ?? 0) > 0));
+    (isModelSearch || !outOnly || !checkouts || (checkouts.items[item.equipment_id]?.quantity ?? 0) > 0));
   useEffect(() => {
-    if (selectedEquipmentId && filter === "reconcile") {
+    if (active && focusSelected.current && selectedEquipment && filter === "reconcile") {
+      focusSelected.current = false;
       workspace.current?.scrollIntoView({ block: "start" });
       selectedTitle.current?.focus({ preventScroll: true });
     }
-  }, [selectedEquipmentId, filter]);
+  }, [active, selectedEquipment, filter]);
   const linkedItem = draft?.equipmentId ? catalog.find((item) => item.equipment_id === draft.equipmentId) : undefined;
   const canBatch = draft && !editing && draft.equipmentId && !draft.componentName && !draft.previousMark.trim() && draft.condition !== "damaged";
   const requestedQuantity = Number(quantity);
@@ -305,7 +368,7 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
     ? requestedQuantity : 1;
   const draftSerials = draft ? Array.from({ length: batchSize }, (_, index) => index === 0 ? draft.serial : extraSerials[index] ?? "") : [];
   const trackEachPosition = batchSize > 1 && separateLocations;
-  const matchingReferences = serialReferences?.id === referenceEquipment ? serialReferences : null;
+  const matchingReferences = draftReferences === undefined ? null : { rows: draftReferences };
   const unitReferences = matchingReferences?.rows?.filter((row) => !row.scope || row.scope === "unit") ?? [];
   const componentReferences = matchingReferences?.rows?.filter((row) => row.scope === "component") ?? [];
   const reviewReferences = matchingReferences?.rows?.filter((row) => row.scope === "review") ?? [];
@@ -384,17 +447,45 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
     setDraft(unit ?? { ...EMPTY, equipmentId: item?.equipment_id ?? null, description: item?.name ?? "" });
   }
 
+  function registerReference(item: CatalogItem, reference: SerialReference) {
+    openDraft(undefined, item);
+    const componentName = reference.scope === "component" ? reference.componentName : "";
+    setDraft({
+      ...EMPTY, equipmentId: item.equipment_id, serial: reference.serial, componentName,
+      description: componentName ? `${item.name} · ${componentName}` : item.name,
+    });
+  }
+
+  function checkReference(item: CatalogItem, reference: SerialReference) {
+    if (item.equipment_id === FX3_EQUIPMENT_ID && reference.scope === "unit" && FX3_LETTERS.includes(reference.label)) {
+      openDraft(undefined, item, true);
+      setFx3Letter(reference.label);
+      const target = selectedUnits.find(unit => !unit.voidReason && !unit.componentName &&
+        unit.fieldLabel === `${FX3_EQUIPMENT_ID} ${reference.label}`);
+      setDraft({ ...EMPTY, equipmentId: item.equipment_id, description: item.name,
+        serial: target?.serial || reference.serial, location: target?.location || "" });
+    } else if (reference.scope === "unit" && unitsWithoutSerial.has(item.equipment_id)) {
+      openDraft(undefined, item, true);
+      setSelectedReference(reference);
+    } else {
+      registerReference(item, reference);
+    }
+  }
+
   function showItemUnits(equipmentId: string, returnZoneOnly = false) {
     setSearch(equipmentId);
     setReturnZoneEquipment(returnZoneOnly ? equipmentId : null);
     setFilter("all");
     setVisibleLimit(50);
+    workspace.current?.scrollIntoView({ block: "start" });
   }
 
   function showSerialRecord(unit: Unit) {
     if (saving || !unit.equipmentId) return;
-    showItemUnits(unit.equipmentId);
-    setSearch(unit.code);
+    if (filter !== "reconcile" || selectedEquipmentId !== unit.equipmentId) {
+      showItemUnits(unit.equipmentId);
+      setSearch(unit.code);
+    }
     setExpanded(unit.unitNo);
     setLocationDraft(null);
     setVerifiedCode(false);
@@ -466,14 +557,17 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
         const issued = result.units as Unit[];
         merge(issued);
         setNewLabels(issued.map(({ code, fieldLabel, serial, location }) => ({ code, fieldLabel, serial, location })));
-        setSearch(draft.equipmentId ?? "");
-        setReturnZoneEquipment(null);
-        setFilter("pending");
-        setVisibleLimit(50);
-        setExpanded(issued.length === 1 ? issued[0].unitNo : null);
-        setVerifiedCode(false);
-        setVoidReason("");
-        setPhotoPreview(null);
+        setNewLabelsEquipmentId(draft.equipmentId);
+        if (filter !== "reconcile" || !selectedEquipmentId || selectedEquipmentId !== draft.equipmentId) {
+          setSearch(draft.equipmentId ?? "");
+          setReturnZoneEquipment(null);
+          setFilter("pending");
+          setVisibleLimit(50);
+          setExpanded(issued.length === 1 ? issued[0].unitNo : null);
+          setVerifiedCode(false);
+          setVoidReason("");
+          setPhotoPreview(null);
+        }
         setNotice("실사에 " + issued.length + "개를 기록했습니다. 실물에 발급한 번호를 붙이고 부착을 확인해 주세요.");
       }
       setDraft(null);
@@ -575,11 +669,77 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
     setError("");
   }
 
+  function renderUnitDetails(unit: Unit) {
+    return (
+      <div className="mt-2 space-y-2 border-t border-line pt-2 text-xs">
+        {unit.voidReason && <p>취소 사유 · {unit.voidReason}</p>}
+        {unit.equipmentId && <p>연결 품목 · {unit.equipmentId}</p>}
+        {unit.fieldLabel && <p>기록 번호 · {unit.code}</p>}
+        {unit.serial && <p>제조사 시리얼 · {unit.serial}</p>}
+        {unit.previousMark && <p>기존 번호 · {unit.previousMark}</p>}
+        {unit.note && <p className="whitespace-pre-wrap break-words">{unit.note}</p>}
+        {!unit.voidReason && <>
+          {!unit.markedAt && <label className="flex items-center gap-2 rounded-lg bg-brand-50 p-2"><input type="checkbox" checked={verifiedCode} onChange={(e) => setVerifiedCode(e.target.checked)} />실물에 {physicalLabel(unit)}를 붙이고 화면의 라벨과 대조했어요.</label>}
+          <div className="flex flex-wrap gap-2">
+            {unit.markedAt
+              ? <button disabled={saving} className={BUTTON} onClick={() => void action(unit, "relabel")}>라벨 떨어짐 · 재부착</button>
+              : <button disabled={saving || !verifiedCode} className={PRIMARY} onClick={() => void action(unit, "mark")}>부착 확인</button>}
+            <button disabled={saving} className={BUTTON} onClick={() => openDraft(unit)}>기록 수정</button>
+            <button type="button" disabled={saving} className={BUTTON} onClick={() => setLocationDraft({ unitNo: unit.unitNo, location: unit.location })}>위치 바꾸기</button>
+          </div>
+          {locationDraft?.unitNo === unit.unitNo && <form className="space-y-2 rounded-lg bg-paper p-2" onSubmit={(event) => void saveUnitLocation(event, unit, locationDraft.location)}>
+            <LocationInput label="옮긴 위치" value={locationDraft.location} onChange={(location) => setLocationDraft({ unitNo: unit.unitNo, location })} />
+            <div className="flex gap-2">
+              <button type="submit" className={PRIMARY} disabled={saving}>위치 저장</button>
+              <button type="button" className={BUTTON} disabled={saving} onClick={() => setLocationDraft(null)}>닫기</button>
+            </div>
+          </form>}
+        </>}
+        {(!unit.voidReason || unit.hasPhoto) && <fieldset className="space-y-2 rounded-lg border border-line p-2.5">
+          <legend className="px-1 font-bold">실사 사진 · {unit.photoSlots.length}/3장</legend>
+          <p className="text-ink-soft">보관 위치와 본체 S/N을 각각 찍어요.</p>
+          {UNIT_PHOTO_SLOTS.map((slot) => {
+            const attached = unit.photoSlots.includes(slot);
+            if (unit.voidReason && !attached) return null;
+            return <div key={slot} className="space-y-1 border-t border-line pt-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <b>{PHOTO_LABELS[slot]}</b>
+                <div className="flex items-center gap-2">
+                  {attached && <button type="button" disabled={saving} className={BUTTON}
+                    aria-label={PHOTO_LABELS[slot] + " 보기"} onClick={() => void viewPhoto(unit, slot)}>보기</button>}
+                  {!unit.voidReason && <label className={BUTTON + " cursor-pointer focus-within:ring-2 " + (saving ? "opacity-40" : "")}>
+                    {attached ? "바꾸기" : "첨부"}
+                    <input type="file" className="sr-only" aria-label={PHOTO_LABELS[slot] + " " + (attached ? "바꾸기" : "첨부")}
+                      accept="image/*" disabled={saving} onChange={(event) => {
+                        const file = event.target.files?.[0];
+                        event.target.value = "";
+                        if (file) void savePhoto(unit, slot, file);
+                      }} />
+                  </label>}
+                </div>
+              </div>
+              {photoPreview?.unitNo === unit.unitNo && photoPreview.slot === slot &&
+                <a href={photoPreview.url} target="_blank" rel="noreferrer" className="block py-1 font-bold text-brand-700 underline">
+                  {PHOTO_LABELS[slot]} 열기
+                </a>}
+            </div>;
+          })}
+        </fieldset>}
+        {owner && !unit.voidReason && <details>
+          <summary className="cursor-pointer text-ink-mute">잘못 발급한 번호 취소</summary>
+          <Field name="취소 사유"><input className={INPUT} maxLength={400} value={voidReason} onChange={(e) => setVoidReason(e.target.value)} placeholder="예: 같은 실물을 두 번 발급함" /></Field>
+          <button className={BUTTON + " mt-2"} disabled={saving || !voidReason.trim()} onClick={() => void action(unit, "void")}>번호 발급 취소</button>
+        </details>}
+      </div>
+    );
+  }
+
   return (
-    <section ref={workspace} aria-labelledby="audit-workspace-title" className="mx-auto max-w-3xl scroll-mt-24 space-y-3">
+    <section ref={workspace} aria-labelledby="audit-workspace-title" className="mx-auto max-w-5xl scroll-mt-4 space-y-3">
       <header className="flex min-h-10 items-center justify-between gap-2">
         <h2 id="audit-workspace-title" className="text-lg font-bold text-ink">재고 실사</h2>
         {filter !== "reconcile" && <button type="button" className={BUTTON} onClick={() => {
+          focusSelected.current = Boolean(selectedEquipment);
           setFilter("reconcile");
           setReturnZoneEquipment(null);
         }}>{selectedEquipment ? "이 장비로 돌아가기" : "장비 찾기로"}</button>}
@@ -667,6 +827,8 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
               </div>
             ))}
             {linkTargets.length === 0 && <p className="text-ink-soft">시리얼이 비어 있는 기존 실물 기록은 모두 확인했어요.</p>}
+            {linkedItem && <button type="button" className={BUTTON} disabled={saving}
+              onClick={() => registerReference(linkedItem, selectedReference)}>기존 라벨이 없는 실물로 등록</button>}
           </div>}
           {error && <p role="alert" className="rounded-lg bg-attention-bg p-2 text-xs text-attention-fg">{error}</p>}
           {notice && <p role="status" className="text-xs font-semibold text-brand-700">{notice}</p>}
@@ -807,7 +969,8 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
           </div>
         </form>}
       </dialog>
-      {filter === "pending" && newLabels.length > 0 && <div className="rounded-xl bg-brand-50 p-3 text-sm ring-1 ring-brand-200">
+      {(filter === "pending" || (filter === "reconcile" && selectedEquipment && newLabelsEquipmentId === selectedEquipmentId)) &&
+        newLabels.length > 0 && <div className="rounded-xl bg-brand-50 p-3 text-sm ring-1 ring-brand-200">
         <b>방금 발급한 번호</b>
         <ol className="mt-1 space-y-1 text-xs">
           {newLabels.map((label, index) => <li key={label.code} className="flex flex-wrap gap-x-2">
@@ -815,7 +978,14 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
             <span>{label.location}</span>
           </li>)}
         </ol>
-        <button className={BUTTON + " mt-2"} disabled={saving} onClick={() => void perform(async () => { await navigator.clipboard.writeText(newLabels.map(physicalLabel).join("\n")); setNotice("현장 라벨을 줄마다 복사했어요."); })}>라벨 복사</button>
+        <div className="mt-2 flex flex-wrap gap-2">
+          <button className={BUTTON} disabled={saving} onClick={() => void perform(async () => { await navigator.clipboard.writeText(newLabels.map(physicalLabel).join("\n")); setNotice("현장 라벨을 줄마다 복사했어요."); })}>라벨 복사</button>
+          {filter === "reconcile" && selectedEquipmentId && <button className={BUTTON} disabled={saving} onClick={() => {
+            showItemUnits(selectedEquipmentId);
+            setFilter("pending");
+          }}>부착 대기 보기</button>}
+          <button type="button" className={BUTTON} onClick={() => setNewLabels([])}>닫기</button>
+        </div>
       </div>}
       {filter !== "reconcile" && <nav aria-label="실물 기록 메뉴" className="flex flex-wrap gap-2">{(["all", "pending", "review"] as const).map((key) => (
         <button className={filter === key ? PRIMARY : BUTTON} aria-pressed={filter === key} key={key} onClick={() => {
@@ -905,19 +1075,27 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
               {reconciliationItems.slice(0, visibleLimit).map((item) => {
                 const completed = isComplete(item.equipment_id);
                 const actual = completed ? checks[item.equipment_id].counted_total : null;
+                const recorded = byItem.get(item.equipment_id)?.found ?? 0;
                 return (
                   <li key={item.equipment_id}>
                     <button type="button" className="tap flex min-h-16 w-full items-center justify-between gap-3 px-4 py-2.5 text-left hover:bg-paper"
-                      onClick={() => { setSelectedEquipmentId(item.equipment_id); setCheckDraft(null); }}>
+                      onClick={() => {
+                        focusSelected.current = true;
+                        scrollPosition.current = 0;
+                        if (scrollKey) writeFieldWorkspace(scrollKey, 0);
+                        setSelectedEquipmentId(item.equipment_id);
+                        setCheckDraft(null);
+                      }}>
                       <span className="min-w-0">
                         <b className="block text-sm text-ink">{item.name}</b>
-                        <span className="text-xs text-ink-mute">{actual != null
-                          ? `실사 ${actual}${catalogCategory(item) === "카메라" ? "대" : "개"}`
-                          : item.stock_total == null ? "보유 미기록" : `대장 ${item.stock_total}개`}</span>
+                        <span className="text-xs tabular-nums text-ink-mute">
+                          {item.equipment_id} · {item.stock_total == null ? "대장 미기록" : `대장 ${item.stock_total}개`}
+                          {actual !== null ? ` · 확정 ${actual}개` : recorded > 0 ? ` · 현장 기록 ${recorded}개` : ""}
+                        </span>
                       </span>
                       {completed
                         ? <span className={COMPLETE_BADGE}>✓ 실사 완료</span>
-                        : <span aria-hidden="true" className="shrink-0 text-sm font-bold text-brand-700">확인 ›</span>}
+                        : <span className="shrink-0 text-sm font-bold text-brand-700">{recorded > 0 ? "이어서" : "실사 시작"} ›</span>}
                     </button>
                   </li>
                 );
@@ -940,52 +1118,51 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
             const check = loading || loadFailed ? undefined : checks[item.equipment_id];
             const actual = completed ? check?.counted_total : null;
             const basis = actual ?? item.stock_total;
-            const allRegistered = Boolean(counts && basis != null && counts.found >= basis);
             const current = check && currentAuditCheck(check, counts?.unitNumbers ?? NO_NUMBERS);
-            const shownCount = loading || loadFailed ? "–" : actual ?? counts?.found ?? (current && ["checked", "not_found"].includes(check.result) ? 0 : "미확인");
             const result = current ? CHECK_RESULTS[check.result] : check ? "실물 기록 변경 · 재대조" : null;
-            const remaining = !loading && !loadFailed && basis != null
-              ? Math.max(0, basis - (counts?.found ?? 0)) : null;
             const checkout = checkouts?.items[item.equipment_id];
             const out = checkout?.quantity ?? 0;
             const needsReview = checkout?.needsReview || (checkout?.lost ?? 0) > 0 || (basis != null && out > basis);
             const expected = checkouts && !needsReview && basis != null ? basis - out : "–";
             const quantitySuffix = catalogCategory(item) === "카메라" ? "대" : "개";
             return (
-              <article key={item.equipment_id} className="space-y-3 rounded-xl bg-white p-4 text-xs ring-1 ring-line">
-                <div>
+              <article key={item.equipment_id} className="space-y-4 rounded-xl bg-white p-3 text-xs ring-1 ring-line sm:p-4">
+                <div className="sticky top-0 z-10 -mx-3 -mt-3 rounded-t-xl border-b border-line/60 bg-white px-3 py-2.5 sm:-mx-4 sm:-mt-4 sm:px-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 ref={selectedTitle} tabIndex={-1} className="text-lg font-bold outline-none">{item.name}</h3>
-                    {completed && <span className={COMPLETE_BADGE}>✓ 실사 완료</span>}
+                    {completed ? <span className={COMPLETE_BADGE}>✓ 실사 완료</span>
+                      : <span className="rounded-full bg-brand-50 px-2.5 py-1 text-xs font-bold text-brand-700">
+                        {result || (counts?.found ? "실사 진행 중" : "실사 미확정")}
+                      </span>}
                   </div>
-                  <p className="mt-1 text-ink-mute">{item.equipment_id} · 대장 {item.stock_total ?? "미기록"} · 실사 {shownCount}{typeof shownCount === "number" && quantitySuffix}</p>
+                  <p className="mt-1 font-medium text-ink-mute">{item.equipment_id} · {catalogCategory(item)}</p>
                 </div>
-                <dl className="grid grid-cols-3 gap-2 rounded-lg bg-paper px-2.5 py-2 text-center">
-                  <div><dt className="text-ink-soft">매장 예상</dt><dd className="mt-0.5 text-base font-bold tabular-nums">{expected}</dd></div>
-                  <div><dt className="text-ink-soft">현재 반출</dt><dd className={`mt-0.5 text-base font-bold tabular-nums ${out ? "text-attention-fg" : ""}`}>{checkouts ? out : "–"}</dd></div>
-                  <div>
-                    <dt className="text-ink-soft">반납존 기록</dt>
-                    <dd className="mt-0.5 text-base font-bold tabular-nums">
-                      {counts?.inReturnZone ? <button type="button" className="text-brand-700 underline" onClick={() => showItemUnits(item.equipment_id, true)}>{counts.inReturnZone}</button>
-                        : loading || loadFailed ? "–" : counts ? "0" : "미확인"}
-                    </dd>
-                  </div>
+                <dl className="grid grid-cols-3 gap-px overflow-hidden rounded-xl border border-line bg-line/70 text-center xl:grid-cols-6">
+                  {[
+                    { title: "대장 보유", value: item.stock_total ?? "미기록" },
+                    { title: "현장 기록", value: loading || loadFailed ? "–" : counts?.found ?? 0 },
+                    { title: "확정 총수량", value: actual ?? "미확정", highlight: true },
+                    { title: "매장 예상", value: expected },
+                    { title: "현재 반출", value: checkouts ? out : "–" },
+                    { title: "반납존 기록", value: counts?.inReturnZone ? <button type="button" className="text-brand-700 underline" onClick={() => showItemUnits(item.equipment_id, true)}>{counts.inReturnZone}</button>
+                      : loading || loadFailed ? "–" : counts?.inReturnZone ?? 0 },
+                  ].map(({ title, value, highlight }) => <div className={`px-1 py-2.5 ${highlight ? "bg-brand-50 text-brand-700" : "bg-paper text-ink"}`} key={title}>
+                    <dt className="font-semibold">{title}</dt><dd className="mt-0.5 text-lg font-extrabold tabular-nums">{value}</dd>
+                  </div>)}
                 </dl>
-                {needsReview && <p className="text-attention-fg">수량 확인 필요{!!checkout?.lost && ` · 분실 기록 ${checkout.lost}개`}</p>}
-                <div className="space-y-2">
-                  {(actual !== 0 || isFx3) && <p className="text-xs leading-relaxed text-ink-soft">
-                    {isFx3 ? "실물 라벨을 고르고 본체에 적힌 시리얼을 연결해요."
-                      : canLinkSerial ? "이미 등록한 장비는 본체 시리얼을 골라 기존 라벨에 연결해요."
-                      : allRegistered ? "등록한 실물의 라벨과 위치를 확인해요."
-                      : "지금 손에 든 실물의 위치와 개수를 적어요."}
-                  </p>}
-                  <button type="button" className={actual === 0 ? BUTTON : PRIMARY + " min-h-11 w-full"} disabled={loading || loadFailed || saving}
-                    onClick={() => {
-                      if (!isFx3 && !canLinkSerial && allRegistered) showItemUnits(item.equipment_id);
-                      else openDraft(undefined, item, isFx3 || canLinkSerial);
-                    }}>
-                    {isFx3 ? "라벨·시리얼 연결하기" : canLinkSerial ? "기존 시리얼 연결하기" : allRegistered ? "등록한 실물 보기" : actual === 0 ? "새로 찾은 실물 등록" : "실물 등록하기"}
+                {(needsReview || checkoutState === "unavailable") && <p className="text-attention-fg">{checkoutState === "unavailable" ? "반출 수량을 불러오지 못했어요." : "반출 수량 확인 필요"}{!!checkout?.lost && ` · 분실 기록 ${checkout.lost}개`}</p>}
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" className={BUTTON} disabled={loading || loadFailed || saving}
+                    onClick={() => openDraft(undefined, item, isFx3)}>
+                    {isFx3 ? "라벨·시리얼 연결" : "새 실물 등록"}
                   </button>
+                  <button type="button" className={BUTTON} disabled={loading || loadFailed || saving} onClick={() => {
+                    setError("");
+                    setCheckDraft({ equipmentId: item.equipment_id, result: current && check.result !== "checked" ? check.result : "uncertain",
+                      note: check?.note ?? "", total: String(actual ?? counts?.found ?? ""), applyToLedger: false, mode: "exception" });
+                  }}>수량 차이·예외 기록</button>
+                  {canLinkSerial && !isFx3 && <button type="button" className={BUTTON} disabled={loading || loadFailed || saving}
+                    onClick={() => openDraft(undefined, item, true)}>기존 라벨에 시리얼 연결</button>}
                 </div>
                 {checkDraft?.equipmentId === item.equipment_id ? (
                   <form className="space-y-2 rounded-lg bg-paper p-3" onSubmit={saveCheck}>
@@ -1019,15 +1196,21 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
                       <button type="button" className={BUTTON} disabled={saving} onClick={() => setCheckDraft(null)}>닫기</button>
                     </div>
                   </form>
-                ) : <button type="button" className={BUTTON} disabled={loading || loadFailed || saving} onClick={() => {
+                ) : <button type="button" className={PRIMARY + " min-h-11"} disabled={loading || loadFailed || saving} onClick={() => {
                   setError("");
                   setCheckDraft({ equipmentId: item.equipment_id, result: "checked", note: check?.result === "checked" ? check.note : "",
                     total: String(actual ?? counts?.found ?? ""), applyToLedger: false, mode: "quantity" });
                 }}>{completed ? "실사 수량 수정" : "실사 수량 입력"}</button>}
+                <InventorySerialTable
+                  references={selectedReferences} units={selectedUnits} unavailable={loadFailed} loading={loading}
+                  disabled={loading || loadFailed || saving} onReload={() => loadSerialReferences(item.equipment_id)}
+                  expandedUnitNo={expanded} renderUnitDetails={renderUnitDetails}
+                  onOpenUnit={toggle} onCheckReference={reference => checkReference(item, reference)}
+                />
                 <details className="border-t border-line pt-2">
-                  <summary className="cursor-pointer py-2 text-sm font-semibold text-ink-soft">이 장비의 기록·다른 작업</summary>
+                  <summary className="cursor-pointer py-2 text-sm font-semibold text-ink-soft">반출 일정·상태 상세</summary>
                   <div className="mt-2 space-y-2">
-                    <p className="text-ink-mute">부착 {loading || loadFailed ? "–" : counts?.marked ?? 0}{remaining != null && remaining > 0 && ` · 미등록 ${remaining}개`}{componentCount > 0 && ` · 구성품 실사 ${componentCount}개`}</p>
+                    <p className="text-ink-mute">부착 {loading || loadFailed ? "–" : counts?.marked ?? 0}{componentCount > 0 && ` · 구성품 실사 ${componentCount}개`}{item.stock_maint ? ` · 대장 정비 중 ${item.stock_maint}개` : ""}</p>
                     <p className="text-ink-mute">매장 예상에는 반납존이 포함돼요. 반납존 수량은 마지막 저장 위치 기준이에요.</p>
                     {checkouts && !!checkout?.rentals.length && <CheckoutRecords
                       title={`반출 내역 ${checkout.rentals.length}건 · 반납 예정`} rentals={checkout.rentals} checkedAt={checkouts.checkedAt} />}
@@ -1035,15 +1218,6 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
                       title={`이전 반납 확인 필요 ${checkout.olderRentals.length}건`} rentals={checkout.olderRentals} checkedAt={checkouts.checkedAt} />}
                     {counts && <p className="text-ink-mute">정상 {counts.conditions.normal} · 정비 {counts.conditions.repair} · 파손 {counts.conditions.damaged} · 상태 미확인 {counts.conditions.unknown}</p>}
                     {result && check && <div><b>{result}</b>{check.note && <p className="mt-1 break-words text-ink-mute">{check.note}</p>}</div>}
-                    <div className="flex flex-wrap gap-2">
-                      {!isFx3 && (canLinkSerial || allRegistered) && <button className={BUTTON} disabled={loading || loadFailed || saving} onClick={() => openDraft(undefined, item)}>새 실물 등록</button>}
-                      {Boolean(counts || componentCount) && (isFx3 || !allRegistered || canLinkSerial) && <button className={BUTTON} onClick={() => showItemUnits(item.equipment_id)}>실물 기록·위치 수정</button>}
-                      <button className="tap px-2 py-2.5 font-semibold text-ink-soft underline disabled:opacity-40" disabled={loading || loadFailed || saving} onClick={() => {
-                        setError("");
-                        setCheckDraft({ equipmentId: item.equipment_id, result: current && check.result !== "checked" ? check.result : "uncertain",
-                          note: check?.note ?? "", total: String(actual ?? counts?.found ?? ""), applyToLedger: false, mode: "exception" });
-                      }}>수량 차이·예외 기록</button>
-                    </div>
                   </div>
                 </details>
               </article>
@@ -1058,66 +1232,7 @@ export function InventoryUnitMarks({ catalog, catalogStatus, onReloadCatalog, on
             <span className="min-w-0 break-words"><b className="text-sm">{physicalLabel(unit)} · {unit.description}</b><span className="mt-0.5 block text-xs text-ink-mute">{unit.location} · {CONDITIONS[unit.condition]}{!unit.equipmentId && " · 품목 확인 필요"}</span></span>
             <span className="shrink-0 rounded-full bg-paper px-2 py-1 text-xs font-bold">{unit.voidReason ? "발급 취소" : unit.markedAt ? "부착 완료" : "부착 대기"}</span>
           </button>
-          {expanded === unit.unitNo && <div className="mt-2 space-y-2 border-t border-line pt-2 text-xs">
-            {unit.voidReason && <p>취소 사유 · {unit.voidReason}</p>}
-            {unit.equipmentId && <p>연결 품목 · {unit.equipmentId}</p>}
-            {unit.fieldLabel && <p>기록 번호 · {unit.code}</p>}
-            {unit.serial && <p>제조사 시리얼 · {unit.serial}</p>}
-            {unit.previousMark && <p>기존 번호 · {unit.previousMark}</p>}
-            {unit.note && <p className="whitespace-pre-wrap break-words">{unit.note}</p>}
-            {!unit.voidReason && <>
-              {!unit.markedAt && <label className="flex items-center gap-2 rounded-lg bg-brand-50 p-2"><input type="checkbox" checked={verifiedCode} onChange={(e) => setVerifiedCode(e.target.checked)} />실물에 {physicalLabel(unit)}를 붙이고 화면의 라벨과 대조했어요.</label>}
-              <div className="flex flex-wrap gap-2">
-                {unit.markedAt
-                  ? <button disabled={saving} className={BUTTON} onClick={() => void action(unit, "relabel")}>라벨 떨어짐 · 재부착</button>
-                  : <button disabled={saving || !verifiedCode} className={PRIMARY} onClick={() => void action(unit, "mark")}>부착 확인</button>}
-                <button disabled={saving} className={BUTTON} onClick={() => openDraft(unit)}>기록 수정</button>
-                <button type="button" disabled={saving} className={BUTTON} onClick={() => setLocationDraft({ unitNo: unit.unitNo, location: unit.location })}>위치 바꾸기</button>
-              </div>
-              {locationDraft?.unitNo === unit.unitNo && <form className="space-y-2 rounded-lg bg-paper p-2" onSubmit={(event) => void saveUnitLocation(event, unit, locationDraft.location)}>
-                <LocationInput label="옮긴 위치" value={locationDraft.location} onChange={(location) => setLocationDraft({ unitNo: unit.unitNo, location })} />
-                <div className="flex gap-2">
-                  <button type="submit" className={PRIMARY} disabled={saving}>위치 저장</button>
-                  <button type="button" className={BUTTON} disabled={saving} onClick={() => setLocationDraft(null)}>닫기</button>
-                </div>
-              </form>}
-            </>}
-            {(!unit.voidReason || unit.hasPhoto) && <fieldset className="space-y-2 rounded-lg border border-line p-2.5">
-              <legend className="px-1 font-bold">실사 사진 · {unit.photoSlots.length}/3장</legend>
-              <p className="text-ink-soft">보관 위치와 본체 S/N을 각각 찍어요.</p>
-              {UNIT_PHOTO_SLOTS.map((slot) => {
-                const attached = unit.photoSlots.includes(slot);
-                if (unit.voidReason && !attached) return null;
-                return <div key={slot} className="space-y-1 border-t border-line pt-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <b>{PHOTO_LABELS[slot]}</b>
-                    <div className="flex items-center gap-2">
-                      {attached && <button type="button" disabled={saving} className={BUTTON}
-                        aria-label={PHOTO_LABELS[slot] + " 보기"} onClick={() => void viewPhoto(unit, slot)}>보기</button>}
-                      {!unit.voidReason && <label className={BUTTON + " cursor-pointer focus-within:ring-2 " + (saving ? "opacity-40" : "")}>
-                        {attached ? "바꾸기" : "첨부"}
-                        <input type="file" className="sr-only" aria-label={PHOTO_LABELS[slot] + " " + (attached ? "바꾸기" : "첨부")}
-                          accept="image/*" disabled={saving} onChange={(event) => {
-                            const file = event.target.files?.[0];
-                            event.target.value = "";
-                            if (file) void savePhoto(unit, slot, file);
-                          }} />
-                      </label>}
-                    </div>
-                  </div>
-                  {photoPreview?.unitNo === unit.unitNo && photoPreview.slot === slot &&
-                    <a href={photoPreview.url} target="_blank" rel="noreferrer" className="block py-1 font-bold text-brand-700 underline">
-                      {PHOTO_LABELS[slot]} 열기
-                    </a>}
-                </div>;
-              })}
-            </fieldset>}
-            {owner && !unit.voidReason && <details>
-              <summary className="cursor-pointer text-ink-mute">잘못 발급한 번호 취소</summary>
-              <Field name="취소 사유"><input className={INPUT} maxLength={400} value={voidReason} onChange={(e) => setVoidReason(e.target.value)} placeholder="예: 같은 실물을 두 번 발급함" /></Field>
-              <button className={BUTTON + " mt-2"} disabled={saving || !voidReason.trim()} onClick={() => void action(unit, "void")}>번호 발급 취소</button>
-            </details>}
-          </div>}
+          {expanded === unit.unitNo && renderUnitDetails(unit)}
         </article>
       ))}
       {filter !== "reconcile" && displayed.length > visibleLimit && <button className={BUTTON} onClick={() => setVisibleLimit(visibleLimit + 50)}>실물 더 보기</button>}
@@ -1131,8 +1246,9 @@ function catalogCategory(item: CatalogItem) {
 }
 
 function matchesItem(item: CatalogItem, search: string) {
-  const key = search.trim().toLowerCase();
-  return [item.name, item.equipment_id, item.category, ...item.aliases].some((value) => value?.toLowerCase().includes(key));
+  const normalize = (value: string) => value.trim().toLowerCase().replace(/\s*[-–—~]\s*/g, "-");
+  const key = normalize(search);
+  return [item.name, item.equipment_id, item.category, ...item.aliases].some((value) => value && normalize(value).includes(key));
 }
 
 function Field({ name, children }: { name: string; children: ReactNode }) {

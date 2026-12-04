@@ -44,7 +44,7 @@ test("AppShell: 후속조치·운영판 pane에 active를 내려주고, pane 래
   assert.match(shell, /className=\{active \? "" : "hidden"\}/);
   // 다른 pane 컴포넌트 시그니처는 그대로 — active 없이 렌더된다
   assert.match(shell, /pane\("schedule", ScheduleView\)/);
-  assert.match(shell, /pane\("inventory", InventoryView\)/);
+  assert.match(shell, /pane\("inventory", InventoryView, true\)/);
 });
 
 test("사진 큐: 자동 재시도 소진 뒤에도 증빙 원본과 실패 타일을 보존한다", () => {
