@@ -21,14 +21,14 @@ ROUTING_PROMPT_START = "[VILLAGE_WINDOWS_RUNTIME_ROUTER_V1]"
 ROUTING_PROMPT_END = "[/VILLAGE_WINDOWS_RUNTIME_ROUTER_V1]"
 
 # 모델/프로바이더 단일 소스: hermes-model-contract.json.
-# 파일이 없으면 기본값(gpt-6.2-sol / openai-codex / high)으로 동작한다.
+# 파일이 없으면 기본값(gpt-6.2-sol / openai-codex / medium)으로 동작한다.
 # 모델 교체는 계약 파일 수정 → 이 스크립트 재실행. default와 provider를 항상 함께
 # 기록해 provider만 남고 model만 되돌아가는 혼합 상태를 구조적으로 차단한다.
 MODEL_CONTRACT_PATH = Path(__file__).with_name("hermes-model-contract.json")
 DEFAULT_ROOT_MODEL_CONTRACT = {
     "provider": "openai-codex",
     "model": "gpt-6.2-sol",
-    "reasoning_effort": "high",
+    "reasoning_effort": "medium",
 }
 
 # Slack should stay final-answer-first. These progress acknowledgements are
