@@ -10,6 +10,7 @@ type Receipt = {
   id: string; source: string; sourceId: string; amount: number; allocatedAmount: number;
   unallocatedAmount: number; occurredAt: string; payerName: string; status: string;
   revision: number; reviewReason?: string; allocations: Allocation[]; candidates: string[];
+  supplyOnlyTradeId?: string | null;
 };
 type Trade = { tradeId: string; customerName: string; billedAmount: number | null; paidAmount: number; balance: number | null; credit: number | null; status: string; revision: number; openingPaid: number; reviewRequired: boolean };
 type Workspace = { receipts: Receipt[]; trades: Trade[]; counts: { unmatched: number; partial: number; credit: number }; syncWarnings: string[] };
@@ -211,6 +212,9 @@ export function PaymentsView({ active = true }: { active?: boolean }) {
               <div className="flex items-start justify-between gap-3"><div><h2 className="font-black">{selected.payerName || "입금자명 없음"} 수납 배분</h2><p className="mt-1 text-xs text-ink-mute">{sourceLabel(selected.source)} · {when(selected.occurredAt)}</p></div><button disabled={saving} className="text-xs font-bold text-ink-mute underline" onClick={() => select(null)}>{dirty ? "편집 취소" : "닫기"}</button></div>
               <p className="mt-2 break-all text-[10px] text-ink-faint">원본 번호 {selected.sourceId || selected.id}</p>
               {selected.reviewReason && <p role="alert" className="mt-3 rounded-lg bg-attention-bg p-3 text-sm text-attention-fg">{reasonLabel(selected.reviewReason)}</p>}
+              {selected.supplyOnlyTradeId && <p className="mt-3 rounded-lg bg-attention-bg p-3 text-sm text-attention-fg">
+                {selected.supplyOnlyTradeId} 공급가액과 입금액이 일치합니다. 미증빙·부가세 제외 정산으로 확인되면 거래내역의 결제 금액을 공급가액으로 반영한 뒤 입금을 연결하세요.
+              </p>}
               {cancelled && <p role="alert" className="mt-3 rounded-lg bg-attention-bg p-3 text-sm text-attention-fg">취소·환불 수납은 연결할 수 없습니다.</p>}
               {stale && <p role="alert" className="mt-3 rounded-lg bg-attention-bg p-3 text-sm text-attention-fg">수납 내역이 변경되었습니다. 최신 내역을 불러와 다시 확인해 주세요.</p>}
               <div className="my-4 grid grid-cols-2 gap-3 rounded-lg bg-paper p-3"><div><p className="text-xs text-ink-mute">수납 금액</p><p className="mt-1 font-black tabular-nums">{money(selected.amount)}</p></div><div><p className="text-xs text-ink-mute">배분 후 남는 금액</p><p className={`mt-1 font-black tabular-nums ${remaining < 0 ? "text-attention-fg" : "text-brand-700"}`}>{money(remaining)}</p></div></div>
