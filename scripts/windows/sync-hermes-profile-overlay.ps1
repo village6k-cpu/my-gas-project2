@@ -791,12 +791,12 @@ function Write-CanonicalHashState {
 
 function Get-HermesWorkerModelContract {
     # 모델/프로바이더 단일 소스: scripts/windows/hermes-model-contract.json (kakaoworker 항목).
-    # 파일이 없으면 기본값(gpt-6.2-sol, reasoning_effort medium, max_turns 90)을 쓴다.
+    # 파일이 없으면 기본값(gpt-6.2-sol, reasoning_effort high, max_turns 90)을 쓴다.
     # 모델 교체는 계약 파일 수정으로만 하고, 이 스크립트는 계약과 프로필의 일치만 검증한다.
     $contract = [pscustomobject]@{
         provider = 'openai-codex'
         model = 'gpt-6.2-sol'
-        reasoning_effort = 'medium'
+        reasoning_effort = 'high'
         max_turns = 90
         disabled_toolsets = @('computer_use')
     }
