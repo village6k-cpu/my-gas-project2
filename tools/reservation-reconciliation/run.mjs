@@ -6,7 +6,7 @@ import {readIngress,captureGaps} from './coverage.mjs';
 import {confirmedAttempts, bookingGasClient, trackConfirmed} from './confirmed-bookings.mjs';
 import {publishConfirmedBookings,readResolvedBookingLink} from './confirmed-booking-publication.mjs';
 const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
-const captureCacheVersion = 8;
+const captureCacheVersion = 9;
 const atomic=(file,data)=>{const temp=file+'.'+process.pid+'.tmp';fs.writeFileSync(temp,JSON.stringify(data),{mode:0o600});fs.renameSync(temp,file);};
 const read=(file,fallback)=>fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):fallback;
 export async function fetchRows(env,schema,table,select,order,fetchImpl=fetch,tradeId){
@@ -38,6 +38,10 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
   fs.writeFileSync(fd,JSON.stringify({pid:process.pid,startedAt:now}));
   try{
     const stateFile=path.join(outputDir,'state.json'),previous=read(stateFile,{index:{},obligations:[]});
+    // Start with the preceding day when this alert is first enabled. Keep the
+    // boundary across restarts so an outage does not reset unprocessed alerts.
+    const rawConfirmationStart = previous.rawConfirmationStart ||
+      new Date(Date.parse(now) - 86_400_000).toISOString();
     const cutoff=Date.parse(new Date(Date.parse(now)+9*3600000-lookbackDays*86400000).toISOString().slice(0,10)+'T00:00:00+09:00'),retainedRooms=new Set([
       ...previous.obligations.filter(o=>o.state==='open').map(o=>o.room),
       ...(previous.confirmedBookings || []).filter(w => w.state === 'open').map(w => w.room),
@@ -65,7 +69,7 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
     const gas = bookingGasClient(env, fetchImpl);
     const confirmedBookings = await trackConfirmed({
       attempts: jobs.flatMap(job => job.confirmedAttempts || []), previous: previous.confirmedBookings,
-      trades: app?.trades, items: app?.items, search: gas.search, now,
+      trades: app?.trades, items: app?.items, search: gas.search, now, rawConfirmationStart,
       repairProjection: publish ? gas.repairProjection : undefined, readAppTrade: readApp,
       readResolvedLink: watch => readResolvedBookingLink(watch, env, fetchImpl)
     });
@@ -74,7 +78,7 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
       cases: confirmedBookings.map(({ key, customer, pickup, dropoff, requestId, state, reason, status,
         verifiedTradeId, cancelledTradeId, verifiedAt, firstSeen }) => ({ key, customer, pickup, dropoff, requestId,
         state, reason, status, verifiedTradeId, cancelledTradeId, verifiedAt, firstSeen })) });
-    if (confirmedBookings.length) atomic(stateFile, { ...previous, confirmedBookings });
+    if (confirmedBookings.length) atomic(stateFile, { ...previous, rawConfirmationStart, confirmedBookings });
     let confirmedPublication = null;
     try {
       if (publish) confirmedPublication = await publishConfirmedBookings({
@@ -102,7 +106,7 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
     const result={...report,obligations,io:{storedJobs:Object.keys(index).length,readFiles,ingressBytesRead:ingress.bytesRead},status:'review_required'};
     atomic(path.join(outputDir,'report.json'),result);
     const publication=publish?await publishReview({report:result,env,now,lastFingerprint:previous.publishedFingerprint,fetchImpl}):{status:'disabled',fingerprint:previous.publishedFingerprint};
-    atomic(stateFile,{cacheVersion:captureCacheVersion,index,obligations,ingress,confirmedBookings,publishedFingerprint:publication.fingerprint});
+    atomic(stateFile,{cacheVersion:captureCacheVersion,index,obligations,ingress,confirmedBookings,rawConfirmationStart,publishedFingerprint:publication.fingerprint});
     const heartbeat={status:'ok',checkedAt:now,capturedRooms:report.coverage.capturedRooms,reviewCandidates:report.findings.length,
       openObligations:obligations.filter(o=>o.state==='open').length,allKakaoRoomsVerified:false,publication,confirmedPublication};
     atomic(path.join(outputDir,'health.json'),heartbeat);return heartbeat;

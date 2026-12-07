@@ -7,6 +7,7 @@ import { flushPricingOwnerNotices, queuePricingOwnerNotice } from '../ai-browser
 const active = new Set(['open', 'in_progress', 'snoozed']);
 const schema = 'village-confirmed-booking-owner-notice/v1';
 const reasons = {
+  confirmed_plan_unavailable: '카톡 확답을 확인했으나 대여기간과 거래번호를 아직 연결하지 못했습니다',
   app_trade_unverified: '헤이빌리에서 일치하는 거래번호 미확인',
   pending_request_no_trade: '확인요청만 저장됐고 등록 거래번호가 없습니다',
   registration_outcome_uncertain: '등록 응답이 끊겼고 거래번호가 미확인입니다. 부분 적용 여부 확인 필요',
@@ -22,7 +23,7 @@ const operationStates = {
   receipt_missing: '등록 실행 결과 미수신', captured_confirmation_no_commit: '등록 실행 기록 미확인'
 };
 const clean = value => String(value || '').replace(/[\r\n<>]/g, ' ').slice(0, 100);
-const displayTime = value => value.slice(0, 16).replace('T', ' ');
+const displayTime = value => value ? value.slice(0, 16).replace('T', ' ') : '미확인';
 const digest = value => createHash('sha256').update(value).digest('hex');
 const publicKey = watch => 'confirmed-booking-watch:' + watch.key;
 
@@ -55,7 +56,7 @@ export function bookingNotice(watch, owner, now, kind = 'open') {
       : cancelled ? '카톡 확답 건 후속 취소 확인' : verified ? '카톡 확답 건 등록 확인 완료'
       : kind === 'deadline' ? '반출 임박 · 카톡 확답 건 등록 확인 필요' : '긴급 · 카톡 확답 건 예약 등록 확인 필요',
     '고객: ' + clean(watch.customer),
-    '반출: ' + displayTime(located ? watch.locatedPickup : watch.pickup) + ' KST',
+    '반출: ' + displayTime(located ? watch.locatedPickup : watch.pickup) + (watch.pickup ? ' KST' : ''),
     '확인요청: ' + (watch.requestId || '미확인'),
     located ? '거래번호: ' + watch.locatedTradeId + ' · 변경된 반출 시각과 GAS·헤이빌리 장비 행 대조 완료'
       : verified ? '거래번호: ' + watch.verifiedTradeId + ' · GAS와 헤이빌리 장비 일정 대조 완료'
@@ -78,7 +79,7 @@ export function bookingWork(watch, now) {
   return {
     work_key: publicKey(watch), source_event_keys: [publicKey(watch) + ':' + watch.operationId],
     room_key: watch.room, title, summary, work_type: 'reservation_review', priority: 'urgent', state: 'open',
-    owner_id: null, actionable_at: watch.firstSeen, due_at: new Date(watch.pickup).toISOString(), snoozed_until: null,
+    owner_id: null, actionable_at: watch.firstSeen, due_at: watch.pickup ? new Date(watch.pickup).toISOString() : null, snoozed_until: null,
     first_opened_at: watch.firstSeen, last_activity_at: now, automation_state: 'needs_human',
     payload: {
       requires_human_action: true, action_family: 'reservation_reconciliation', business_key: watch.key,

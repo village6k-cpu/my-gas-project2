@@ -274,3 +274,51 @@ test('an app outage rechecks link state and alerts when a prior suppression is n
   assert.equal(open.reason, 'app_read_unavailable');
   assert.equal(open.shouldNotify, true);
 });
+
+test('a superseded turn with an explicit staff confirmation alerts before any model result or request exists', async () => {
+  const messages = [
+    { message_id: 'dom-16', role: 'staff', text: 'FX6는 가능합니다' },
+    { message_id: 'dom-17', role: 'customer', text: '6로 부탁합니다!' },
+    { message_id: 'dom-18', role: 'unknown', text: '넵, 감독님 예약 확정해드렸습니다!',
+      layout: { left: 1052, right: 1260, viewport_width: 1280 } }
+  ];
+  const captured = {
+    ...job, created_at: now, room_revision: 91, tool_receipts: [],
+    local_context: { job: { customerName: '테스트 고객', previewText: messages[2].text },
+      turn_internal: { snapshot: { capturedAt: now, navigation: {
+        conversation_evidence: { capture_integrity: { ok: true }, messages } } } } }
+  };
+  const raw = confirmedAttempts(captured);
+  assert.equal(raw.length, 1);
+  const [open] = await check({ attempts: raw, search: async () => assert.fail('unknown booking identity') });
+  assert.equal(open.state, 'open');
+  assert.equal(open.shouldNotify, true);
+  assert.equal(open.reason, 'confirmed_plan_unavailable');
+  assert.match(bookingNotice(open, 'UOWNER', now).text, /반출: 미확인/);
+  assert.equal(bookingWork(open, now).due_at, null);
+
+  const later = structuredClone(captured);
+  later.created_at = '2026-11-28T12:32:00.000Z';
+  later.room_revision = 95;
+  const laterMessages = later.local_context.turn_internal.snapshot.navigation.conversation_evidence.messages;
+  for (const [index, message] of laterMessages.entries()) message.message_id = 'dom-' + (index + 5);
+  laterMessages.push({ message_id: 'dom-8', role: 'customer', text: '그립은 따로 있나요?' });
+  later.local_context.job.previewText = laterMessages.at(-1).text;
+  assert.deepEqual(confirmedAttempts(later), [], 'an older bubble alone must not generate an alert');
+
+  later.tool_receipts = structuredClone(job.tool_receipts);
+  later.tool_receipts[0].created_at = later.created_at;
+  later.tool_receipts[0].authorized_registration.source_evidence = { staff_message_ids: ['dom-7'] };
+  const [linked] = await check({ attempts: [...raw, ...confirmedAttempts(later)], previous: [open],
+    trades: [trade], items, now: later.created_at });
+  assert.equal(linked.key, open.key, 'retain the original alert and follow-up identity');
+  assert.equal(linked.pickup, attempt.pickup);
+  assert.equal(linked.state, 'verified');
+  assert.equal(linked.verifiedTradeId, trade.trade_id);
+
+  captured.local_context.job.previewText = messages[1].text;
+  assert.deepEqual(confirmedAttempts(captured), [], 'raw-only detection requires the live list preview');
+  captured.local_context.job.previewText = messages[2].text;
+  messages[2].role = 'customer';
+  assert.deepEqual(confirmedAttempts(captured), [], 'a customer bubble cannot claim staff approval');
+});

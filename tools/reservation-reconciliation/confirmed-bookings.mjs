@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import { parseDecision } from './reconcile.mjs';
 
 const operationType = 'confirmed_reservation_commit';
+const hour = 3600_000;
+const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const canonicalOperationId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const requestId = value => /^RQ-\d{6}-\d+$/i.test(value || '') ? value.toUpperCase() : null;
 const tradeId = value => /^\d{6}-\d+$/.test(value || '') ? value : null;
@@ -28,11 +30,32 @@ function isStaffBubble(message) {
     && left >= width * 0.3 && left < right && right >= width * 0.95 && right <= width;
 }
 
+function messageText(value) {
+  return String(value || '').normalize('NFKC').replace(/\s+/g, ' ').trim();
+}
+
+function explicitConfirmation(message) {
+  const text = messageText(message?.text);
+  // A quoted question or a hypothetical instruction is not an affirmative reply.
+  return message && isStaffBubble(message) && confirmedText.test(text)
+    && !reversedConfirmation.test(text) && !/[?？]/.test(text);
+}
+
+function confirmationKey(messages, message) {
+  const index = messages.indexOf(message);
+  if (index < 2) return null;
+  const context = messages.slice(index - 2, index + 1).map(part => messageText(part.text));
+  return context.every(Boolean) ? digest(context) : null;
+}
+
 export function confirmedAttempts(job) {
   const attempts = new Map();
   const decision = parseDecision(job.result?.content);
   const plan = decision?.sheet_row_candidate;
   const inquiry = decision?.reservation_inquiry;
+  const snapshot = job.local_context?.turn_internal?.snapshot;
+  const evidence = snapshot?.navigation?.conversation_evidence;
+  const messages = evidence?.capture_integrity?.ok === true ? evidence.messages || [] : [];
   for (const operation of [...(job.tool_operation_history || []), job.tool_operation]) {
     if (operation?.tool !== operationType || !operation.operation_id) continue;
     const { desired_period, request_id } = operation.registration_target || {};
@@ -44,14 +67,16 @@ export function confirmedAttempts(job) {
         || receipt.authorized_registration?.confirmed !== true || !receipt.operation_id) continue;
     const registration = receipt.authorized_registration;
     const candidate = registration.pending_request_candidate || sameDecisionPlan(plan, registration);
+    const approvedBubble = messages.findLast(message => explicitConfirmation(message)
+      && registration.source_evidence?.staff_message_ids?.includes(message.message_id));
     attempts.set(receipt.operation_id, {
       desired_period: registration.desired_period, plan: registration.desired_after,
       customer: candidate?.customer_name, phone: candidate?.phone,
       request_id: receipt.effective_request_id || receipt.request_id || registration.request_id,
-      trade_id: receipt.trade_id, status: receipt.status, at: receipt.created_at
+      trade_id: receipt.trade_id, status: receipt.status, at: receipt.created_at,
+      confirmationKey: confirmationKey(messages, approvedBubble)
     });
   }
-  const evidence = job.local_context?.turn_internal?.snapshot?.navigation?.conversation_evidence;
   // An incomplete equipment plan can still contain a confirmed rental
   // period. Preserve that obligation without authorizing a registration.
   if (!attempts.size && inquiry?.confirmed === true &&
@@ -70,11 +95,11 @@ export function confirmedAttempts(job) {
           end_date: plan.end_date || inquiry.rental_end, end_time: plan.return_time || inquiry.return_time },
         plan: (plan.equipment || []).map(line => ({ name: line.item || line.name, quantity: line.quantity })),
         customer: plan.customer_name, phone: plan.phone, status: 'captured_confirmation_no_commit',
-        planComplete: plan.plan_complete === true
+        planComplete: plan.plan_complete === true, confirmationKey: confirmationKey(messages, lastDecision)
       });
     }
   }
-  return [...attempts].flatMap(([operationId, attempt]) => {
+  const identified = [...attempts].flatMap(([operationId, attempt]) => {
     const period = attempt.desired_period || {};
     const pickup = at(period.start_date, period.start_time);
     const dropoff = at(period.end_date, period.end_time);
@@ -83,8 +108,25 @@ export function confirmedAttempts(job) {
     return [{ key, room: job.room_key, operationId, sourceAt: attempt.at || job.created_at || job.updated_at,
       customer: attempt.customer || job.local_context?.job?.customerName || '고객명 확인 필요',
       phone: phone(attempt.phone), requestId: requestId(attempt.request_id), tradeId: tradeId(attempt.trade_id),
-      plan: attempt.plan || [], planComplete: attempt.planComplete, pickup, dropoff, status: attempt.status }];
+      plan: attempt.plan || [], planComplete: attempt.planComplete, pickup, dropoff, status: attempt.status,
+      confirmationKey: attempt.confirmationKey }];
   });
+  if (identified.length || inquiry?.is_test_message === true) return identified;
+
+  // A newly observed explicit confirmation starts an alert even when the
+  // captured turn was superseded before FINAL_JSON or any registration call.
+  // Preview corroboration prevents a historical bubble in the room from
+  // starting a new obligation. This evidence never authorizes a write.
+  const latest = messages.at(-1);
+  const preview = messageText(job.local_context?.job?.previewText);
+  const sourceAt = snapshot?.capturedAt || job.created_at;
+  if (!explicitConfirmation(latest) || !preview.includes(messageText(latest.text))
+      || !Number.isFinite(Date.parse(sourceAt)) || !job.job_id || !job.room_key) return [];
+  const key = digest([job.room_key, job.room_revision ?? job.job_id, latest.message_id]);
+  return [{ key, room: job.room_key, operationId: 'chat-' + key, confirmationKey: confirmationKey(messages, latest),
+    sourceAt, customer: job.local_context?.job?.customerName || '고객명 확인 필요',
+    phone: '', requestId: null, tradeId: null, plan: [], pickup: null, dropoff: null,
+    status: 'captured_confirmation_no_commit' }];
 }
 
 function quantities(rows) {
@@ -209,11 +251,33 @@ export async function verifyGas(attempt, app, search) {
   return id;
 }
 
+function sameConfirmation(observation, attempt, maxDelay) {
+  const elapsed = Date.parse(attempt.sourceAt) - Date.parse(observation.sourceAt);
+  return observation.room === attempt.room && Boolean(observation.confirmationKey)
+    && observation.confirmationKey === attempt.confirmationKey && elapsed >= 0 && elapsed <= maxDelay;
+}
+
 export async function trackConfirmed({
-  attempts, previous = [], trades, items, search, now, repairProjection, readAppTrade, readResolvedLink
+  attempts, previous = [], trades, items, search, now, rawConfirmationStart, repairProjection, readAppTrade, readResolvedLink
 }) {
-  const watches = new Map(previous.map(watch => [watch.key, watch]));
-  for (const attempt of [...attempts].sort((a, b) => Date.parse(a.sourceAt) - Date.parse(b.sourceAt))) {
+  const watches = new Map(previous.map(watch => [watch.periodKey || watch.key, watch]));
+  const ordered = [...attempts].sort((a, b) => Date.parse(a.sourceAt) - Date.parse(b.sourceAt));
+  const datedAttempts = ordered.filter(attempt => attempt.pickup);
+  const rawStartMs = rawConfirmationStart ? Date.parse(rawConfirmationStart) : Date.parse(now) - 24 * hour;
+  for (const attempt of ordered) {
+    if (!attempt.pickup) {
+      const observedMs = Date.parse(attempt.sourceAt);
+      if (observedMs < rawStartMs || observedMs > Date.parse(now) || watches.has(attempt.key)) continue;
+      const datedKeys = new Set([...watches.values(), ...datedAttempts]
+        .filter(candidate => candidate.pickup && sameConfirmation(attempt, candidate, 48 * hour))
+        .map(candidate => candidate.periodKey || candidate.key));
+      const sameObservation = [...watches.values()].some(candidate => !candidate.pickup
+        && sameConfirmation(candidate, attempt, hour));
+      if (datedKeys.size !== 1 && !sameObservation) {
+        watches.set(attempt.key, { ...attempt, firstSeen: now, state: 'open' });
+      }
+      continue;
+    }
     const old = watches.get(attempt.key);
     if (old?.operationId === attempt.operationId && (old.verifiedTradeId || old.cancelledTradeId)) continue;
     if (old?.operationId === attempt.operationId && old.status === attempt.status) {
@@ -221,15 +285,26 @@ export async function trackConfirmed({
       continue;
     }
     if (old && Date.parse(old.sourceAt) > Date.parse(attempt.sourceAt)) continue;
-    if (!old && Date.parse(attempt.dropoff) < Date.parse(now)) continue;
+    const pending = [...watches.values()].filter(watch => !watch.pickup
+      && sameConfirmation(watch, attempt, 48 * hour));
+    const precursor = pending.length === 1 && !datedAttempts.some(other =>
+      other.key !== attempt.key && sameConfirmation(pending[0], other, 48 * hour)) ? pending[0] : null;
+    if (!old && !precursor && Date.parse(attempt.dropoff) < Date.parse(now)) continue;
     if (old && (old.plan.length && !attempt.plan.length
       || !old.operationId.startsWith('chat-') && attempt.operationId.startsWith('chat-'))) continue;
-    watches.set(attempt.key, { ...attempt, requestId: attempt.requestId || old?.requestId,
-      firstSeen: old?.firstSeen || now, state: 'open' });
+    const identity = old || precursor;
+    if (precursor && !old) watches.delete(precursor.key);
+    watches.set(attempt.key, {
+      ...attempt, key: identity?.key || attempt.key, periodKey: attempt.key,
+      requestId: attempt.requestId || old?.requestId,
+      confirmationKey: attempt.confirmationKey || old?.confirmationKey,
+      firstSeen: identity?.firstSeen || now, state: 'open'
+    });
   }
   const currentTime = Date.parse(now);
   const open = [...watches.values()].filter(watch => watch.state === 'open')
     .sort((a, b) => {
+      if (!a.pickup || !b.pickup) return Number(Boolean(a.pickup)) - Number(Boolean(b.pickup));
       const aPickup = Date.parse(a.pickup);
       const bPickup = Date.parse(b.pickup);
       return Number(aPickup < currentTime) - Number(bPickup < currentTime) || aPickup - bPickup;
@@ -242,6 +317,11 @@ export async function trackConfirmed({
 }
 
 async function checkRegistration(watch, trades, items, search, now, repairProjection, readAppTrade, readResolvedLink) {
+  if (!watch.pickup) {
+    watch.reason = 'confirmed_plan_unavailable';
+    watch.shouldNotify = true;
+    return;
+  }
   if (!trades || !items) {
     watch.reason = 'app_read_unavailable';
     watch.shouldNotify = true;
