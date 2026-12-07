@@ -42,7 +42,7 @@ for (const zone of ['Asia/Seoul', 'UTC', 'America/Los_Angeles']) {
       assert.equal(tradesForTab([midnight], '2026-10-22', 'checkout').length, 0);
       assert.equal(tradesForTab([midnight], '2026-10-23', 'all').length, 0);
       assert.equal(tabCounts([midnight], '2026-10-21').checkout, 1);
-      assert.deepEqual(Array.from(searchTradeEvents([midnight], '권승민'), e => [e.phase, e.date]), [['checkout', '2026-10-21'], ['checkin', '2026-10-22']]);
+      assert.deepEqual(Array.from(searchTradeEvents([midnight], '권승민'), e => [e.phase, e.date]), [['checkin', '2026-10-22'], ['checkout', '2026-10-21']]);
       assert.equal(midnight.checkoutAt, '2026-10-21T15:00:00Z');
       assert.equal(timeLabel('2026-10-22T03:00:00Z'), '12:00 (정오)');
       assert.equal(timeLabel('2026-10-22T00:30:00+09:00'), '00:30');
@@ -55,3 +55,29 @@ for (const zone of ['Asia/Seoul', 'UTC', 'America/Los_Angeles']) {
     }
   });
 }
+
+test('today search shows the selected operating day first and other results newest first', () => {
+  const trade = (tradeId, day, pickupHour, returnHour) => ({
+    tradeId,
+    customerName: '검색 고객',
+    equipments: [],
+    riskWarnings: [],
+    checkoutAt: `${day}T${pickupHour}:00:00+09:00`,
+    returnAt: `${day}T${returnHour}:00:00+09:00`,
+  });
+  const older = trade('261202-001', '2026-12-02', '09', '18');
+  const today = trade('261207-001', '2026-12-07', '08', '20');
+  const tomorrow = trade('261206-003', '2026-12-08', '10', '19');
+
+  assert.deepEqual(
+    Array.from(searchTradeEvents([older, today, tomorrow], '검색', '2026-12-07'), event => [
+      event.date,
+      event.phase,
+    ]),
+    [
+      ['2026-12-07', 'checkin'], ['2026-12-07', 'checkout'],
+      ['2026-12-08', 'checkin'], ['2026-12-08', 'checkout'],
+      ['2026-12-02', 'checkin'], ['2026-12-02', 'checkout'],
+    ],
+  );
+});

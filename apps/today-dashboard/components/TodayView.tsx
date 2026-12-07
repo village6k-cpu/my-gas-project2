@@ -82,7 +82,10 @@ export function TodayView() {
 
   const searching = q.trim().length > 0;
   const attentionSearching = attentionQuery.trim().length > 0;
-  const searchEvents = useMemo<TradeSearchEvent[]>(() => (searching ? searchTradeEvents(data.trades, q) : []), [q, data.trades, searching]);
+  const searchEvents = useMemo<TradeSearchEvent[]>(
+    () => (searching ? searchTradeEvents(data.trades, q, date) : []),
+    [q, data.trades, date, searching],
+  );
 
   useEffect(() => {
     if (!searching) return;

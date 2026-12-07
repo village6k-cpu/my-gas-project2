@@ -548,7 +548,7 @@ function searchEventFor(t: Trade, phase: Phase): TradeSearchEvent {
   };
 }
 
-export function searchTradeEvents(trades: Trade[], query: string): TradeSearchEvent[] {
+export function searchTradeEvents(trades: Trade[], query: string, selectedDate?: string): TradeSearchEvent[] {
   const needle = normalizeSearchText(query);
   if (!needle) return [];
 
@@ -558,7 +558,12 @@ export function searchTradeEvents(trades: Trade[], query: string): TradeSearchEv
     .flatMap((t) => [searchEventFor(t, "checkout"), searchEventFor(t, "checkin")]);
 
   return events.sort((a, b) => {
-    const dateCompare = new Date(a.at).getTime() - new Date(b.at).getTime();
+    if (a.date !== b.date) {
+      if (a.date === selectedDate) return -1;
+      if (b.date === selectedDate) return 1;
+      return b.date.localeCompare(a.date);
+    }
+    const dateCompare = new Date(b.at).getTime() - new Date(a.at).getTime();
     if (dateCompare) return dateCompare;
     if (a.phase !== b.phase) return a.phase === "checkout" ? -1 : 1;
     return a.trade.tradeId.localeCompare(b.trade.tradeId);
