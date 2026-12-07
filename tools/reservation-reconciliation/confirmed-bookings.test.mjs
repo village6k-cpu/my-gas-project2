@@ -322,3 +322,13 @@ test('a superseded turn with an explicit staff confirmation alerts before any mo
   messages[2].role = 'customer';
   assert.deepEqual(confirmedAttempts(captured), [], 'a customer bubble cannot claim staff approval');
 });
+
+test('a first scan after an outage still alerts on a confirmation captured before pickup', async () => {
+  const now = '2026-12-01T00:00:00.000Z';
+  const [watch] = await check({
+    now, rawConfirmationStart: '2026-11-28T00:00:00.000Z', search: async () => []
+  });
+  assert.equal(watch?.state, 'open');
+  assert.equal(watch.shouldNotify, true);
+  assert.match(bookingNotice(watch, 'UOWNER', now).text, /반출 시각이 지났습니다/);
+});

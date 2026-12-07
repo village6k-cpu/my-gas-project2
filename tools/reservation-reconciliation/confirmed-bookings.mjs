@@ -289,7 +289,8 @@ export async function trackConfirmed({
       && sameConfirmation(watch, attempt, 48 * hour));
     const precursor = pending.length === 1 && !datedAttempts.some(other =>
       other.key !== attempt.key && sameConfirmation(pending[0], other, 48 * hour)) ? pending[0] : null;
-    if (!old && !precursor && Date.parse(attempt.dropoff) < Date.parse(now)) continue;
+    const capturedAfterStart = Date.parse(attempt.sourceAt) >= rawStartMs;
+    if (!old && !precursor && !capturedAfterStart && Date.parse(attempt.dropoff) < Date.parse(now)) continue;
     if (old && (old.plan.length && !attempt.plan.length
       || !old.operationId.startsWith('chat-') && attempt.operationId.startsWith('chat-'))) continue;
     const identity = old || precursor;
