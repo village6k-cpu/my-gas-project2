@@ -38,7 +38,7 @@ def scenarios():
     }
 
 
-def run_probe(model, effort, platform):
+def run_probe(model, effort, platform, principle):
     from hermes_cli.runtime_provider import resolve_runtime_provider
     from run_agent import AIAgent
     from toolsets import TOOLSETS
@@ -82,6 +82,7 @@ def run_probe(model, effort, platform):
         try:
             expected = {"read_current_register", "read_handoff_records", "read_reference_manual"}
             assert agent.valid_tool_names == expected, sorted(agent.valid_tool_names)
+            assert principle in agent._build_system_prompt(), "The model-visible prompt is missing the principle"
             result = agent.run_conversation(task)
         finally:
             agent.close()
@@ -135,7 +136,7 @@ def main():
         from hermes_logging import drain_log_queue
 
         try:
-            run_probe(model_config["model"], model_config["reasoning_effort"], args.platform)
+            run_probe(model_config["model"], model_config["reasoning_effort"], args.platform, principle)
         finally:
             drain_log_queue()
 
