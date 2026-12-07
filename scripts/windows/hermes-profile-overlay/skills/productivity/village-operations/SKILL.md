@@ -140,8 +140,8 @@ directly.
 
 ## Payments, settlement, and tax
 
-- Resolve the exact transaction and compare contract, payment, bank/card, and
-  tax evidence without assuming one ledger proves another.
+- Compare the exact trade, contract, bank/card originals and tax records. Check the same-day bank sender and the supply amount before calling a trade unpaid.
+- A verified 미증빙·VAT별도 trade is paid in full at the supply amount. Update the finance basis as needed, link the original receipt, and verify 잔액 0원 and 입금완료.
 - Separate “paid,” “matched,” “receivable,” and “tax document issued.”
 - Issuing or resending a tax invoice is an external action and requires explicit
   authorization plus provider readback.
@@ -187,7 +187,7 @@ authority or issuance evidence.
 - Label unresolved facts `UNKNOWN` and external/user-dependent blocks `BLOCKED`.
 - Do not make up contact details, equipment variants, prices, dates, discounts,
   or success states.
-- Prefer one precise clarification over a long questionnaire.
+- For `ambiguous_room`, compare candidate conversations with `kakao_read_candidate`, then cross-check the requested trade or document. Ask one focused question only if available evidence leaves multiple plausible candidates.
 - Preserve evidence after a failure; do not clean logs, queues, tabs, artifacts,
   or dirty worktrees merely to make the status look healthy.
 
