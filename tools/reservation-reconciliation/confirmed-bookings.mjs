@@ -16,6 +16,8 @@ const dateOf = value => String(value || '').match(/^\d{4}-\d{2}-\d{2}/)?.[0];
 const timeOf = value => String(value || '').match(/(?:^|[ T])(\d{1,2}:\d{2})/)?.[1].padStart(5, '0');
 const confirmedText = /예약(?:을|은|이)?\s*(?:정상적으로\s*)?(?:(?:확정|완료)\s*(?:해\s*드렸|해\s*드리겠|됐|되었|입니다|했습니다|하겠습니다)|해\s*(?:드렸|두었|뒀))/;
 const shortConfirmation = /^(?:네[,.!]?\s*)?(?:그렇게\s*(?:해서\s*)?)?확정\s*(?:해\s*드렸습니다|해\s*드리겠습니다|했습니다)[.!\s]*$/;
+const staffHold = /^(?:네[,.!]?\s*)?(?:가능하셔서\s*)?(?:예약(?:은|을)?\s*)?잡아\s*드(?:리겠습니다|렸습니다)[.!\s]*$/;
+const customerAcknowledgement = /^(?:네|넵)?[,.!\s]*(?:부탁드리겠습니다[.!\s]*)?(?:감사합니다[.!\s]*)?$/;
 const reversedConfirmation = /예약.{0,25}(?:확정|완료)\s*(?:전|후에|아니|되지 않)|예약.{0,25}(?:취소|철회)\s*(?:해\s*드렸|됐|되었|했습니다|입니다)/;
 const at = (day, time) => dateOf(day) && timeOf(time) ? `${dateOf(day)}T${timeOf(time)}:00+09:00` : null;
 const sameTime = (a, b) => Boolean(a && b) && Date.parse(a) === Date.parse(b);
@@ -37,14 +39,14 @@ function messageText(value) {
 function explicitConfirmation(message) {
   const text = messageText(message?.text);
   // A quoted question or a hypothetical instruction is not an affirmative reply.
-  return message && isStaffBubble(message) && confirmedText.test(text)
+  return message && isStaffBubble(message) && (confirmedText.test(text) || staffHold.test(text))
     && !reversedConfirmation.test(text) && !/[?？]/.test(text);
 }
 
 function confirmationKey(messages, message) {
   const index = messages.indexOf(message);
-  if (index < 2) return null;
-  const context = messages.slice(index - 2, index + 1).map(part => messageText(part.text));
+  if (index < 1) return null;
+  const context = messages.slice(Math.max(0, index - 2), index + 1).map(part => messageText(part.text));
   return context.every(Boolean) ? digest(context) : null;
 }
 
@@ -85,7 +87,7 @@ export function confirmedAttempts(job) {
       evidence?.capture_integrity?.ok === true) {
     const lastDecision = evidence.messages?.filter(message => {
       const text = (message.text || '').trim();
-      return isStaffBubble(message) && (confirmedText.test(text) || reversedConfirmation.test(text)
+      return isStaffBubble(message) && (explicitConfirmation(message) || reversedConfirmation.test(text)
         || inquiry.is_reservation_inquiry === true && shortConfirmation.test(text));
     }).at(-1);
     if (lastDecision?.message_id && !reversedConfirmation.test(lastDecision.text || '')) {
@@ -121,12 +123,15 @@ export function confirmedAttempts(job) {
   // Preview corroboration prevents a historical bubble in the room from
   // starting a new obligation. This evidence never authorizes a write.
   const latest = messages.at(-1);
+  const latestText = messageText(latest?.text);
+  const confirmation = latest?.role === 'customer' && customerAcknowledgement.test(latestText)
+    ? messages.at(-2) : latest;
   const preview = messageText(job.local_context?.job?.previewText);
   const sourceAt = snapshot?.capturedAt || job.created_at;
-  if (!explicitConfirmation(latest) || !preview.includes(messageText(latest.text))
+  if (!explicitConfirmation(confirmation) || !latestText || !preview.includes(latestText)
       || !Number.isFinite(Date.parse(sourceAt)) || !job.job_id || !job.room_key) return [];
-  const key = digest([job.room_key, job.room_revision ?? job.job_id, latest.message_id]);
-  return [{ key, room: job.room_key, operationId: 'chat-' + key, confirmationKey: confirmationKey(messages, latest),
+  const key = digest([job.room_key, job.room_revision ?? job.job_id, confirmation.message_id]);
+  return [{ key, room: job.room_key, operationId: 'chat-' + key, confirmationKey: confirmationKey(messages, confirmation),
     sourceAt, customer: job.local_context?.job?.customerName || '고객명 확인 필요',
     phone: '', requestId: null, tradeId: null, plan: [], pickup: null, dropoff: null,
     status: 'captured_confirmation_no_commit' }];

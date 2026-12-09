@@ -6,7 +6,7 @@ import {readIngress,captureGaps} from './coverage.mjs';
 import {confirmedAttempts, bookingGasClient, trackConfirmed} from './confirmed-bookings.mjs';
 import {publishConfirmedBookings,readResolvedBookingLink} from './confirmed-booking-publication.mjs';
 const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
-const captureCacheVersion = 10;
+const captureCacheVersion = 11;
 const atomic=(file,data)=>{const temp=file+'.'+process.pid+'.tmp';fs.writeFileSync(temp,JSON.stringify(data),{mode:0o600});fs.renameSync(temp,file);};
 const read=(file,fallback)=>fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):fallback;
 export async function fetchRows(env,schema,table,select,order,fetchImpl=fetch,tradeId){

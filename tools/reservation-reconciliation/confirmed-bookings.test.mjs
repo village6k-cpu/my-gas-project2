@@ -364,3 +364,22 @@ test('a known pickup stays on the alert and work card when return time is unavai
   assert.match(bookingNotice(watch, 'UOWNER', now).text, /반출: 2026-11-29 20:00 KST/);
   assert.equal(bookingWork(watch, now).due_at, '2026-11-29T11:00:00.000Z');
 });
+
+test('a recent staff hold followed by a customer acknowledgement starts a watch', () => {
+  const messages = [
+    { message_id: 'dom-1', role: 'customer', text: '내일 11:30에 카메라 예약 부탁드립니다' },
+    { message_id: 'dom-2', role: 'staff', text: '네, 잡아 드리겠습니다' },
+    { message_id: 'dom-3', role: 'customer', text: '넵 부탁드리겠습니다 감사합니다' }
+  ];
+  const captured = { ...job, created_at: now, tool_receipts: [],
+    local_context: { job: { previewText: messages.at(-1).text }, turn_internal: {
+      snapshot: { capturedAt: now, navigation: { conversation_evidence: { capture_integrity: { ok: true }, messages } } }
+    } } };
+  assert.equal(confirmedAttempts(captured).length, 1);
+  messages[1].text = '네, 재고 확인해 드리겠습니다';
+  assert.deepEqual(confirmedAttempts(captured), []);
+  messages[1].text = '네, 잡아 드리겠습니다';
+  messages[2].text = '예약은 취소 부탁드립니다';
+  captured.local_context.job.previewText = messages[2].text;
+  assert.deepEqual(confirmedAttempts(captured), []);
+});
