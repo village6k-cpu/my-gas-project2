@@ -48,6 +48,7 @@ export function bookingNotice(watch, owner, now, kind = 'open') {
   const verified = kind === 'verified';
   const cancelled = kind === 'cancelled';
   const located = kind === 'located';
+  const pickup = located ? watch.locatedPickup : watch.pickup || watch.pickupHint;
   const key = digest(publicKey(watch) + ':' + kind);
   const clientMsgId = key.slice(0, 8) + '-' + key.slice(8, 12) + '-4' + key.slice(13, 16)
     + '-a' + key.slice(17, 20) + '-' + key.slice(20, 32);
@@ -56,15 +57,17 @@ export function bookingNotice(watch, owner, now, kind = 'open') {
       : cancelled ? '카톡 확답 건 후속 취소 확인' : verified ? '카톡 확답 건 등록 확인 완료'
       : kind === 'deadline' ? '반출 임박 · 카톡 확답 건 등록 확인 필요' : '긴급 · 카톡 확답 건 예약 등록 확인 필요',
     '고객: ' + clean(watch.customer),
-    '반출: ' + displayTime(located ? watch.locatedPickup : watch.pickup) + (watch.pickup ? ' KST' : ''),
+    '반출: ' + displayTime(pickup) + (pickup ? ' KST' : ''),
     '확인요청: ' + (watch.requestId || '미확인'),
     located ? '거래번호: ' + watch.locatedTradeId + ' · 변경된 반출 시각과 GAS·헤이빌리 장비 행 대조 완료'
       : verified ? '거래번호: ' + watch.verifiedTradeId + ' · GAS와 헤이빌리 장비 일정 대조 완료'
       : cancelled ? '거래번호: ' + watch.cancelledTradeId + ' · GAS와 헤이빌리에서 후속 취소 확인'
         : '확인 필요: ' + [operationStates[watch.status], reasons[watch.reason] || '등록 결과 미확인']
         .filter(Boolean).join(' · '),
+    ...(watch.knownTradeId && !verified && !cancelled && !located
+      ? ['거래번호: ' + watch.knownTradeId + ' · 등록 상태 재확인 필요'] : []),
     ...(verified || cancelled || located ? [] : [
-      Date.parse(watch.pickup) <= Date.parse(now) ? '약속한 반출 시각이 지났습니다. 현장 대응과 등록 상태를 확인해 주세요.'
+      Date.parse(pickup) <= Date.parse(now) ? '약속한 반출 시각이 지났습니다. 현장 대응과 등록 상태를 확인해 주세요.'
         : '반출 준비 전에 등록 상태를 확인해 주세요.',
       'GAS와 헤이빌리에서 실제 반영을 확인할 때까지 추적합니다.'
     ])
@@ -75,20 +78,21 @@ export function bookingNotice(watch, owner, now, kind = 'open') {
 export function bookingWork(watch, now) {
   const title = '카톡 확답 · 실제 예약 등록 확인 필요';
   const reason = reasons[watch.reason] || '등록 결과 미확인';
-  const summary = `반출 ${displayTime(watch.pickup)} · ${watch.requestId || '확인요청 번호 미확인'} · ${reason}`;
+  const pickup = watch.pickup || watch.pickupHint;
+  const summary = `반출 ${displayTime(pickup)} · ${watch.requestId || '확인요청 번호 미확인'} · ${reason}`;
   return {
     work_key: publicKey(watch), source_event_keys: [publicKey(watch) + ':' + watch.operationId],
     room_key: watch.room, title, summary, work_type: 'reservation_review', priority: 'urgent', state: 'open',
-    owner_id: null, actionable_at: watch.firstSeen, due_at: watch.pickup ? new Date(watch.pickup).toISOString() : null, snoozed_until: null,
+    owner_id: null, actionable_at: watch.firstSeen, due_at: pickup ? new Date(pickup).toISOString() : null, snoozed_until: null,
     first_opened_at: watch.firstSeen, last_activity_at: now, automation_state: 'needs_human',
     payload: {
       requires_human_action: true, action_family: 'reservation_reconciliation', business_key: watch.key,
       follow_up_route: 'schedule', follow_up_task_key: publicKey(watch),
       owner_case_key: publicKey(watch), owner_case_title: title, owner_task_key: publicKey(watch),
-      owner_case_context_status: 'available', owner_request_summary: title, owner_problem_summary: `반출 ${displayTime(watch.pickup)} · ${reason}`,
+      owner_case_context_status: 'available', owner_request_summary: title, owner_problem_summary: `반출 ${displayTime(pickup)} · ${reason}`,
       owner_next_action_summary: 'GAS와 헤이빌리에서 실제 거래번호 및 장비 일정을 확인하세요.',
       recommended_action: '최신 카톡 내용과 기존 거래를 대조하세요. 반영 확인까지 이 작업을 열어 두세요.',
-      blocking_reason: reason, due_hint: displayTime(watch.pickup)
+      blocking_reason: reason, due_hint: displayTime(pickup)
     }
   };
 }
@@ -112,23 +116,26 @@ export async function readResolvedBookingLink(watch, env, fetchImpl) {
 export async function publishConfirmedBookings({ watches, env, outputDir, now, fetchImpl }) {
   const directory = path.join(outputDir, 'confirmed-booking-owner-notices');
   const owner = String(env.AI_WORKER_PRICING_OWNER_SLACK_USER_ID || '').trim();
-  if (!/^U[A-Z0-9]+$/.test(owner) || owner !== String(env.SLACK_CARD_MENTION_USER_IDS || '').trim()) {
-    throw Error('booking_owner_route_unverified');
+  const routeVerified = /^U[A-Z0-9]+$/.test(owner) && owner === String(env.SLACK_CARD_MENTION_USER_IDS || '').trim();
+  let token = env.SLACK_BOT_TOKEN;
+  if (routeVerified && !token) {
+    try {
+      token = fs.readFileSync(path.join(process.env.HOME, '.hermes/.env'), 'utf8')
+        .match(/^SLACK_BOT_TOKEN=(.+)$/m)?.[1].trim().replace(/^(['"])(.*)\1$/, '$2');
+    } catch { /* The follow-up still has to be written when DM configuration is unavailable. */ }
   }
-  const token = env.SLACK_BOT_TOKEN || fs.readFileSync(path.join(process.env.HOME, '.hermes/.env'), 'utf8')
-    .match(/^SLACK_BOT_TOKEN=(.+)$/m)?.[1].trim().replace(/^(['"])(.*)\1$/, '$2');
-  if (!token) throw Error('booking_owner_token_unavailable');
 
-  for (const watch of watches) {
+  for (const watch of routeVerified ? watches : []) {
     const open = bookingNotice(watch, owner, now);
     const deadline = bookingNotice(watch, owner, now, 'deadline');
     const queued = path.join(directory, open.key + '.json');
     const deliverable = fs.existsSync(queued) ? JSON.parse(fs.readFileSync(queued, 'utf8')) : null;
     if (watch.state === 'open' && watch.shouldNotify !== false) {
       await queueCurrentNotice(directory, open);
-      const timeLeft = Date.parse(watch.pickup) - Date.parse(now);
+      const pickup = Date.parse(watch.pickup || watch.pickupHint);
+      const timeLeft = pickup - Date.parse(now);
       if (deliverable?.state === 'sent' && timeLeft <= 60 * 60_000
-          && Date.parse(watch.pickup) - Date.parse(deliverable.sentAt) > 60 * 60_000) {
+          && pickup - Date.parse(deliverable.sentAt) > 60 * 60_000) {
         await queueCurrentNotice(directory, deadline);
       }
     }
@@ -151,7 +158,7 @@ export async function publishConfirmedBookings({ watches, env, outputDir, now, f
   }
   // Direct owner notification takes precedence over the app's follow-up write.
   const delivery = await flushPricingOwnerNotices(directory, {
-    token, schema, fetchImpl, now: Date.parse(now), maxRetryDelayMs: 300_000
+    token: routeVerified ? token : null, schema, fetchImpl, now: Date.parse(now), maxRetryDelayMs: 300_000
   });
   const store = createWorkOrchestratorStore({ supabaseUrl: env.SUPABASE_URL,
     serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY, fetchImpl });
@@ -196,5 +203,9 @@ export async function publishConfirmedBookings({ watches, env, outputDir, now, f
   const pending = fs.existsSync(directory) ? fs.readdirSync(directory)
     .filter(name => /^[a-f0-9]{64}\.json$/.test(name))
     .filter(name => JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8')).state === 'pending').length : 0;
-  return { ...delivery, pending, tracked };
+  const needsNotice = watches.some(watch => watch.state === 'open' && watch.shouldNotify !== false);
+  return { ...delivery, pending, tracked,
+    ...(!routeVerified && needsNotice ? { alertFailure: 'owner_route_unverified' }
+      : !token && (pending || needsNotice) ? { alertFailure: 'owner_token_unavailable' }
+      : pending ? { alertFailure: 'owner_delivery_pending' } : {}) };
 }

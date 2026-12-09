@@ -91,3 +91,26 @@ test('a cancelled unsent alert is rearmed with the current request when registra
     fs.rmSync(outputDir, { recursive: true, force: true });
   }
 });
+
+test('a blocked Slack destination preserves app follow-up and exposes the undelivered alert', async () => {
+  const { bookingWork, publishConfirmedBookings } = await import('./confirmed-booking-publication.mjs');
+  const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reservation-alert-fallback-'));
+  const now = '2026-12-10T01:00:00Z';
+  const watch = { key: 'case', room: 'chat:1', operationId: 'operation', firstSeen: now,
+    pickup: '2026-12-10T11:00:00+09:00', customer: '테스트', requestId: 'RQ-261210-001',
+    state: 'open', reason: 'pending_request_no_trade', shouldNotify: true };
+  const work = bookingWork(watch, now);
+  const env = { SUPABASE_URL: 'https://example.invalid', SUPABASE_SERVICE_ROLE_KEY: 'test',
+    AI_WORKER_PRICING_OWNER_SLACK_USER_ID: 'UOWNER', SLACK_CARD_MENTION_USER_IDS: 'UOTHER',
+    SLACK_BOT_TOKEN: 'test' };
+  try {
+    const result = await publishConfirmedBookings({ watches: [watch], env, outputDir, now,
+      fetchImpl: async input => {
+        assert.equal(new URL(input).pathname, '/rest/v1/work_items_v2');
+        return { ok: true, json: async () => [{ id: 'existing', ...work }] };
+      } });
+    assert.deepEqual(result, { sent: 0, pending: 0, tracked: 1, alertFailure: 'owner_route_unverified' });
+  } finally {
+    fs.rmSync(outputDir, { recursive: true, force: true });
+  }
+});

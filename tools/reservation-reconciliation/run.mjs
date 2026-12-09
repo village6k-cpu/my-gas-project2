@@ -6,7 +6,7 @@ import {readIngress,captureGaps} from './coverage.mjs';
 import {confirmedAttempts, bookingGasClient, trackConfirmed} from './confirmed-bookings.mjs';
 import {publishConfirmedBookings,readResolvedBookingLink} from './confirmed-booking-publication.mjs';
 const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
-const captureCacheVersion = 9;
+const captureCacheVersion = 10;
 const atomic=(file,data)=>{const temp=file+'.'+process.pid+'.tmp';fs.writeFileSync(temp,JSON.stringify(data),{mode:0o600});fs.renameSync(temp,file);};
 const read=(file,fallback)=>fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):fallback;
 export async function fetchRows(env,schema,table,select,order,fetchImpl=fetch,tradeId){
@@ -75,9 +75,9 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
     });
     // Persist and deliver alerts even if the general review or a canonical read fails.
     atomic(path.join(outputDir, 'confirmed-bookings.json'), { checkedAt: now,
-      cases: confirmedBookings.map(({ key, customer, pickup, dropoff, requestId, state, reason, status,
-        verifiedTradeId, cancelledTradeId, verifiedAt, firstSeen }) => ({ key, customer, pickup, dropoff, requestId,
-        state, reason, status, verifiedTradeId, cancelledTradeId, verifiedAt, firstSeen })) });
+      cases: confirmedBookings.map(({ key, customer, pickup, pickupHint, dropoff, requestId, state, reason, status,
+        knownTradeId, verifiedTradeId, cancelledTradeId, verifiedAt, firstSeen }) => ({ key, customer, pickup, pickupHint, dropoff, requestId,
+        state, reason, status, knownTradeId, verifiedTradeId, cancelledTradeId, verifiedAt, firstSeen })) });
     if (confirmedBookings.length) atomic(stateFile, { ...previous, rawConfirmationStart, confirmedBookings });
     let confirmedPublication = null;
     try {

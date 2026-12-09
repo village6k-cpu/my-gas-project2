@@ -103,12 +103,15 @@ export function confirmedAttempts(job) {
     const period = attempt.desired_period || {};
     const pickup = at(period.start_date, period.start_time);
     const dropoff = at(period.end_date, period.end_time);
-    if (!pickup || !dropoff || !(Date.parse(dropoff) > Date.parse(pickup))) return [];
-    const key = createHash('sha256').update(JSON.stringify([job.room_key, pickup, dropoff])).digest('hex');
+    if (!Number.isFinite(Date.parse(pickup))) return [];
+    const completePeriod = Date.parse(dropoff) > Date.parse(pickup);
+    const key = digest(completePeriod ? [job.room_key, pickup, dropoff] : [job.room_key, operationId, 'incomplete']);
     return [{ key, room: job.room_key, operationId, sourceAt: attempt.at || job.created_at || job.updated_at,
       customer: attempt.customer || job.local_context?.job?.customerName || '고객명 확인 필요',
       phone: phone(attempt.phone), requestId: requestId(attempt.request_id), tradeId: tradeId(attempt.trade_id),
-      plan: attempt.plan || [], planComplete: attempt.planComplete, pickup, dropoff, status: attempt.status,
+      plan: attempt.plan || [], planComplete: attempt.planComplete,
+      pickup: completePeriod ? pickup : null, dropoff: completePeriod ? dropoff : null,
+      ...(completePeriod ? {} : { pickupHint: pickup }), status: attempt.status,
       confirmationKey: attempt.confirmationKey }];
   });
   if (identified.length || inquiry?.is_test_message === true) return identified;
@@ -253,8 +256,10 @@ export async function verifyGas(attempt, app, search) {
 
 function sameConfirmation(observation, attempt, maxDelay) {
   const elapsed = Date.parse(attempt.sourceAt) - Date.parse(observation.sourceAt);
-  return observation.room === attempt.room && Boolean(observation.confirmationKey)
-    && observation.confirmationKey === attempt.confirmationKey && elapsed >= 0 && elapsed <= maxDelay;
+  if (observation.room !== attempt.room || elapsed < 0 || elapsed > maxDelay || !Number.isFinite(elapsed)) return false;
+  if (observation.pickupHint && attempt.pickup && !sameTime(observation.pickupHint, attempt.pickup)) return false;
+  return Boolean(observation.operationId && observation.operationId === attempt.operationId) || Boolean(observation.confirmationKey
+    && observation.confirmationKey === attempt.confirmationKey);
 }
 
 export async function trackConfirmed({
@@ -271,10 +276,14 @@ export async function trackConfirmed({
       const datedKeys = new Set([...watches.values(), ...datedAttempts]
         .filter(candidate => candidate.pickup && sameConfirmation(attempt, candidate, 48 * hour))
         .map(candidate => candidate.periodKey || candidate.key));
-      const sameObservation = [...watches.values()].some(candidate => !candidate.pickup
-        && sameConfirmation(candidate, attempt, hour));
+      const sameObservation = [...watches.values()].find(candidate => !candidate.pickup
+        && sameConfirmation(candidate, attempt, hour)
+        && (!candidate.pickupHint || !attempt.pickupHint || sameTime(candidate.pickupHint, attempt.pickupHint)));
       if (datedKeys.size !== 1 && !sameObservation) {
         watches.set(attempt.key, { ...attempt, firstSeen: now, state: 'open' });
+      } else if (sameObservation && !sameObservation.pickupHint) {
+        sameObservation.pickupHint = attempt.pickupHint;
+        sameObservation.requestId ||= attempt.requestId;
       }
       continue;
     }
@@ -305,9 +314,11 @@ export async function trackConfirmed({
   const currentTime = Date.parse(now);
   const open = [...watches.values()].filter(watch => watch.state === 'open')
     .sort((a, b) => {
-      if (!a.pickup || !b.pickup) return Number(Boolean(a.pickup)) - Number(Boolean(b.pickup));
-      const aPickup = Date.parse(a.pickup);
-      const bPickup = Date.parse(b.pickup);
+      const aPickup = Date.parse(a.pickup || a.pickupHint);
+      const bPickup = Date.parse(b.pickup || b.pickupHint);
+      if (!Number.isFinite(aPickup) || !Number.isFinite(bPickup)) {
+        return Number(Number.isFinite(aPickup)) - Number(Number.isFinite(bPickup));
+      }
       return Number(aPickup < currentTime) - Number(bPickup < currentTime) || aPickup - bPickup;
     });
   for (let offset = 0; offset < open.length; offset += 3) {
@@ -332,6 +343,7 @@ async function checkRegistration(watch, trades, items, search, now, repairProjec
   watch.shouldNotify = true;
   delete watch.locatedTradeId;
   delete watch.locatedPickup;
+  delete watch.knownTradeId;
   try {
     let requests = [];
     if (watch.requestId && (!watch.tradeId || !watch.phone)) {
@@ -385,7 +397,11 @@ async function checkRegistration(watch, trades, items, search, now, repairProjec
       && (!watch.phone || phone(linkedAppTrade.customer_phone) === watch.phone);
     const matching = matchingTrades(watch, trades);
     const knownTrade = matching.length === 1;
-    watch.shouldNotify = !knownTrade && !exactActiveLink;
+    watch.knownTradeId = (knownTrade ? matching[0].trade_id : null) || (exactActiveLink ? linkedAppTrade.trade_id : null);
+    // An upcoming or ongoing rental still needs attention when a trade exists
+    // but its schedule or source has not been verified. Avoid new schedule-only
+    // alerts for historical rentals with a known trade.
+    watch.shouldNotify = !watch.knownTradeId || Date.parse(now) < Date.parse(watch.dropoff);
     if (exactActiveLink && !knownTrade) {
       // A new pickup on the same exact transaction must not sound a missing-trade alarm.
       // Re-read the current schedule separately before sending a correction to an old alert.
@@ -395,6 +411,7 @@ async function checkRegistration(watch, trades, items, search, now, repairProjec
       if (schedule.length && await verifyGas({
         ...watch, pickup: linkedAppTrade.checkout_at, dropoff: linkedAppTrade.return_at, requestId: null
       }, { trade: linkedAppTrade, schedule }, search)) {
+        watch.shouldNotify = false;
         watch.locatedTradeId = linkedAppTrade.trade_id;
         watch.locatedPickup = new Date(Date.parse(linkedAppTrade.checkout_at) + 9 * 3600000)
           .toISOString().slice(0, 19) + '+09:00';
@@ -415,7 +432,7 @@ async function checkRegistration(watch, trades, items, search, now, repairProjec
       const canRepairProjection = Boolean(repairProjection && readAppTrade);
       const canCheckSource = matching.length === 0 || knownTrade && canRepairProjection;
       if (canCheckSource && watch.planComplete !== false && watch.phone.length >= 10 && watch.plan.length
-          && Date.parse(now) < Date.parse(watch.pickup)) {
+          && Date.parse(now) < Date.parse(watch.dropoff)) {
         let id = matching[0]?.trade_id || watch.tradeId;
         if (!id) {
           // The request link can be missing even after contract and schedule writes.
@@ -430,6 +447,7 @@ async function checkRegistration(watch, trades, items, search, now, repairProjec
           ? await readExactGasBooking(watch, id, search) : null;
         if (source) {
           watch.reason = 'app_projection_unverified';
+          watch.knownTradeId = id;
           if (canRepairProjection) {
             try {
               await repairProjection(id, source.map(row => row[0]));
@@ -448,8 +466,7 @@ async function checkRegistration(watch, trades, items, search, now, repairProjec
       Object.assign(watch, { state: 'verified', verifiedTradeId: id, verifiedAt: now, reason: null });
     } else {
       watch.reason = 'gas_trade_or_schedule_unverified';
-      // An app trade found by partial-recovery readback still needs its request
-      // and ledger links checked. Keep any existing owner alert active.
+      // A receipt cannot replace a current authoritative readback.
       if (watch.status !== 'ok') watch.shouldNotify = true;
     }
   } catch {

@@ -70,11 +70,12 @@ test('fenced commits without a receipt are tracked, never replayed', async () =>
   assert.equal(watch.state, 'open');
 });
 
-test('an existing exact trade with a projection discrepancy stays open without a missing-trade alert', async () => {
+test('an upcoming trade with an unverified schedule alerts with its known trade number', async () => {
   const [watch] = await check({ trades: [trade], items: [] });
   assert.equal(watch.state, 'open');
   assert.equal(watch.reason, 'app_schedule_unverified');
-  assert.equal(watch.shouldNotify, false);
+  assert.equal(watch.shouldNotify, true);
+  assert.match(bookingNotice(watch, 'UOWNER', now).text, /거래번호: 261129-001/);
 });
 
 test('a same-job decision may supply contact only for the exact approved plan and period', () => {
@@ -331,4 +332,35 @@ test('a first scan after an outage still alerts on a confirmation captured befor
   assert.equal(watch?.state, 'open');
   assert.equal(watch.shouldNotify, true);
   assert.match(bookingNotice(watch, 'UOWNER', now).text, /반출 시각이 지났습니다/);
+});
+
+test('a read failure still alerts when Heybilli already has a trade number', async () => {
+  const [open] = await check({
+    attempts: [{ ...attempt, status: 'ok' }], trades: [trade], items,
+    search: async () => { throw Error('offline'); }
+  });
+  assert.equal(open.state, 'open');
+  assert.equal(open.shouldNotify, true);
+  assert.equal(open.reason, 'gas_read_unavailable');
+});
+
+test('an exact GAS booking can recover its app projection during an ongoing rental', async () => {
+  const clock = '2026-11-29T13:00:00.000Z';
+  const calls = [];
+  const [watch] = await check({ now: clock, repairProjection: async id => calls.push(id),
+    readAppTrade: async () => ({ trades: [trade], items }) });
+  assert.deepEqual(calls, [trade.trade_id]);
+  assert.equal(watch.verifiedTradeId, trade.trade_id);
+});
+
+test('a known pickup stays on the alert and work card when return time is unavailable', async () => {
+  const captured = structuredClone(job);
+  captured.tool_receipts[0].authorized_registration.desired_period = { ...desired_period, end_time: '' };
+  const observed = confirmedAttempts(captured);
+  assert.equal(observed.length, 1);
+  const [watch] = await check({ attempts: observed, search: async () => assert.fail('incomplete period') });
+  assert.equal(watch.state, 'open');
+  assert.equal(watch.reason, 'confirmed_plan_unavailable');
+  assert.match(bookingNotice(watch, 'UOWNER', now).text, /반출: 2026-11-29 20:00 KST/);
+  assert.equal(bookingWork(watch, now).due_at, '2026-11-29T11:00:00.000Z');
 });
