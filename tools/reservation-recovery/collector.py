@@ -34,6 +34,29 @@ def ensure_owned_page(pages, expected_url, *, create, refresh, wait):
         wait(.1)
     raise RuntimeError('Owned collector did not load')
 
+def read_scope(cdp):
+    result=cdp.call('Runtime.evaluate', {
+        'expression': Path(__file__).with_name('collector-scope.js').read_text(),
+        'awaitPromise': True, 'returnByValue': True,
+    })
+    return result.get('result', {}).get('result', {}).get('value') or {}
+
+def restore_owned_list(cdp, page, exact, *, refresh, wait=time.sleep, probe=read_scope):
+    # The advertised collector URL can outlive its live document. Scope failure
+    # used to return before the supervisor could repair that very condition.
+    current=owned_page(refresh(), exact)
+    if not current or current['id'] != page['id']:
+        return {'ok': False, 'reason': 'collector_ownership_changed'}
+    navigation=cdp.call('Page.navigate', {'url': exact}).get('result', {})
+    if not navigation.get('frameId') or navigation.get('errorText'):
+        return {'ok': False, 'reason': 'collector_navigation_failed'}
+    for _ in range(20):
+        wait(.25)
+        scope=probe(cdp)
+        if scope.get('ok') is True:
+            return scope
+    return {'ok': False, 'reason': 'collector_list_scope_not_restored'}
+
 def load_control(root):
     try:return json.loads((root/'control/reservation-recovery-control.json').read_text())
     except (OSError,ValueError):return {}
@@ -63,8 +86,9 @@ def run(root,port,url,repair=False):
         cdp.call('Runtime.runIfWaitingForDebugger',{})
         value=module.probe_watcher(cdp)
         if not module.watcher_reports_authenticated(value,classification['authenticated']):return {'ok':False,**classification,'authenticated':False,'watcherReady':False,'state':'login_required','collectorOwned':True}
-        scope_result=cdp.call('Runtime.evaluate',{'expression':Path(__file__).with_name('collector-scope.js').read_text(),'awaitPromise':True,'returnByValue':True})
-        scope=scope_result.get('result',{}).get('result',{}).get('value') or {}
+        scope=read_scope(cdp)
+        if repair and scope.get('reason') == 'not_owned_list':
+            scope=restore_owned_list(cdp, page, exact, refresh=lambda:module.load_pages(port))
         if scope.get('ok') is not True:return {'ok':False,**classification,'watcherReady':False,'collectorOwned':True,'scope':scope,'state':'consultation_scope_unknown'}
         value=module.probe_watcher(cdp)
         if not module.watcher_reports_authenticated(value,classification['authenticated']):

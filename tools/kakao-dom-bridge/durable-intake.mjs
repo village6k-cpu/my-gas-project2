@@ -62,6 +62,7 @@ export function createDurableIntake({
   const eventPath = id => path.join(directory, id + '.event.json');
   const handoffPath = id => path.join(directory, id + '.handoff.json');
   const index = new Map();
+  const pendingRecords = new Map();
   const validId = id => {
     if (typeof id !== 'string' || !ID.test(id)) throw failure('durable_intake_invalid_id');
     return id;
@@ -122,6 +123,18 @@ export function createDurableIntake({
       throw failure(error.code || 'durable_intake_write_failed', error);
     }
   }
+  function updateIndex(record, handedOff) {
+    index.set(record.id, { accepted_at: record.accepted_at, handedOff });
+    if (handedOff) pendingRecords.delete(record.id);
+    else pendingRecords.set(record.id, {
+      id: record.id, acceptedAt: record.accepted_at, event: record.event,
+      handedOff: false, proof: null
+    });
+  }
+  function orderedPending() {
+    return [...pendingRecords.values()]
+      .sort((a, b) => a.acceptedAt.localeCompare(b.acceptedAt) || a.id.localeCompare(b.id));
+  }
   // Startup validates the full journal; successful handoffs do not hide damaged source evidence.
   const names = io.readdirSync(directory);
   const ids = new Set(names.map(name => EVENT_FILE.exec(name)?.[1]).filter(Boolean));
@@ -131,13 +144,13 @@ export function createDurableIntake({
   }
   for (const id of ids) {
     const event = readEvent(id), handoff = readHandoff(id);
-    index.set(id, { accepted_at: event.accepted_at, handedOff: Boolean(handoff) });
+    updateIndex(event, Boolean(handoff));
   }
   function read(id) {
     validId(id);
     if (!io.existsSync(eventPath(id))) return null;
     const record = readEvent(id), handoff = readHandoff(id);
-    index.set(id, { accepted_at: record.accepted_at, handedOff: Boolean(handoff) });
+    updateIndex(record, Boolean(handoff));
     return { id, event: clone(record.event), acceptedAt: record.accepted_at,
       handedOff: Boolean(handoff), proof: handoff ? clone(handoff.proof) : null };
   }
@@ -153,16 +166,17 @@ export function createDurableIntake({
       }
       const acceptedAt = now();
       if (typeof acceptedAt !== 'string' || !Number.isFinite(Date.parse(acceptedAt))) throw failure('durable_intake_invalid_clock');
+      const record = { schema: 'village-durable-intake/v1', id,
+        event_sha256: id, accepted_at: acceptedAt, event: JSON.parse(serialized) };
       try {
-        atomicWrite(eventPath(id), { schema: 'village-durable-intake/v1', id,
-          event_sha256: id, accepted_at: acceptedAt, event: JSON.parse(serialized) });
+        atomicWrite(eventPath(id), record);
       } catch (error) {
         // A completed rename followed by fsync failure is unacknowledged, but it
         // must still be visible to in-process replay if the watcher never retries.
         if (io.existsSync(eventPath(id))) read(id);
         throw error;
       }
-      index.set(id, { accepted_at: acceptedAt, handedOff: false });
+      updateIndex(record, false);
       return { id, duplicate: false, handedOff: false };
     },
     mark(id, proof) {
@@ -179,23 +193,25 @@ export function createDurableIntake({
       if (typeof handedOffAt !== 'string' || !Number.isFinite(Date.parse(handedOffAt))) throw failure('durable_intake_invalid_clock');
       atomicWrite(handoffPath(id), { schema: 'village-durable-intake-handoff/v1', id,
         proof_sha256: sha256(serialized), handed_off_at: handedOffAt, proof: JSON.parse(serialized) });
-      index.set(id, { accepted_at: source.acceptedAt, handedOff: true });
+      updateIndex({ id, accepted_at: source.acceptedAt }, true);
       return { id, duplicate: false };
     },
     read,
     pending({ limit = Number.MAX_SAFE_INTEGER } = {}) {
       if (!Number.isSafeInteger(limit) || limit < 1) throw failure('durable_intake_invalid_limit');
-      return [...index.entries()]
-        .filter(([, row]) => !row.handedOff)
-        .sort(([a, x], [b, y]) => x.accepted_at.localeCompare(y.accepted_at) || a.localeCompare(b))
-        .slice(0, limit).map(([id]) => {
+      return orderedPending().slice(0, limit).map(({ id }) => {
           const row = read(id);
           if (!row) throw failure('durable_intake_missing_record');
           return row;
         }).filter(row => !row.handedOff);
     },
+    // Candidate selection and health use the validated in-memory index. Read the
+    // exact durable record again before a replay, dispatch, or handoff.
+    pendingSnapshot() {
+      return structuredClone(orderedPending());
+    },
     status() {
-      const pending = [...index.values()].filter(row => !row.handedOff).length;
+      const pending = pendingRecords.size;
       return { records: index.size, pending, handedOff: index.size - pending };
     }
   };

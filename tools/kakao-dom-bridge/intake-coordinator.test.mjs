@@ -48,3 +48,24 @@ test('another job with the same revision cannot supply a handoff receipt',async 
  assert.equal((await c.submit(job)).blocked,true);
  assert.equal(f.journal.pending()[0].event.kind,'review_required');
 });
+
+test('health and replay do not reread the manual-review backlog', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'recovery-review-index-'));
+  t.after(() => fs.rmSync(directory, { recursive: true }));
+  const writer = createDurableIntake({ directory, reserveBytes: 0 });
+  for (let index = 0; index < 50; index++) {
+    writer.accept({ kind: 'review_required', reason: 'uncertain', job: { ...job, jobId: 'review-' + index } });
+  }
+  let reads = 0;
+  const journal = createDurableIntake({
+    directory, reserveBytes: 0,
+    storage: { readFileSync(...args) { reads++; return fs.readFileSync(...args); } }
+  });
+  reads = 0;
+  const coordinator = createIntakeCoordinator({ journal, gateway: { get: async () => null },
+    dispatch: () => assert.fail('manual review cannot dispatch') });
+  assert.equal(coordinator.status().reviewRequiredCount, 50);
+  assert.equal(reads, 0, 'health must not block the event loop with journal reads');
+  assert.equal((await coordinator.replay()).reviewRequiredCount, 50);
+  assert.equal(reads, 20, 'replay revalidates only the review records in this batch');
+});

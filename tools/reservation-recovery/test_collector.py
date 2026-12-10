@@ -17,6 +17,19 @@ class CollectorTests(unittest.TestCase):
   with self.assertRaises(ValueError):m.ensure_owned_page([{'id':'business'}],m.list_url(URL),create=lambda _:{'targetId':'business'},refresh=lambda:[],wait=lambda _:None)
  def test_ambiguous_owned_tabs_not_guessed(self):
   with self.assertRaises(ValueError):m.owned_page([{'type':'page','url':m.list_url(URL)}]*2,m.list_url(URL))
+ def test_repair_navigates_only_exact_owned_target_and_rechecks_scope(self):
+  exact=m.list_url(URL);owned={'id':'ours','type':'page','url':exact}
+  calls=[]
+  class Socket:
+   def call(self,method,params):
+    calls.append((method,params));return {'result':{'frameId':'main'}}
+  scopes=iter([{'ok':False,'reason':'not_owned_list'},{'ok':True,'scope':'all'}])
+  result=m.restore_owned_list(Socket(),owned,exact,refresh=lambda:[owned],wait=lambda _:None,probe=lambda _:next(scopes))
+  self.assertEqual(result,{'ok':True,'scope':'all'})
+  self.assertEqual(calls,[('Page.navigate',{'url':exact})])
+ def test_repair_does_not_navigate_after_ownership_changes(self):
+  exact=m.list_url(URL);owned={'id':'ours','type':'page','url':exact}
+  self.assertEqual(m.restore_owned_list(None,owned,exact,refresh=lambda:[{**owned,'id':'other'}]),{'ok':False,'reason':'collector_ownership_changed'})
  def test_other_hosts_and_non_list_routes_rejected(self):
   for url in ['https://evil.example/space/1/chats',URL+'/123']:
    with self.assertRaises(ValueError):m.list_url(url)

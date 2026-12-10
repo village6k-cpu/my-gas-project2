@@ -23,7 +23,7 @@ export function createIntakeCoordinator({journal,gateway,dispatch,schedule,now=D
   if(!previous||job.roomRevision>=previous.revision)roomPending.set(job.roomKey,{id:row.id,revision:job.roomRevision});
   return row.id;
  }
- function seed(rows){if(seeded)return;for(const row of rows||journal.pending())if(row.event.kind==='job')remember(row);seeded=true;}
+ function seed(rows){if(seeded)return;for(const row of rows||journal.pendingSnapshot())if(row.event.kind==='job')remember(row);seeded=true;}
  function pendingRoomObservation(roomKey){
   seed();const entry=roomPending.get(roomKey),row=entry&&journal.read(entry.id);
   if(!row||row.handedOff)return null;
@@ -82,7 +82,7 @@ export function createIntakeCoordinator({journal,gateway,dispatch,schedule,now=D
  }
  async function replayOnce(limit){
   let replayed=0,reconciled=0;
-  const pending=journal.pending();
+  const pending=journal.pendingSnapshot();
   seed(pending);
   // Existing duplicate observations are receipt-linked, never deleted. Yield
   // between small batches so the receiver can keep acknowledging live requests.
@@ -103,7 +103,9 @@ export function createIntakeCoordinator({journal,gateway,dispatch,schedule,now=D
   const reviewBatch=Array.from({length:Math.min(20,reviews.length)},(_,i)=>reviews[(reviewCursor+i)%reviews.length]);
   reviewCursor=reviews.length?(reviewCursor+reviewBatch.length)%reviews.length:0;
   for(const row of reviewBatch){
-   const clean=row.event.job,existing=await gateway.get(clean.jobId);
+   const source=journal.read(row.id);
+   if(!source||source.handedOff)continue;
+   const clean=source.event.job,existing=await gateway.get(clean.jobId);
    if(existing?.job_id===clean.jobId&&existing.room_key===clean.roomKey&&sameSource?.(existing.local_context?.job,clean)){
     journal.mark(row.id,{durable:true,destination:'gateway',job_id:clean.jobId});reconciled++;
    }
@@ -148,11 +150,12 @@ export function createIntakeCoordinator({journal,gateway,dispatch,schedule,now=D
   // Starting a new raw backfill capture before pending jobs can occupy the sole
   // slot on every sweep. Drain admitted jobs first, then reserve raw-event slots.
   for(const row of events.slice(0,Math.max(1,Math.ceil(limit/2)))){
-   if(!journal.read(row.id).handedOff){schedule({...row.event.event,intakeIds:[row.id]});replayed++;}
+   const source=journal.read(row.id);
+   if(source&&!source.handedOff){schedule({...source.event.event,intakeIds:[row.id]});replayed++;}
   }
   return {replayed,reconciled,...status()};
  }
  function replay(limit=3){if(replaying)return replaying;replaying=replayOnce(limit).finally(()=>{replaying=null;});return replaying;}
- function status(){const pending=journal.pending(),reviews=pending.filter(r=>r.event.kind==='review_required');return {...journal.status(),activeDispatches,actionablePending:pending.length-reviews.length,reviewRequiredCount:reviews.length,oldestPendingAt:pending[0]?.acceptedAt||null,reviewRequired:reviews.slice(0,20).map(r=>({record_id:r.id,job_id:r.event.job?.jobId,room_key:r.event.job?.roomKey,customer_name:r.event.job?.customerName||'',reason:r.event.reason}))};}
+ function status(){const pending=journal.pendingSnapshot(),reviews=pending.filter(r=>r.event.kind==='review_required');return {...journal.status(),activeDispatches,actionablePending:pending.length-reviews.length,reviewRequiredCount:reviews.length,oldestPendingAt:pending[0]?.acceptedAt||null,reviewRequired:reviews.slice(0,20).map(r=>({record_id:r.id,job_id:r.event.job?.jobId,room_key:r.event.job?.roomKey,customer_name:r.event.job?.customerName||'',reason:r.event.reason}))};}
  return {accept:eventRecord,submit,replay,status,pendingRoomObservation};
 }
