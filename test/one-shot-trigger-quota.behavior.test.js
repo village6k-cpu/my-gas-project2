@@ -336,3 +336,27 @@ test('one-shot 핸들러 목록에 반복 트리거가 섞이지 않았다', () 
       `반복 트리거 ${recurring}가 one-shot 정리 대상에 들어가면 시스템 복구 경로가 지워진다`);
   }
 });
+
+test('계약서 트리거 표식 정리까지 잠금 실패해도 이미 저장한 거래 응답을 유지한다', () => {
+  const code = read('Code.js');
+  const logs = [];
+  let attempts = 0;
+  const editMarker = 'contractEditTS_261203-001';
+  const markers = new Map([[editMarker, '123']]);
+  const ctx = vm.createContext({
+    CONTRACT_REGEN_TRIGGER_PROP_: 'contractRegenTriggerScheduledAt_v1',
+    CONTRACT_REGEN_TRIGGER_STALE_MS_: 600000,
+    villageScriptProperties_: () => ({
+      getProperty: (key) => markers.get(key),
+      deleteProperty() { attempts++; throw new Error('표식 정리 잠금 시간초과'); },
+    }),
+    replaceOneShotTrigger_() { throw new Error('트리거 예약 실패'); },
+    Logger: { log: (message) => logs.push(message) },
+  });
+  vm.runInContext(section(code, 'function ensureContractRegenTrigger_', '\nfunction scheduleContractRegen('), ctx);
+
+  assert.doesNotThrow(() => ctx.ensureContractRegenTrigger_());
+  assert.equal(attempts, 1);
+  assert.equal(markers.get(editMarker), '123');
+  assert.match(logs[0], /트리거 예약 실패/);
+});

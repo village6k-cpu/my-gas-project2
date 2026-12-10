@@ -1500,7 +1500,9 @@ function ensureContractRegenTrigger_() {
   } catch (triggerErr) {
     // 원장 커밋은 이미 끝났다. 트리거 quota/API 오류가 성공 응답을 뒤집지 않게 하고,
     // 매분 rescueDashboardAsyncWorkerTriggers_가 다시 깨운다.
-    props.deleteProperty(CONTRACT_REGEN_TRIGGER_PROP_);
+    try { props.deleteProperty(CONTRACT_REGEN_TRIGGER_PROP_); } catch (markerCleanupErr) {
+      // 표식 잠금이 경합해도 원장 저장 응답을 유지한다. 오래된 표식은 rescue가 갱신한다.
+    }
     Logger.log('계약서 재생성 트리거 예약 실패(큐 보존): ' +
       (triggerErr && triggerErr.message ? triggerErr.message : String(triggerErr)));
   }
