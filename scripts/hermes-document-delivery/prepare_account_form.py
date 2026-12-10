@@ -55,7 +55,13 @@ def find_placement(page):
         raise FormError("unsupported_or_already_signed_form")
     if re.search(r"\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일", extracted):
         raise FormError("unsupported_or_already_signed_form")
-    if not re.search(r"교내제출부서/연락처:[^\d:]+\d{2,3}-\d{3,4}-\d{4}", text):
+    department_labels = page.search_for("교내 제출부서/연락처")
+    if len(department_labels) != 1:
+        raise FormError("unsupported_form_layout")
+    label = department_labels[0]
+    value_box = pymupdf.Rect(label.x1, label.y0 - 2, page.rect.x1, label.y1 + 2)
+    value = "".join(page.get_textbox(value_box).split()).lstrip(":")
+    if not re.fullmatch(r"[^\d:]+\d{2,3}-\d{3,4}-\d{4}", value):
         raise FormError("missing_school_department_or_phone")
     date, seal = dates[0], seals[0]
     if not 0 < date.y0 < seal.y0 < page.rect.height - 24 or page.rotation:

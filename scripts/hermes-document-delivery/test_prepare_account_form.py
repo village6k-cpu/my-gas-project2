@@ -31,13 +31,15 @@ class AccountFormTest(unittest.TestCase):
             page = pdf.new_page()
             lines = [
                 institution,
-                "교내 제출부서/연락처 : " + department,
+                "교내 제출부서/연락처 :",
                 "년 월 일",
                 "상호 빌(BILL.) (인)",
                 "신청인감은 세금계산서(영수증)의 인감과 동일하여야 합니다.",
             ]
             for index, line in enumerate(lines):
                 page.insert_text((60, 120 + index * 45), line, fontname="korea", fontsize=11)
+            # The filled field can be a later PDF layer while sharing the label's row.
+            page.insert_text((220, 165), department, fontname="korea", fontsize=11)
             if stamp:
                 rect = page.search_for("(인)")[0]
                 page.insert_image(rect + (-3, -3, 3, 3), stream=self.seal.read_bytes())
