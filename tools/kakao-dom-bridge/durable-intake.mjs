@@ -42,7 +42,7 @@ function payloadText(value) {
  */
 export function createDurableIntake({
   directory, storage = {}, reserveBytes = RESERVE_BYTES, maxRecordBytes = 4 * 1024 * 1024,
-  now = () => new Date().toISOString()
+  now = () => new Date().toISOString(), deferCompletedValidation = false, runCompletedAudit = false
 } = {}) {
   if (!directory || !path.isAbsolute(directory)) throw failure('durable_intake_absolute_directory_required');
   if (!Number.isSafeInteger(reserveBytes) || reserveBytes < 0
@@ -135,16 +135,57 @@ export function createDurableIntake({
     return [...pendingRecords.values()]
       .sort((a, b) => a.acceptedAt.localeCompare(b.acceptedAt) || a.id.localeCompare(b.id));
   }
-  // Startup validates the full journal; successful handoffs do not hide damaged source evidence.
+  // Validate pending input before accepting traffic. A matching filename only
+  // defers the read of completed history; read(), mark(), and accept() still
+  // validate the actual event and receipt before using them.
+  const deferredCompletedIds = [];
+  let auditedCompleted = 0;
+  let archiveError = null;
   const names = io.readdirSync(directory);
   const ids = new Set(names.map(name => EVENT_FILE.exec(name)?.[1]).filter(Boolean));
+  const handoffIds = new Set();
   for (const name of names) {
     const id = HANDOFF_FILE.exec(name)?.[1];
-    if (id && !ids.has(id)) throw failure('durable_intake_orphan_handoff');
+    if (!id) continue;
+    if (!ids.has(id)) throw failure('durable_intake_orphan_handoff');
+    handoffIds.add(id);
   }
   for (const id of ids) {
-    const event = readEvent(id), handoff = readHandoff(id);
-    updateIndex(event, Boolean(handoff));
+    if (deferCompletedValidation && handoffIds.has(id)) {
+      index.set(id, { handedOff: true });
+      deferredCompletedIds.push(id);
+    } else {
+      const event = readEvent(id), handoff = readHandoff(id);
+      updateIndex(event, Boolean(handoff));
+    }
+  }
+  function completedAuditStatus() {
+    return { remaining: deferredCompletedIds.length - auditedCompleted, checked: auditedCompleted, error: archiveError };
+  }
+  function validateCompletedBatch(limit = 32) {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw failure('durable_intake_invalid_limit');
+    if (archiveError) return completedAuditStatus();
+    const end = Math.min(deferredCompletedIds.length, auditedCompleted + limit);
+    const first = auditedCompleted, start = performance.now();
+    for (; auditedCompleted < end; auditedCompleted++) {
+      if (auditedCompleted > first && performance.now() - start >= 25) break;
+      const id = deferredCompletedIds[auditedCompleted];
+      try {
+        readEvent(id);
+        if (!readHandoff(id)) throw failure('durable_intake_missing_handoff');
+      } catch (error) {
+        archiveError = { code: error.code || 'durable_intake_archive_verification_failed', id };
+        break;
+      }
+    }
+    return completedAuditStatus();
+  }
+  function auditCompletedInBackground() {
+    const audit = validateCompletedBatch(128);
+    if (audit.remaining && !audit.error) setTimeout(auditCompletedInBackground, 100).unref();
+  }
+  if (runCompletedAudit && deferredCompletedIds.length) {
+    setTimeout(auditCompletedInBackground, 1000).unref();
   }
   function read(id) {
     validId(id);
@@ -197,6 +238,8 @@ export function createDurableIntake({
       return { id, duplicate: false };
     },
     read,
+    validateCompletedBatch,
+    completedAuditStatus,
     pending({ limit = Number.MAX_SAFE_INTEGER } = {}) {
       if (!Number.isSafeInteger(limit) || limit < 1) throw failure('durable_intake_invalid_limit');
       return orderedPending().slice(0, limit).map(({ id }) => {
@@ -212,7 +255,9 @@ export function createDurableIntake({
     },
     status() {
       const pending = pendingRecords.size;
-      return { records: index.size, pending, handedOff: index.size - pending };
+      return { records: index.size, pending, handedOff: index.size - pending,
+        ...(deferCompletedValidation ? { completedAudit: completedAuditStatus() } : {}),
+        ...(archiveError ? { error: archiveError.code } : {}) };
     }
   };
 }

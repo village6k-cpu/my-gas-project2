@@ -11,7 +11,11 @@ def patch(source):
 function getDurableIntakeCoordinator() {
   if (process.env.KAKAO_DOM_BRIDGE_NO_LISTEN === '1' || !gatewayChannel) return null;
   if (!durableIntakeCoordinator) durableIntakeCoordinator=createIntakeCoordinator({
-    journal:createDurableIntake({directory:path.join(CONFIG.queueDir,'durable-intake')}),
+    journal:createDurableIntake({
+      directory:path.join(CONFIG.queueDir,'durable-intake'),
+      deferCompletedValidation:true,
+      runCompletedAudit:true
+    }),
     gateway:gatewayChannel,
     dispatch:(job,context)=>dispatchAiJob(job,context),
     schedule:scheduleDebouncedJob

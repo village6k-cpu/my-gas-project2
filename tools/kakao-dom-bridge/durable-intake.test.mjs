@@ -289,3 +289,38 @@ test('unexpected loss of a pending committed file fails visibly instead of treat
     assert.throws(() => intake.pending(), { code: 'durable_intake_missing_record' });
   } finally { f.close(); }
 });
+
+test('deferred startup reads pending work and separately validates completed originals', () => {
+  const f = fixture();
+  try {
+    const writer = f.open();
+    const completed = writer.accept(example());
+    writer.mark(completed.id, {durable:true, destination:'gateway', job_id:'completed'});
+    const live = writer.accept({...example(), marker:'pending'});
+    let reads = 0;
+    const intake = f.open({deferCompletedValidation:true, storage:{
+      readFileSync(...args) { reads++; return fs.readFileSync(...args); },
+    }});
+    assert.equal(reads, 1);
+    assert.deepEqual(intake.pendingSnapshot().map(row=>row.id), [live.id]);
+    assert.deepEqual(intake.completedAuditStatus(), {remaining:1, checked:0, error:null});
+    assert.deepEqual(intake.validateCompletedBatch(1), {remaining:0, checked:1, error:null});
+    assert.equal(reads, 3);
+  } finally { f.close(); }
+});
+
+test('deferred completed history never makes corrupt evidence replayable or accepted', () => {
+  const f = fixture();
+  try {
+    const writer = f.open(), payload = example();
+    const record = writer.accept(payload);
+    writer.mark(record.id, {durable:true, destination:'gateway', job_id:'completed'});
+    fs.writeFileSync(path.join(f.directory, record.id+'.handoff.json'), '{}');
+    const intake = f.open({deferCompletedValidation:true});
+    assert.deepEqual(intake.pending(), []);
+    assert.throws(() => intake.accept(payload), {code:'durable_intake_corrupt_handoff'});
+    const audit = intake.validateCompletedBatch(1);
+    assert.equal(audit.remaining, 1);
+    assert.equal(audit.error.code, 'durable_intake_corrupt_handoff');
+  } finally { f.close(); }
+});
