@@ -51,6 +51,10 @@ class VillageWorkflowTest(unittest.TestCase):
         pending = record("reservation_write", {"status": "queued"})
         self.assertIn("정본", nudge(pending, response="예약 등록 완료했습니다."))
         self.assertIsNone(nudge(pending, response="예약 요청이 접수되어 진행 중입니다."))
+        correction = workflow.correct_unverified_completion(
+            messages=[{"role": "user"}, pending], response="예약 등록 완료했습니다."
+        )
+        self.assertIn("아직 확인되지 않았습니다", correction)
         readback = record("reservation_read", {"authoritative_sheet_result": {"reservation": "synthetic"}})
         self.assertIsNone(nudge(pending, readback, response="예약 등록 완료했습니다."))
 

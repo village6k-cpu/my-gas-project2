@@ -8,15 +8,24 @@ def patch_loop(source):
         raise ValueError("Hermes conversation loop changed; verify the finalization seam")
     rule = """                # Village's Slack runner keeps recoverable operational work in this turn.
                 # Neither candidate nor nudge is persisted or delivered as a final reply.
-                if getattr(agent, "platform", "") == "slack" and agent.iteration_budget.remaining > 0:
+                if getattr(agent, "platform", "") == "slack":
                     try:
-                        from agent.village_workflow import build_nudge
+                        from agent.village_workflow import build_nudge, correct_unverified_completion
 
-                        village_nudge = build_nudge(
-                            messages=messages,
-                            response=final_response,
-                            attempts=village_workflow_attempts,
-                        )
+                        village_nudge = None
+                        if api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0:
+                            village_nudge = build_nudge(
+                                messages=messages,
+                                response=final_response,
+                                attempts=village_workflow_attempts,
+                            )
+                        if not village_nudge:
+                            village_correction = correct_unverified_completion(
+                                messages=messages, response=final_response,
+                            )
+                            if village_correction:
+                                final_response = village_correction
+                                final_msg["content"] = village_correction
                     except Exception:
                         logger.debug("Village workflow stop check failed", exc_info=True)
                         village_nudge = None

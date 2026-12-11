@@ -124,16 +124,26 @@ def current_results(messages):
             yield message.get("name") or names.get(message.get("tool_call_id")), message.get("content")
 
 
+def latest_status(messages):
+    for tool, content in current_results(messages):
+        state = classify_result(tool, content)
+        if state:
+            return state
+    return None
+
+
+def completion_claim(response):
+    return bool(COMPLETE_REPLY.search(response) and not PENDING_REPLY.search(response))
+
+
 def build_nudge(*, messages, response, attempts):
     if attempts >= 2 or not isinstance(response, str):
         return None
-    results = list(current_results(messages))
-    states = [(tool, classify_result(tool, content)) for tool, content in results]
-    state = next((state for _, state in states if state), None)
+    state = latest_status(messages)
     if state in (None, "approval", "verified"):
         return None
     if state == "readback":
-        if not COMPLETE_REPLY.search(response) or PENDING_REPLY.search(response):
+        if not completion_claim(response):
             return None
     elif not BLOCKED_REPLY.search(response):
         return None
@@ -143,6 +153,12 @@ def build_nudge(*, messages, response, attempts):
         "확인할 수 있는 다음 읽기 작업을 이어가고, 확인 경로를 소진했다면 "
         "확인된 사실과 남은 한 가지를 정확히 보고하세요."
     )
+
+
+def correct_unverified_completion(*, messages, response):
+    if isinstance(response, str) and completion_claim(response) and latest_status(messages) == "readback":
+        return "요청 처리 결과가 아직 확인되지 않았습니다. 실제 반영 여부는 원래 작업 기록에서 확인이 필요합니다."
+    return None
 
 
 def annotate_result(tool_name, result, **_kwargs):
