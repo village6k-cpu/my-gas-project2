@@ -1,0 +1,6 @@
+name: village-files
+version: 1.0.0
+description: "Find and verify original business files in configured synchronized folders."
+author: Village
+provides_tools:
+  - village_files
