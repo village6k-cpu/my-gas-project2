@@ -201,6 +201,7 @@ REGISTERED_CHANGE_SCHEMA = {
                     "request_id": {"type": "string", "pattern": r"^RQ-\d{6}-\d{3}$"},
                     "source_evidence": {
                         "type": "object", "required": ["customer_request", "staff_confirmation", "conversation_revision"],
+                        "description": "Use the exact customer request, staff confirmation and current revision. Snapshot hash and message ID fields belong to the pending reservation commit tool.",
                         "properties": {
                             "customer_request": {"type": "string", "minLength": 1},
                             "staff_confirmation": {"type": "string", "minLength": 1},

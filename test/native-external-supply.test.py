@@ -17,6 +17,25 @@ class Tests(unittest.TestCase):
   schema=next(ast.literal_eval(n.value) for n in ast.parse((source/'__init__.py').read_text(encoding='utf-8')).body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='REGISTERED_CHANGE_SCHEMA' for t in n.targets))
   import jsonschema
   jsonschema.validate({'mutation':m},schema['parameters'])
+  evidence = schema["parameters"]["properties"]["mutation"]["properties"]["source_evidence"]
+  self.assertEqual(evidence["required"], list(module.REGISTERED_CHANGE_EVIDENCE_FIELDS))
+ def test_pending_commit_evidence_returns_actionable_no_write_error(self):
+  from unittest.mock import Mock, patch
+
+  bad = copy.deepcopy(m)
+  bad["source_evidence"].update(conversation_evidence_hash="a" * 64,
+                                customer_message_ids=["dom-7"], staff_message_ids=["dom-8"])
+  bridge = Mock()
+  fence = ctx.ACTIVE_TURN_FENCE.set(types.SimpleNamespace(closed=False, room_revision=3))
+  try:
+   with patch.object(module, "tool_error", lambda message, **details: {"error": message, **details}):
+    result = module.handle_registered_reservation_change({"mutation": bad}, bridge_client=bridge)
+  finally:
+   ctx.ACTIVE_TURN_FENCE.reset(fence)
+  self.assertEqual(result["error_code"], "invalid_registered_change_evidence_fields")
+  self.assertIs(result["write_attempted"], False)
+  self.assertEqual(result["expected_fields"], list(m["source_evidence"]))
+  bridge.registered_reservation_change.assert_not_called()
  def test_invalid_quantity_scope_and_supplier_are_rejected(self):
   for field,value in [('quantity',3),('quantity',0),('quantity',True),('supplier','샵|다른샵')]:
    bad=copy.deepcopy(m);bad['external_supply'][field]=value

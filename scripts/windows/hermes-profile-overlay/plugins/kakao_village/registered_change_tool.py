@@ -14,6 +14,11 @@ from .turn_context import ACTIVE_TURN_FENCE
 
 REGISTERED_CHANGE_REQUEST_SCHEMA_TAG = "village-registered-reservation-change-request/v1"
 REGISTERED_CHANGE_RECEIPT_SCHEMA_TAG = "village-registered-reservation-change-receipt/v1"
+REGISTERED_CHANGE_EVIDENCE_FIELDS = ("customer_request", "staff_confirmation", "conversation_revision")
+
+
+class RegisteredChangeEvidenceError(ValueError):
+    """The write was rejected locally before a bridge operation was reserved."""
 
 _TRADE_ID = re.compile(r"^\d{6}-\d{3}$")
 _SCHEDULE_ID = re.compile(r"^(\d{6}-\d{3})-\d{2,}$")
@@ -206,9 +211,12 @@ def _validate_mutation(value: Any, room_revision: int) -> dict[str, Any]:
         request_id = _non_blank(request_id, "mutation.request_id")
         if _REQUEST_ID.fullmatch(request_id) is None:
             raise ValueError("mutation.request_id must use RQ-YYMMDD-NNN format")
-    evidence = _exact_object(mutation["source_evidence"], {
-        "customer_request", "staff_confirmation", "conversation_revision",
-    }, "mutation.source_evidence")
+    try:
+        evidence = _exact_object(
+            mutation["source_evidence"], set(REGISTERED_CHANGE_EVIDENCE_FIELDS), "mutation.source_evidence"
+        )
+    except ValueError as error:
+        raise RegisteredChangeEvidenceError(str(error)) from error
     _non_blank(evidence["customer_request"], "mutation.source_evidence.customer_request")
     _non_blank(evidence["staff_confirmation"], "mutation.source_evidence.staff_confirmation")
     if _positive_int(evidence["conversation_revision"], "mutation.source_evidence.conversation_revision") != room_revision:
@@ -309,6 +317,19 @@ def handle_registered_reservation_change(args: dict, **kwargs: Any) -> str:
             "room_revision": room_revision,
             "lease_id": _non_blank(getattr(fence, "lease_id", None), "lease_id"),
         }
+    except RegisteredChangeEvidenceError as error:
+        return tool_error(
+            str(error),
+            error_code="invalid_registered_change_evidence_fields",
+            write_attempted=False,
+            expected_fields=list(REGISTERED_CHANGE_EVIDENCE_FIELDS),
+            recovery=(
+                "For registered changes, use only these fields. Keep the exact customer and staff "
+                "quotes and current conversation revision. Snapshot hash and message IDs belong "
+                "to the pending reservation commit tool. Retry the registered change in this turn "
+                "only if this same approved change and current reservation still match."
+            ),
+        )
     except ValueError as error:
         return tool_error(str(error))
 
