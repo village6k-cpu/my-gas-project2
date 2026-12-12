@@ -1,8 +1,10 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('./helpers/gas-storage-vm'),path=require('node:path');
 const source=fs.readFileSync(path.join(__dirname,'..','supabaseSync.js'),'utf8');
+const availability=fs.readFileSync(path.join(__dirname,'..','checkAvailability.js'),'utf8');
+const pricePolicy=availability.slice(availability.indexOf('function hasPendingSchedulePrice_'),availability.indexOf('function buildDashboardEquipmentMeta_'));
 const start=source.indexOf('function buildSupabaseTrades_'),end=source.indexOf('\n/** payload 키 구성이 같은 행끼리 묶어 upsert');
-function fixture({fresh={tradeRowFound:true,actualAmount:182160,contractUrl:'new-contract',contractRegenPending:false,paymentMethod:'must-not-copy'},missingDetail=false,readThrows=false}={}){
- const calls=[];const rows=[['target-01','target','','camera',1,'2026-10-23','19:00','2026-10-25','22:00','予約','',10000]];
+function fixture({fresh={tradeRowFound:true,actualAmount:182160,contractUrl:'new-contract',contractRegenPending:false,paymentMethod:'must-not-copy'},missingDetail=false,readThrows=false,priceNote='',unitPrice=10000}={}){
+ const calls=[];const rows=[['target-01','target','','camera',1,'2026-10-23','19:00','2026-10-25','22:00','예약',priceNote,unitPrice]];
  const sheet={getLastRow:()=>2,getRange:()=>({getValues:()=>rows,getDisplayValues:()=>rows})};
  const c={Date,JSON,Math,Object,String,Number,Array,Utilities:{formatDate:()=> '2026-10-23'},parseDT:()=>null,
   PropertiesService:{getScriptProperties:()=>({getProperties:()=>({})})},
@@ -10,8 +12,31 @@ function fixture({fresh={tradeRowFound:true,actualAmount:182160,contractUrl:'new
   getTimelineData:()=>({groups:[],items:[{tid:'target',s:Date.parse('2026-10-23T10:00Z'),e:Date.parse('2026-10-25T13:00Z')}]}),
   getDashboardData:()=>({checkout:missingDetail?[]:[{tradeId:'target',name:'target',contractUrl:'stale-contract',actualAmount:134640,contractRegenPending:true,paymentMethod:'preserve-card',equipments:[]}],checkin:[]}),
   getTradeExtrasForIds_:(ids,props,options)=>{calls.push({ids,options});if(readThrows)throw Error('ledger unavailable');return {target:fresh};}
- };vm.createContext(c);vm.runInContext(source.slice(start,end),c);return{out:c.buildSupabaseTrades_(['target']),calls};
+ };vm.createContext(c);vm.runInContext(pricePolicy+'\n'+source.slice(start,end),c);return{out:c.buildSupabaseTrades_(['target']),calls};
 }
+test('an unresolved schedule price holds the old contract in the app even without a regeneration queue',()=>{
+ const options={priceNote:'[단가확인필요]',missingDetail:true};
+ const pending=fixture({...options,unitPrice:''}).out.trades[0];
+ const resolved=fixture({...options,unitPrice:0}).out.trades[0];
+ assert.equal(pending.contract_regen_pending,true);
+ assert.equal(pending.amount,182160);
+ assert.equal(resolved.contract_regen_pending,false);
+});
+test('live dispatch guard refuses stale amounts until the exact row is priced',()=>{
+ let price='';
+ let queued=false;
+ const c={PropertiesService:{getScriptProperties:()=>({getProperty:key=>queued&&key==='contractEditTS_target'?'1':null})},
+  SpreadsheetApp:{getActiveSpreadsheet:()=>({getSheetByName:()=>({
+   getRange:()=>({getValues:()=>[['row','target','','wagon',1,'','','','','예약','[단가확인필요]',price]]})
+  })})},
+  getDashboardRowsByTradeId_:()=>({target:[2]})};
+ vm.createContext(c);vm.runInContext(pricePolicy,c);
+ assert.equal(c.tradeFinancialHold_('target').code,'CONTRACT_PRICING_PENDING');
+ price=0;
+ assert.equal(c.tradeFinancialHold_('target'),null);
+ queued=true;
+ assert.equal(c.tradeFinancialHold_('target').code,'CONTRACT_REGEN_PENDING');
+});
 test('stale dashboard cannot restore an older amount, document, or pending state',()=>{
  const {out,calls}=fixture(),row=out.trades[0];
  assert.equal(row.amount,182160);assert.equal(row.contract_url,'new-contract');assert.equal(row.contract_regen_pending,false);

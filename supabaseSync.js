@@ -1435,7 +1435,7 @@ function buildSupabaseTrades_(tids) {
   }
   function applyFinancialAuthority_(row, financial) {
     row.contract_url = financial.contractUrl || null;
-    row.contract_regen_pending = !!financial.contractRegenPending;
+    row.contract_regen_pending = !!financial.contractRegenPending || !!pendingSchedulePrices[row.trade_id];
     if (typeof financial.actualAmount === 'number') row.amount = financial.actualAmount;
   }
   var deferredTradeIds = [];
@@ -1472,13 +1472,15 @@ function buildSupabaseTrades_(tids) {
   // (2026-08-10 실제 사고: 당일 신규 등록 8건 중 4건). 정본에서 읽으면 캐시 신선도와
   // 등록-flush 타이밍이 결과에 영향을 주지 못한다.
   var sheetItems = {}; // tid -> [{scheduleId, name, qty, setName, isHeader}]
+  var pendingSchedulePrices = {};
   try {
     var sSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('스케줄상세');
     if (sSheet && sSheet.getLastRow() >= 2) {
-      var sRows = sSheet.getRange(2, 1, sSheet.getLastRow() - 1, 11).getValues();
+      var sRows = sSheet.getRange(2, 1, sSheet.getLastRow() - 1, 12).getValues();
       for (var si = 0; si < sRows.length; si++) {
         var sTid = String(sRows[si][1] || '').trim();
         if (!want[sTid]) continue;
+        if (sRows[si][9] !== '취소' && hasPendingSchedulePrice_(sRows[si])) pendingSchedulePrices[sTid] = true;
         var sSet = String(sRows[si][2] || '').trim();
         var sName = String(sRows[si][3] || '').trim();
         if (!sName) continue;

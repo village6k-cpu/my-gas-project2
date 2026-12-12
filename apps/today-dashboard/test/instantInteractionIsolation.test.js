@@ -63,10 +63,10 @@ test("위험한 외부 부작용만 해당 버튼 단위 진행 상태를 유지
   const store = read("lib/data/store.ts");
   assert.match(controls, /issuing[\s\S]*disabled=\{issuing\}/,
     "실제 증빙 발행은 중복 요청 방지를 위해 발행 버튼만 막아야 한다");
-  assert.match(controls, /sendingStatement[\s\S]*disabled=\{sendingStatement\}/,
-    "명세서 발송은 발송 버튼만 막아야 한다");
-  assert.match(controls, /sendingPayAppLink[\s\S]*disabled=\{sendingPayAppLink\}/,
-    "결제링크 발송은 발송 버튼만 막아야 한다");
+  assert.match(controls, /disabled=\{sendingStatement \|\| contractAmountPending\}/,
+    "명세서 발송은 실행 중이거나 계약 금액이 미확정일 때만 막아야 한다");
+  assert.match(controls, /disabled=\{sendingPayAppLink \|\| contractAmountPending\}/,
+    "결제링크 발송은 실행 중이거나 계약 금액이 미확정일 때만 막아야 한다");
   assert.match(store, /export function isTradeDestructiveActionBlocked[\s\S]*hasTradePending\(tradeId\)/,
     "완전삭제용 가드는 내부 미확정 원장 쓰기를 확인해야 한다");
   assert.equal(

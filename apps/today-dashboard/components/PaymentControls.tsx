@@ -151,6 +151,7 @@ export function PaymentControls({ trade }: { trade: Trade }) {
   const [sendingStatement, setSendingStatement] = useState(false);
   const options = usePaymentControlOptions();
   const isTax = trade.proofType === "세금계산서";
+  const contractAmountPending = !!trade.contractRegenPending;
   // 백그라운드 갱신 표식이 오래 남아도 기존 계약서는 즉시 열 수 있어야 한다.
   // 수동 재생성은 로컬 요청이 실제 진행 중일 때만 막아 stale pending을 복구할 수 있게 한다.
   const canOpenContract = !!trade.contractUrl;
@@ -179,7 +180,7 @@ export function PaymentControls({ trade }: { trade: Trade }) {
             ))
           )}
         </span>
-        <span className="shrink-0 text-[14px] font-extrabold tabular-nums text-ink">{trade.amount != null ? won(trade.amount) : "금액 미확정"}</span>
+        <span className="shrink-0 text-[14px] font-extrabold tabular-nums text-ink">{contractAmountPending ? "계약 금액 확인 필요" : trade.amount != null ? won(trade.amount) : "금액 미확정"}</span>
         <ChevronRight className={`h-4 w-4 shrink-0 text-ink-faint transition-transform ${open ? "-rotate-90" : "rotate-90"}`} />
       </button>
 
@@ -227,17 +228,18 @@ export function PaymentControls({ trade }: { trade: Trade }) {
           <div className="flex flex-wrap items-center gap-2 pt-0.5">
             <MyReservationLinkButton tradeId={trade.tradeId} />
             <button
+              disabled={contractAmountPending}
               onClick={() => !trade.estimateSent && setConfirming(true)}
               className={`tap inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-[13px] font-bold ${
                 trade.estimateSent ? "bg-checkin-bg text-checkin-fg ring-1 ring-checkin-ring" : "bg-brand-600 text-white shadow-sm"
-              }`}
+              } disabled:bg-paper disabled:text-ink-faint disabled:shadow-none`}
             >
               <Send className="h-3.5 w-3.5" />
               {trade.estimateSent ? "견적서 발송됨" : "견적서 발송"}
             </button>
             <button
               type="button"
-              disabled={sendingStatement}
+              disabled={sendingStatement || contractAmountPending}
               onClick={() => setConfirmingStatement(true)}
               className="tap inline-flex items-center gap-1.5 rounded-lg bg-white px-3 py-2 text-[13px] font-bold text-ink-soft ring-1 ring-line disabled:bg-paper disabled:text-ink-faint"
             >
@@ -246,7 +248,7 @@ export function PaymentControls({ trade }: { trade: Trade }) {
             </button>
             <button
               type="button"
-              disabled={sendingPayAppLink}
+              disabled={sendingPayAppLink || contractAmountPending}
               onClick={() => {
                 if (sendingPayAppLink) return;
                 if (!window.confirm(buildPayAppConfirmMessage(trade))) return;
@@ -296,7 +298,7 @@ export function PaymentControls({ trade }: { trade: Trade }) {
         </div>
       )}
 
-      {confirming && (
+      {confirming && !contractAmountPending && (
         <DocumentSendDialog
           title="견적서를 발송할까요?"
           trade={trade}
@@ -308,7 +310,7 @@ export function PaymentControls({ trade }: { trade: Trade }) {
         />
       )}
 
-      {confirmingStatement && (
+      {confirmingStatement && !contractAmountPending && (
         <DocumentSendDialog
           title="거래명세서를 발송할까요?"
           trade={trade}

@@ -8221,10 +8221,14 @@ function updateTradeProofField(tid, field, value, options) {
 }
 
 function requestTradeEstimate(tid, options) {
+  var hold = tradeFinancialHold_(tid);
+  if (hold) return hold;
   return callVillageOpsApi_("sendEstimate", tid, options || {});
 }
 
 function requestTradeStatement(tid, options) {
+  var hold = tradeFinancialHold_(tid);
+  if (hold) return hold;
   return callVillageOpsApi_("sendStatement", tid, options || {});
 }
 
@@ -8332,6 +8336,8 @@ function diagPayAppConfig() {
 }
 
 function buildPayAppPaymentRequest_(tid) {
+  var hold = tradeFinancialHold_(tid);
+  if (hold) return hold;
   var props = villageScriptProperties_();
   var userid = String(props.getProperty('PAYAPP_USERID') || '').trim();
   if (!userid) return { error: 'PAYAPP_USERID 미설정: 페이앱 판매자 아이디를 Script Properties에 넣어주세요.' };
@@ -9177,6 +9183,29 @@ function resolveStaffApprovedRegistrationPrice_(name, lookup, staffApproved, ren
 function hasPendingSchedulePrice_(row) {
   return /^\[단가확인필요\]/m.test(String(row && row[10] || '')) &&
     (row[11] === '' || row[11] === null || row[11] === undefined);
+}
+
+/** 거래내역의 기존 계약 금액으로 발송하기 전에 현재 스케줄과 갱신 상태를 확인한다. */
+function tradeFinancialHold_(tid) {
+  tid = String(tid || '').trim();
+  if (!tid) return { error: 'tid 필요' };
+  try {
+    if (villageScriptProperties_().getProperty('contractEditTS_' + tid)) {
+      return { code: 'CONTRACT_REGEN_PENDING', error: '계약서와 거래 금액을 갱신 중입니다.' };
+    }
+    var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('스케줄상세');
+    if (!sheet) throw new Error('스케줄상세 시트 없음');
+    var rows = getDashboardRowsByTradeId_(sheet, tid)[tid];
+    if (!rows.length) return null;
+    var first = Math.min.apply(null, rows);
+    var last = Math.max.apply(null, rows);
+    if (sheet.getRange(first, 1, last - first + 1, 12).getValues().some(function(cells) {
+      return String(cells[1] || '').trim() === tid && cells[9] !== '취소' && hasPendingSchedulePrice_(cells);
+    })) return { code: 'CONTRACT_PRICING_PENDING', error: '단가가 미확정인 장비가 있어 거래 금액을 확인해야 합니다.' };
+    return null;
+  } catch (error) {
+    return { code: 'CONTRACT_PRICING_UNAVAILABLE', error: '현재 계약 금액을 확인할 수 없습니다. 다시 조회해주세요.' };
+  }
 }
 
 function buildDashboardEquipmentMeta_(equipSheet) {
@@ -23087,6 +23116,11 @@ function correctRegisteredTrade(args) {
       assertRegisteredTradeCorrectionStage_('regenerateContract', regeneration);
     }
   } catch (regenerationError) {
+    if (regenerationError.stageState === 'not_started') {
+      try { scheduleContractRegen(correction.tradeId); } catch (queueError) {
+        Logger.log('등록거래 계약서 갱신 예약 실패: ' + correction.tradeId + ' - ' + queueError.message);
+      }
+    }
     return partialResult_(regenerationError);
   }
   stages.push(regeneration.deferred === true ? 'pricingReviewPending' : 'regenerateContract');

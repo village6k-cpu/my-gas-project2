@@ -91,6 +91,11 @@ function harness({ dashboardHasTrade, sheetRows, dashboardThrows = false, contra
     },
   };
   vm.createContext(context);
+  const availability = read('checkAvailability.js');
+  vm.runInContext(availability.slice(
+    availability.indexOf('function hasPendingSchedulePrice_'),
+    availability.indexOf('function buildDashboardEquipmentMeta_'),
+  ), context);
   vm.runInContext(`${body}\nthis.build = buildSupabaseTrades_;`, context);
   return context;
 }

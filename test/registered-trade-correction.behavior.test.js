@@ -458,6 +458,25 @@ test('approved pricing-pending correction verifies the reservation without gener
   assert.equal(calls.notifications, 0);
 });
 
+test('a checked reservation change queues the contract when regeneration could not start', () => {
+  const { context, calls } = harness();
+  const queued = [];
+  context.scheduleContractRegen = (tradeId) => queued.push(tradeId);
+  context.regenerateContractById = () => {
+    throw Object.assign(new Error('contract lock busy'), {
+      code: 'CONTRACT_REGEN_LOCK_BUSY',
+      stageState: 'not_started',
+    });
+  };
+
+  const result = context.correct(input);
+
+  assert.equal(result.code, 'PARTIAL_STATE');
+  assert.equal(result.attemptedStageState, 'not_started');
+  assert.deepEqual(queued, [input.tradeId]);
+  assert.equal(calls.notifications, 0);
+});
+
 test('component quantity change is typed blocked in locked preflight with zero writes', () => {
   const componentRows = [
     { scheduleId: '260813-005-01', setName: 'Cinema Set', name: 'Cinema Set', qty: 1, isComponent: false },
