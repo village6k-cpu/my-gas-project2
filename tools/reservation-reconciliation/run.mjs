@@ -3,10 +3,10 @@ import fs from 'node:fs';import path from 'node:path';import {createHash} from '
 import {parseDecision,reconcileReservations,reconcileObligations} from './reconcile.mjs';
 import {publishReview} from './publish.mjs';
 import {readIngress,captureGaps} from './coverage.mjs';
-import {confirmedAttempts, bookingGasClient, trackConfirmed} from './confirmed-bookings.mjs';
+import {confirmedAttempts, bookingCaptureTail, continuedConfirmations, bookingGasClient, trackConfirmed} from './confirmed-bookings.mjs';
 import {publishConfirmedBookings,readResolvedBookingLink} from './confirmed-booking-publication.mjs';
 const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
-const captureCacheVersion = 11;
+const captureCacheVersion = 12;
 const atomic=(file,data)=>{const temp=file+'.'+process.pid+'.tmp';fs.writeFileSync(temp,JSON.stringify(data),{mode:0o600});fs.renameSync(temp,file);};
 const read=(file,fallback)=>fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):fallback;
 export async function fetchRows(env,schema,table,select,order,fetchImpl=fetch,tradeId){
@@ -18,7 +18,7 @@ export async function fetchRows(env,schema,table,select,order,fetchImpl=fetch,tr
   }throw Error('canonical_snapshot_limit');
 }
 function compactJob(j,file,sha256){const d=parseDecision(j.result?.content),e=j.local_context?.turn_internal?.snapshot?.navigation?.conversation_evidence;
-  return {confirmedAttempts:confirmedAttempts(j),job_id:j.job_id,room_key:j.room_key,created_at:j.created_at,updated_at:j.updated_at,state:j.state,application:j.application,
+  return {confirmedAttempts:confirmedAttempts(j),bookingCapture:bookingCaptureTail(j),job_id:j.job_id,room_key:j.room_key,created_at:j.created_at,updated_at:j.updated_at,state:j.state,application:j.application,
     result:d?{content:JSON.stringify({inquiry_disposition:d.inquiry_disposition,reservation_inquiry:d.reservation_inquiry,sheet_row_candidate:d.sheet_row_candidate})}:null,
     local_context:{job:{customerName:j.local_context?.job?.customerName,previewText:j.local_context?.job?.previewText},turn_internal:{snapshot:{capturedAt:j.local_context?.turn_internal?.snapshot?.capturedAt,navigation:{conversation_evidence:e?{capture_integrity:e.capture_integrity,messages:(e.messages||[]).slice(0,1)}:null}}}},source:{file,sha256}};
 }
@@ -42,6 +42,8 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
     // boundary across restarts so an outage does not reset unprocessed alerts.
     const rawConfirmationStart = previous.rawConfirmationStart ||
       new Date(Date.parse(now) - 86_400_000).toISOString();
+    const continuedConfirmationStart = previous.continuedConfirmationStart ||
+      new Date(Math.max(Date.parse(rawConfirmationStart), Date.parse(now) - 15 * 60_000)).toISOString();
     const cutoff=Date.parse(new Date(Date.parse(now)+9*3600000-lookbackDays*86400000).toISOString().slice(0,10)+'T00:00:00+09:00'),retainedRooms=new Set([
       ...previous.obligations.filter(o=>o.state==='open').map(o=>o.room),
       ...(previous.confirmedBookings || []).filter(w => w.state === 'open').map(w => w.room),
@@ -68,7 +70,8 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
     try { app = await readApp(); } catch (error) { appError = error; }
     const gas = bookingGasClient(env, fetchImpl);
     const confirmedBookings = await trackConfirmed({
-      attempts: jobs.flatMap(job => job.confirmedAttempts || []), previous: previous.confirmedBookings,
+      attempts: [...jobs.flatMap(job => job.confirmedAttempts || []),
+        ...continuedConfirmations(jobs, continuedConfirmationStart, now)], previous: previous.confirmedBookings,
       trades: app?.trades, items: app?.items, search: gas.search, now, rawConfirmationStart,
       repairProjection: publish ? gas.repairProjection : undefined, readAppTrade: readApp,
       readResolvedLink: watch => readResolvedBookingLink(watch, env, fetchImpl)
@@ -78,7 +81,7 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
       cases: confirmedBookings.map(({ key, customer, pickup, pickupHint, dropoff, requestId, state, reason, status,
         knownTradeId, verifiedTradeId, cancelledTradeId, verifiedAt, firstSeen }) => ({ key, customer, pickup, pickupHint, dropoff, requestId,
         state, reason, status, knownTradeId, verifiedTradeId, cancelledTradeId, verifiedAt, firstSeen })) });
-    if (confirmedBookings.length) atomic(stateFile, { ...previous, rawConfirmationStart, confirmedBookings });
+    if (confirmedBookings.length) atomic(stateFile, { ...previous, rawConfirmationStart, continuedConfirmationStart, confirmedBookings });
     let confirmedPublication = null;
     try {
       if (publish) confirmedPublication = await publishConfirmedBookings({
@@ -106,7 +109,7 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
     const result={...report,obligations,io:{storedJobs:Object.keys(index).length,readFiles,ingressBytesRead:ingress.bytesRead},status:'review_required'};
     atomic(path.join(outputDir,'report.json'),result);
     const publication=publish?await publishReview({report:result,env,now,lastFingerprint:previous.publishedFingerprint,fetchImpl}):{status:'disabled',fingerprint:previous.publishedFingerprint};
-    atomic(stateFile,{cacheVersion:captureCacheVersion,index,obligations,ingress,confirmedBookings,rawConfirmationStart,publishedFingerprint:publication.fingerprint});
+    atomic(stateFile,{cacheVersion:captureCacheVersion,index,obligations,ingress,confirmedBookings,rawConfirmationStart,continuedConfirmationStart,publishedFingerprint:publication.fingerprint});
     const heartbeat={status:'ok',checkedAt:now,capturedRooms:report.coverage.capturedRooms,reviewCandidates:report.findings.length,
       openObligations:obligations.filter(o=>o.state==='open').length,allKakaoRoomsVerified:false,publication,confirmedPublication};
     atomic(path.join(outputDir,'health.json'),heartbeat);return heartbeat;

@@ -114,3 +114,58 @@ test('a blocked Slack destination preserves app follow-up and exposes the undeli
     fs.rmSync(outputDir, { recursive: true, force: true });
   }
 });
+
+test('a newer captured room tail preserves an explicit confirmation followed by accessory talk', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'reservation-confirmation-tail-'));
+  const queueDir = path.join(directory, 'queue');
+  const captureDir = path.join(queueDir, 'hermes-gateway');
+  const outputDir = path.join(directory, 'out');
+  const envFile = path.join(directory, 'env.json');
+  const now = '2026-12-15T00:08:00Z';
+  const at = minute => '2026-12-15T00:0' + minute + ':00Z';
+  const prefix = [
+    { role: 'customer', text: '내일 20시 반출, 다음 날 20시 반납입니다.' },
+    { role: 'staff', text: 'FX6는 가능합니다.' },
+    { role: 'customer', text: 'FX6으로 부탁합니다.' }
+  ];
+  const decisions = [
+    { role: 'staff', text: '넵, 감독님 예약 확정해드렸습니다!' },
+    { role: 'customer', text: '그립은 따로 있나요?' },
+    { role: 'staff', text: '맨프로토 143a입니다.' }
+  ];
+  const save = (slot, room, minute, messages) => {
+    const job = {
+      job_id: 'job-' + slot, room_key: room, created_at: at(minute),
+      local_context: {
+        job: { previewText: messages.at(-1).text },
+        turn_internal: { snapshot: { capturedAt: at(minute), navigation: {
+          conversation_evidence: { capture_integrity: { ok: true },
+            messages: messages.map((message, index) => ({ ...message, message_id: 'dom-' + index })) }
+        } } }
+      }
+    };
+    fs.writeFileSync(path.join(captureDir, slot.repeat(64) + '.json'), JSON.stringify(job));
+  };
+
+  try {
+    fs.mkdirSync(captureDir, { recursive: true });
+    fs.writeFileSync(envFile, JSON.stringify({ SUPABASE_URL: 'https://example.invalid', SUPABASE_SERVICE_ROLE_KEY: 'test' }));
+    save('a', 'chat:new', 1, prefix);
+    save('b', 'chat:new', 3, [...prefix, ...decisions]);
+    save('c', 'chat:old', 2, [...prefix, ...decisions]);
+    save('d', 'chat:old', 5, [...prefix, ...decisions, { role: 'customer', text: '감사합니다!' }]);
+    save('e', 'chat:cancelled', 1, prefix);
+    save('f', 'chat:cancelled', 4, [...prefix, ...decisions,
+      { role: 'staff', text: '예약 취소해드렸습니다.' }]);
+    const fetchImpl = async () => ({ ok: true, json: async () => [] });
+    for (let run = 0; run < 2; run++) {
+      await runAudit({ envFile, queueDir, outputDir, now, fetchImpl });
+      const state = JSON.parse(fs.readFileSync(path.join(outputDir, 'state.json')));
+      assert.deepEqual(state.confirmedBookings.map(watch => watch.room), ['chat:new']);
+      assert.equal(state.confirmedBookings[0].reason, 'confirmed_plan_unavailable');
+      assert.equal(state.confirmedBookings[0].shouldNotify, true);
+    }
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});

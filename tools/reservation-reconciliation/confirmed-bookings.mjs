@@ -130,11 +130,64 @@ export function confirmedAttempts(job) {
   const sourceAt = snapshot?.capturedAt || job.created_at;
   if (!explicitConfirmation(confirmation) || !latestText || !preview.includes(latestText)
       || !Number.isFinite(Date.parse(sourceAt)) || !job.job_id || !job.room_key) return [];
+  return [rawConfirmationAttempt(job, messages, confirmation, sourceAt)];
+}
+
+function rawConfirmationAttempt(job, messages, confirmation, sourceAt) {
   const key = digest([job.room_key, job.room_revision ?? job.job_id, confirmation.message_id]);
-  return [{ key, room: job.room_key, operationId: 'chat-' + key, confirmationKey: confirmationKey(messages, confirmation),
+  return { key, room: job.room_key, operationId: 'chat-' + key, confirmationKey: confirmationKey(messages, confirmation),
     sourceAt, customer: job.local_context?.job?.customerName || '고객명 확인 필요',
     phone: '', requestId: null, tradeId: null, plan: [], pickup: null, dropoff: null,
-    status: 'captured_confirmation_no_commit' }];
+    status: 'captured_confirmation_no_commit' };
+}
+
+export function bookingCaptureTail(job) {
+  const snapshot = job.local_context?.turn_internal?.snapshot;
+  const evidence = snapshot?.navigation?.conversation_evidence;
+  const sourceAt = snapshot?.capturedAt;
+  if (!job.room_key || evidence?.capture_integrity?.ok !== true || !Number.isFinite(Date.parse(sourceAt))) return null;
+  const messages = (evidence.messages || []).slice(-24);
+  const preview = messageText(job.local_context?.job?.previewText);
+  const latest = messageText(messages.at(-1)?.text);
+  if (!latest || !preview.includes(latest)) return null;
+
+  const decision = parseDecision(job.result?.content);
+  const lastDecision = messages.findLastIndex(message => isStaffBubble(message)
+    && (confirmedText.test(messageText(message.text)) || reversedConfirmation.test(messageText(message.text))));
+  const confirmation = messages[lastDecision];
+  const candidate = job.job_id && confirmation?.message_id && lastDecision < messages.length - 1
+    && explicitConfirmation(confirmation) && decision?.reservation_inquiry?.is_test_message !== true
+    && decision?.inquiry_disposition !== 'declined'
+    ? rawConfirmationAttempt(job, messages, confirmation, sourceAt) : null;
+  return { sourceAt, messages: messages.map(message => digest([isStaffBubble(message), messageText(message.text)])),
+    confirmation: candidate && { index: lastDecision, attempt: candidate } };
+}
+
+export function continuedConfirmations(jobs, start, now) {
+  const latestByRoom = new Map();
+  const attempts = [];
+  const ordered = jobs.filter(job => job.bookingCapture).sort((a, b) =>
+    Date.parse(a.bookingCapture.sourceAt) - Date.parse(b.bookingCapture.sourceAt));
+  for (const { room_key: room, bookingCapture: current } of ordered) {
+    const observed = Date.parse(current.sourceAt);
+    if (observed > Date.parse(now)) continue;
+    const previous = latestByRoom.get(room);
+    latestByRoom.set(room, current);
+    if (!current.confirmation || !previous || observed < Date.parse(start)) continue;
+    const elapsed = observed - Date.parse(previous.sourceAt);
+    if (elapsed <= 0 || elapsed > hour) continue;
+
+    // Require the earlier capture's distinct trailing messages to match once,
+    // before the confirmation. This rules out a reread of an older bubble.
+    const anchor = previous.messages.slice(-3);
+    if (new Set(anchor).size !== 3) continue;
+    const matches = current.messages.flatMap((_, index) =>
+      anchor.every((part, offset) => current.messages[index + offset] === part) ? [index] : []);
+    if (matches.length === 1 && current.confirmation.index >= matches[0] + anchor.length) {
+      attempts.push(current.confirmation.attempt);
+    }
+  }
+  return attempts;
 }
 
 function quantities(rows) {
