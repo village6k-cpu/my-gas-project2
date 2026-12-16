@@ -6120,7 +6120,10 @@ async function recordGatewayDispatchFailure(job, error, context = {}) {
     });
   }
   const capture_handoff = beforeCapture ? captureFailureHandoff(job, policy, persisted) : null;
-  return { ok: false, error, retryable: policy.retryable, status: policy.status, capture_handoff };
+  return {
+    ok: false, error, retryable: policy.retryable, status: policy.status, capture_handoff,
+    capture_review_required: beforeCapture && !policy.retryable && !capture_handoff
+  };
 }
 
 async function dispatchAiJob(job, context = {}) {

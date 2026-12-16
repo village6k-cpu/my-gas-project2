@@ -25,6 +25,18 @@ test('only the exact persisted capture receipt releases the local retry', async 
  assert.equal(f.journal.read(pending.id).proof.destination,'supabase_capture_recovery');
  assert.equal(f.journal.status().pending,0);
 });
+test('unavailable capture storage leaves the original in manual review without another dispatch', async t => {
+ const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true}));
+ let calls=0;
+ const c=createIntakeCoordinator({...f,gateway:{get:async()=>null},
+  dispatch:async()=>{calls++;return {ok:false,status:'needs_human_review',capture_review_required:true};}});
+ assert.equal((await c.submit(job)).blocked,true);
+ await c.replay();
+ assert.equal(calls,1);
+ const [review]=f.journal.pending();
+ assert.equal(review.event.reason,'capture_recovery_persistence_unavailable');
+ assert.deepEqual(review.event.job,job);
+});
 test('legacy duplicate with no durable gateway proof is preserved for review',async t=>{const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true}));let runs=0;const c=createIntakeCoordinator({...f,gateway:{get:async()=>null},dispatch:async()=>runs++});await c.submit(job,{blocked:true});await c.replay();assert.equal(runs,0);assert.equal(f.journal.pending({limit:10})[0].event.kind,'review_required');});
 test('identity mismatch never dispatches or acknowledges',async t=>{const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true}));const c=createIntakeCoordinator({...f,gateway:{get:async()=>({room_key:'wrong'})},dispatch:()=>assert.fail()});assert.equal((await c.submit(job)).blocked,true);assert.equal(f.journal.pending()[0].event.kind,'review_required');});
 

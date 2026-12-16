@@ -82,6 +82,9 @@ export function createIntakeCoordinator({journal,gateway,dispatch,schedule,now=D
     journal.mark(row.id,{durable:true,destination:'supabase_capture_recovery',...capture});
     return result;
    }
+   if(result?.capture_review_required===true&&result.status==='needs_human_review'){
+    return hold('capture_recovery_persistence_unavailable');
+   }
    if(result?.durable===true){journal.mark(row.id,{durable:true,destination:'gateway',job_id:clean.jobId});return result;}
    next.set(row.id,now()+60000);return result;
   }finally{running.delete(row.id);if(ownsSlot)activeDispatches--;}
