@@ -36,11 +36,15 @@ function messageText(value) {
   return String(value || '').normalize('NFKC').replace(/\s+/g, ' ').trim();
 }
 
-function explicitConfirmation(message) {
-  const text = messageText(message?.text);
+export function hasReservationConfirmationText(value) {
+  const text = messageText(value);
   // A quoted question or a hypothetical instruction is not an affirmative reply.
-  return message && isStaffBubble(message) && (confirmedText.test(text) || staffHold.test(text))
+  return (confirmedText.test(text) || staffHold.test(text))
     && !reversedConfirmation.test(text) && !/[?？]/.test(text);
+}
+
+function explicitConfirmation(message) {
+  return message && isStaffBubble(message) && hasReservationConfirmationText(message.text);
 }
 
 function confirmationKey(messages, message) {

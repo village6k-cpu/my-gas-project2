@@ -1,3 +1,4 @@
+import { hasReservationConfirmationText } from './confirmed-bookings.mjs';
 import fs from 'node:fs';import path from 'node:path';import {createHash} from 'node:crypto';
 // The ingress journal is independent of Supabase and worker success. Read appended bytes only.
 export function readIngress({queueDir,previous={files:{},rooms:{}},cutoff}){
@@ -27,13 +28,14 @@ function inventoryMessageAt(row,capturedAt){
 }
 function previewIdentity(text,name,at){
   let body=String(text||'').replace(/\s+/g,' ').trim();
-  const prefix='중요 '+String(name||'').replace(/\s+/g,' ').trim();
+  body=body.replace(/^중요\s+/,'');
+  const prefix=String(name||'').replace(/\s+/g,' ').trim();
   if(!name||!body.startsWith(prefix+' '))return null;
   body=body.slice(prefix.length).trim();
   const label=body.match(/(?:\d+월\s*\d+일|(?:오전|오후)\s*\d{1,2}:\d{2})$/)?.[0];
   if(!label||!Number.isFinite(Date.parse(at)))return null;
   const messageAt=inventoryMessageAt({displayDate:label},at);
-  return {body:body.slice(0,-label.length).trim(),day:new Date(Date.parse(messageAt)+9*3600000).toISOString().slice(0,10)};
+  return {body:body.slice(0,-label.length).trim(),messageAt,day:new Date(Date.parse(messageAt)+9*3600000).toISOString().slice(0,10)};
 }
 export function captureGaps({ingress,jobs,inventory=null,manualCaptures=[],now}){
   const captured=new Map();
@@ -49,7 +51,16 @@ export function captureGaps({ingress,jobs,inventory=null,manualCaptures=[],now})
     const badgeOnly=a?.body&&b?.body&&/^\d+\s/.test(a.body)!==/^\d+\s/.test(b.body)&&a.body.replace(/^\d+\s+/,'')===b.body.replace(/^\d+\s+/,'');
     return Boolean(samePreview&&sameDay||a?.body&&a.day===b?.day&&(a.body===b.body||badgeOnly));}
   const verifiedKeys=[...observed.values()].filter(hasCapture).map(r=>'capture-reconciliation:'+r.room);
-  const gaps=[...observed.values()].filter(r=>!hasCapture(r)).map(r=>({key:'capture-reconciliation:'+r.room,room:r.room,name:r.name,sourceAt:r.at,kind:'ingress_without_capture',priority:'normal',preview:r.preview||'',state:'open'}));
+  const gaps=[...observed.values()].filter(r=>!hasCapture(r)).map(r=>{
+    const preview=previewIdentity(r.preview,r.name,r.at);
+    const age=Date.parse(now)-Date.parse(preview?.messageAt);
+    // Chat-list text carries no sender proof. Raise a review, never a registration.
+    const possibleConfirmation=age>=0&&age<86400000&&!/^\d+\s/.test(preview.body)
+      &&hasReservationConfirmationText(preview.body);
+    return {key:'capture-reconciliation:'+r.room,room:r.room,name:r.name,sourceAt:r.at,
+      kind:possibleConfirmation?'confirmation_preview_without_capture':'ingress_without_capture',
+      priority:possibleConfirmation?'urgent':'normal',preview:r.preview||'',state:'open'};
+  });
   const inventoryFresh=inventory?.reachedBeforeWindow===true&&Date.parse(now)-Date.parse(inventory.capturedAt)<86400000;
   return {gaps,verifiedKeys,coverage:{ingressRooms:Object.keys(ingress.rooms).length,listedRooms:inventory?.rooms?.length||0,inventoryFresh,
     missingCaptures:gaps.length,manualCaptures:manuallyCaptured.size,allKakaoRoomsVerified:false}};

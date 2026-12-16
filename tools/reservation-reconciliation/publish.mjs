@@ -2,12 +2,16 @@ import {createHash} from 'node:crypto';
 import {createWorkOrchestratorStore} from '../work-orchestrator-v2/supabase-store.mjs';
 // One visible review case, never one task per telemetry error. Candidate != confirmed omission.
 export function reviewCase(report,now){
-  const current=new Map();for(const r of report.rooms){const old=current.get(r.room);if(!old||Date.parse(r.sourceAt)>Date.parse(old.sourceAt))current.set(r.room,r);}
-  const findings=report.findings.filter(f=>f.kind==='ingress_without_capture'||f.future&&f.priority==='urgent');
+  const captureConfirmation = 'confirmation_preview_without_capture';
+  const captureGap = 'ingress_without_capture';
+  const rank = kind => kind === captureConfirmation ? 0 : kind === captureGap ? 2 : 1;
+  const findings=report.findings.filter(f=>f.kind===captureConfirmation||f.kind===captureGap||f.future&&f.priority==='urgent');
   if(!findings.length)return null;
-  const rows=findings.map(f=>({name:f.name,kind:f.kind,tradeIds:f.tradeIds||[],desiredPeriod:f.desiredPeriod||null,missing:f.missing||[]})).sort((a,b)=>(a.kind==='ingress_without_capture')-(b.kind==='ingress_without_capture')||a.name.localeCompare(b.name));
-  const fingerprint=createHash('sha256').update(JSON.stringify({presentationVersion:2,rows})).digest('hex').slice(0,24);
-  const kinds={approved_period_mismatch:'승인 일정과 불일치',approved_booking_missing:'같은 일정 예약 조회 안 됨',approved_equipment_mismatch:'장비명·수량 대조 필요',duplicate_candidate:'같은 기간 중복 후보',ingress_without_capture:'감지 기록은 있으나 본문 수집 확인 안 됨'};
+  const rows=findings.map(f=>({name:f.name,kind:f.kind,tradeIds:f.tradeIds||[],desiredPeriod:f.desiredPeriod||null,missing:f.missing||[]}))
+    .sort((a,b)=>rank(a.kind)-rank(b.kind)||a.name.localeCompare(b.name));
+  const fingerprint=createHash('sha256').update(JSON.stringify({presentationVersion:3,rows})).digest('hex').slice(0,24);
+  const kinds={approved_period_mismatch:'승인 일정과 불일치',approved_booking_missing:'같은 일정 예약 조회 안 됨',approved_equipment_mismatch:'장비명·수량 대조 필요',duplicate_candidate:'같은 기간 중복 후보',ingress_without_capture:'감지 기록은 있으나 본문 수집 확인 안 됨',
+    confirmation_preview_without_capture:'예약 확정 문구 감지 · 본문과 실제 등록 긴급 확인'};
   const summary=rows.map(f=>`${f.name}: ${kinds[f.kind]||'원장 대조 필요'}${f.tradeIds.length?' · '+f.tradeIds.join(', '):''}${f.desiredPeriod?' · '+f.desiredPeriod.start.slice(0,16).replace('T',' '):''}`).join('\n').slice(0,1800);
   return {fingerprint,candidate:{work_key:'reservation-reconciliation:current-review',source_event_keys:['reservation-reconciliation:'+fingerprint],room_key:'reservation-reconciliation:current',title:`예약 자동 대조 · ${rows.length}건 검토 필요`,summary,
     work_type:'reservation_review',priority:'p0',state:'open',owner_id:null,actionable_at:now,due_at:now,snoozed_until:null,first_opened_at:now,last_activity_at:now,automation_state:'needs_human',
