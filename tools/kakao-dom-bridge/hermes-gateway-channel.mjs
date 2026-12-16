@@ -456,6 +456,8 @@ export function createHermesGatewayChannel({ directory, leaseMs = 300000, maxAtt
     if (isHeldJob(job)) throw channelError('recovery_job_held', 'historical job is held for reviewed recovery');
   }
   const jobs = new Map();
+  const jobIdsByRoom = new Map();
+  const pendingRoomReconciliations = new Set();
   let initialized = false;
   let initializationFailure = null;
   let directoryReady = false;
@@ -534,7 +536,7 @@ export function createHermesGatewayChannel({ directory, leaseMs = 300000, maxAtt
       validatePersistedApplication(job);
       validatePersistedFailureNotification(job);
       validatePersistedAuditProjection(job);
-      jobs.set(job.job_id, residentJob(job, { startup: true }));
+      rememberJob(residentJob(job, { startup: true }));
       queueOrder = Math.max(queueOrder, Number(job.queue_order) || 0);
     }
     for (const jobId of recoveryHolds.keys()) {
@@ -556,8 +558,18 @@ export function createHermesGatewayChannel({ directory, leaseMs = 300000, maxAtt
     return next;
   }
 
+  function rememberJob(job) {
+    jobs.set(job.job_id, job);
+    let room = jobIdsByRoom.get(job.room_key);
+    if (!room) {
+      room = new Set();
+      jobIdsByRoom.set(job.room_key, room);
+    }
+    room.add(job.job_id);
+  }
+
   function roomJobs(roomKey) {
-    return [...jobs.values()].filter((job) => job.room_key === roomKey)
+    return Array.from(jobIdsByRoom.get(roomKey) || [], (jobId) => jobs.get(jobId))
       .sort((left, right) => right.room_revision - left.room_revision || right.queue_order - left.queue_order);
   }
 
@@ -571,11 +583,11 @@ export function createHermesGatewayChannel({ directory, leaseMs = 300000, maxAtt
   }
 
   async function reconcileRoom(roomKey) {
-    const authoritative = authoritativeJob(roomKey);
+    const [authoritative, ...olderJobs] = roomJobs(roomKey);
     if (!authoritative) return;
-    for (const older of roomJobs(roomKey)) {
+    for (const older of olderJobs) {
       if (isHeldJob(older)) continue;
-      if (older.job_id === authoritative.job_id || TERMINAL_STATES.has(older.state)) continue;
+      if (TERMINAL_STATES.has(older.state)) continue;
       await update(older, {
         state: 'superseded', superseded_by: authoritative.job_id, superseded_lease_id: older.lease_id,
         claimed_by: null, lease_id: null, lease_expires_at: null, lease_expires_at_ms: null,
@@ -670,9 +682,16 @@ export function createHermesGatewayChannel({ directory, leaseMs = 300000, maxAtt
         await update(reconciledJob, { failure_notification: pendingFailureNotification(reconciledJob) });
       }
     }
-    for (const roomKey of new Set([...jobs.values()].map((job) => job.room_key))) await reconcileRoom(roomKey);
+    for (const roomKey of jobIdsByRoom.keys()) await reconcileRoom(roomKey);
     needsReconciliation = false;
     needsStartupOperationReconciliation = false;
+  }
+
+  async function reconcilePendingRooms() {
+    for (const roomKey of pendingRoomReconciliations) {
+      await reconcileRoom(roomKey);
+      pendingRoomReconciliations.delete(roomKey);
+    }
   }
 
   async function mutate(operation, { readOnly = false } = {}) {
@@ -682,7 +701,10 @@ export function createHermesGatewayChannel({ directory, leaseMs = 300000, maxAtt
     await previous;
     try {
       await initialize({ readOnly });
-      if (!readOnly) await reconcilePending();
+      if (!readOnly) {
+        await reconcilePending();
+        await reconcilePendingRooms();
+      }
       return await operation();
     } finally {
       release();
@@ -836,9 +858,10 @@ export function createHermesGatewayChannel({ directory, leaseMs = 300000, maxAtt
           audit_projection: null
         };
         await persist(job);
-        jobs.set(job.job_id, job);
-        needsReconciliation = true;
-        await reconcilePending();
+        rememberJob(job);
+        // Restart recovery scans persisted jobs. New intake only supersedes work in its own room.
+        pendingRoomReconciliations.add(job.room_key);
+        await reconcilePendingRooms();
         return clone(jobs.get(job.job_id));
       });
     },

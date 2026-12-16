@@ -1423,6 +1423,30 @@ test('completed Gateway result creates one durable application claim and finaliz
   });
 });
 
+test('new intake in other rooms preserves ongoing application phases and completes once', async () => {
+  await withChannel(async ({ channel }) => {
+    await channel.enqueue(event('booking-application', 'booking-room', 1));
+    const claim = await channel.claim({ consumerId: 'gateway-1' });
+    await channel.complete({
+      job_id: claim.job_id, room_key: claim.room_key, room_revision: claim.room_revision,
+      lease_id: claim.lease_id, content: 'FINAL_JSON {}'
+    });
+    const { application_id } = await channel.claimApplication({ jobId: claim.job_id });
+    const input = { job_id: claim.job_id, application_id };
+
+    await channel.enqueue(event('concurrent-intake-1', 'other-room', 1));
+    assert.equal((await channel.get(claim.job_id)).application.state, 'claimed');
+    await channel.beginApplication(input);
+    await channel.enqueue(event('concurrent-intake-2', 'other-room', 2));
+    assert.equal((await channel.get(claim.job_id)).application.state, 'applying');
+    await channel.recordApplicationApplied(input);
+    await channel.enqueue(event('concurrent-intake-3', 'other-room', 3));
+    assert.equal((await channel.finalizeApplication(input)).application.state, 'finalized');
+    assert.deepEqual(await channel.listPendingApplicationFailureNotifications(), []);
+    assert.equal((await channel.get('concurrent-intake-2')).state, 'superseded');
+  });
+});
+
 test('restart during an applying DOM phase fails human-review instead of replaying Kakao apply', async () => {
   await withChannel(async ({ channel, directory, clock }) => {
     await channel.enqueue(event('job-ambiguous-apply', 'room-ambiguous-apply', 1));
