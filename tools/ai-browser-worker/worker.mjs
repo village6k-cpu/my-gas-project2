@@ -7235,6 +7235,21 @@ export function isUsableKakaoConversationEvidence(evidence = {}) {
     });
 }
 
+function hasExactKakaoRoomAndLatestBubble(target, dom, evidence, job) {
+  if (dom?.href !== target.url || evidence.capture_integrity?.reason !== 'trigger_message_observed') return false;
+  const roomId = /^https:\/\/business\.kakao\.com\/space\/[A-Za-z0-9_-]+\/channel\/[A-Za-z0-9_-]+\/chats\/(\d{6,24})\/?$/
+    .exec(target.url)?.[1];
+  const roomIds = extractKakaoRoomIds(job);
+  if (!roomId || roomIds.length !== 1 || roomIds[0] !== roomId) return false;
+
+  const event = Array.isArray(job.events) ? job.events.at(-1) : null;
+  const compact = value => String(value || '').normalize('NFKC').replace(/\s+/gu, '');
+  const trigger = compact(job.messagePreview || job.message_preview
+    || event?.messagePreview || event?.raw?.messagePreview || job.payload?.messagePreview);
+  const latest = compact(evidence.messages.at(-1)?.text);
+  return Boolean(trigger && latest === trigger);
+}
+
 async function readUsableKakaoConversationEvidence(target, {
   job = {},
   hints = [],
@@ -7258,6 +7273,11 @@ async function readUsableKakaoConversationEvidence(target, {
       source
     });
     evidence.capture_integrity = assessKakaoCaptureIntegrity(evidence, job);
+    if (!evidence.hint_matched && hasExactKakaoRoomAndLatestBubble(target, dom, evidence, job)) {
+      // Staff can decorate a list name with a memo that is absent from the open room.
+      evidence.hint_matched = true;
+      evidence.identity_source = 'exact_room_and_latest_bubble';
+    }
     if (isUsableKakaoConversationEvidence(evidence)) return { ready: true, dom, evidence, attempts: attempt };
     if (attempt < maxAttempts && evidencePollMs > 0) await sleepImpl(evidencePollMs);
   }

@@ -7156,6 +7156,29 @@ test('openKakaoTargetChatViaDevtools selects the exact room target when the popu
   assert.equal(result.conversation_evidence.hint_matched, true);
 });
 
+test('exact Kakao room and latest bubble recover a chat whose list name includes a memo', async () => {
+  const url = 'https://business.kakao.com/space/workspace/channel/_channel/chats/4975040167800000';
+  const target = { type: 'page', id: 'chat', title: '카카오비즈니스 파트너센터', url,
+    webSocketDebuggerUrl: 'ws://chat' };
+  const job = { room_key: 'chat:4975040167800000',
+    customer_name: '테스트담당(정품 배터리 사용)', messagePreview: '네 잡아드렸습니다' };
+  async function capture(href, texts) {
+    return openKakaoTargetChatViaDevtools(job, {
+      cdpBaseUrl: 'http://127.0.0.1:9223', evidenceMaxAttempts: 1,
+      fetchImpl: async () => ({ ok: true, text: async () => JSON.stringify([target]) }),
+      evaluateImpl: async () => ({ href, title: target.title, text: '고객\n'+texts.join('\n'),
+        messages: texts.map(text => ({ text, role: 'staff' })) })
+    });
+  }
+  const answer = await capture(url, ['안녕하세요', '네 잡아드렸습니다']);
+  assert.equal(answer.status, 'opened_target_chat');
+  assert.equal(answer.conversation_evidence.identity_source, 'exact_room_and_latest_bubble');
+  assert.notEqual((await capture(url.replace(/00000$/, '00001'), ['네 잡아드렸습니다'])).status,
+    'opened_target_chat');
+  assert.notEqual((await capture(url, ['네 잡아드렸습니다', '다른 날짜로 문의드립니다'])).status,
+    'opened_target_chat');
+});
+
 test('openKakaoTargetChatViaDevtools waits past a header-only Kakao render until real conversation text exists', async () => {
   const targets = [
     { type: 'page', id: 'list', title: '카카오비즈니스 파트너센터', url: 'https://business.kakao.com/_xhPMls/chats', webSocketDebuggerUrl: 'ws://list' },
