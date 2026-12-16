@@ -912,6 +912,7 @@ test('read startup catch-up never mistakes message-body clocks or midnight futur
 test('missing Kakao conversation evidence gets exactly one durable retry before human review', () => {
   const error = new Error('conversation body not rendered');
   error.code = 'kakao_conversation_evidence_unavailable';
+  error.captureDiagnostic = { stage: 'before_gateway_enqueue' };
   assert.deepEqual(gatewayDispatchFailurePolicy(error, { recoveryAttempts: 0 }), {
     status: 'ai_worker_error',
     retryable: true,

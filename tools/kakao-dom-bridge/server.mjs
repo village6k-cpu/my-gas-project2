@@ -2,7 +2,7 @@ import {pricingOwnerNotice,queuePricingOwnerNotice,flushPricingOwnerNotices,live
 import {reservationOwnerNotice,reservationFailureOwnerNotice} from '../ai-browser-worker/reservation-intake-guard.mjs';
 import {verifiedPricingAudit} from '../ai-browser-worker/verified-pricing.mjs';
 import http from 'node:http';
-import { isIncidentCaptureRetry } from './incident-capture-recovery.mjs';
+import { captureFailureHandoff, isIncidentCaptureRetry } from './incident-capture-recovery.mjs';
 import os from 'node:os';
 import https from 'node:https';
 import fs from 'node:fs';
@@ -6047,6 +6047,9 @@ export function finalizeGatewayDispatchFailurePolicy(policy = {}, persistenceRes
 }
 
 async function recordGatewayDispatchFailure(job, error, context = {}) {
+  const beforeCapture = error?.code === 'kakao_conversation_evidence_unavailable'
+    && error?.captureDiagnostic?.stage === 'before_gateway_enqueue' && !job?.gateway_dispatch;
+  const eventHash = job.eventHash || job.jobId;
   const initialPolicy = gatewayDispatchFailurePolicy(error, {
     recoveryAttempts: Number(job?.recoveryAttempt ?? job?.bridge_recovery?.attempts ?? 0) || 0
   });
@@ -6058,9 +6061,15 @@ async function recordGatewayDispatchFailure(job, error, context = {}) {
   const buildStatusPatch = (policy) => ({
     status: policy.status,
     error_message: String(error?.message || error).slice(0, 1000),
-    completed_at: nowIso(),
+    completed_at: beforeCapture && policy.retryable ? null : nowIso(),
     payload: {
       ...job,
+      ...(beforeCapture ? { capture_retry: {
+        version: 1, stage: 'before_gateway_enqueue',
+        state: policy.retryable ? 'pending' : 'needs_review',
+        first_failed_at: job.capture_retry?.first_failed_at || nowIso(),
+        next_attempt_at: policy.retryable ? new Date(Date.now() + 60_000).toISOString() : null
+      } } : {}),
       ai_worker_result: {
         error: String(error?.message || error).slice(0, 1000),
         error_type: policy.errorType,
@@ -6072,7 +6081,10 @@ async function recordGatewayDispatchFailure(job, error, context = {}) {
   let retryPersistence = null;
   if (initialPolicy.retryable) {
     try {
-      retryPersistence = await updateSupabaseEventByHash(job.jobId, buildStatusPatch(initialPolicy));
+      retryPersistence = await updateSupabaseEventByHash(eventHash, buildStatusPatch(initialPolicy), context.recoveryClaim || null);
+      if (context.recoveryClaim && retryPersistence?.ok === false) {
+        return { ok: false, skipped: true, reason: 'recovery_claim_lost', retryable: false };
+      }
     } catch (supabaseError) {
       state.failedSupabaseWrites += 1;
       appendNdjson('errors.ndjson', {
@@ -6081,6 +6093,7 @@ async function recordGatewayDispatchFailure(job, error, context = {}) {
     }
   }
   const policy = finalizeGatewayDispatchFailurePolicy(initialPolicy, retryPersistence);
+  let persisted = retryPersistence;
   if (policy.notifyHuman) {
     try {
       failureFollowUp = await createWorkerFailureFollowUp(job, error, {
@@ -6099,18 +6112,28 @@ async function recordGatewayDispatchFailure(job, error, context = {}) {
     }
   }
   if (!initialPolicy.retryable || policy.notifyHuman) {
-    await updateSupabaseEventByHash(job.jobId, buildStatusPatch(policy)).catch((supabaseError) => {
+    persisted = await updateSupabaseEventByHash(eventHash, buildStatusPatch(policy), retryPersistence?.row || context.recoveryClaim || null).catch((supabaseError) => {
       state.failedSupabaseWrites += 1;
       appendNdjson('errors.ndjson', {
         at: nowIso(), type: 'gateway_dispatch_supabase_update', message: supabaseError.message, jobId: job.jobId
       });
     });
   }
-  return { ok: false, error, retryable: policy.retryable, status: policy.status };
+  const capture_handoff = beforeCapture ? captureFailureHandoff(job, policy, persisted) : null;
+  return { ok: false, error, retryable: policy.retryable, status: policy.status, capture_handoff };
 }
 
 async function dispatchAiJob(job, context = {}) {
   try {
+    if (gatewayTransportEnabled && context.origin === 'durable_intake_replay') {
+      const row = await fetchSupabaseEventByHash(job.eventHash || job.jobId).catch(() => null);
+      if (row && ['ai_worker_error', 'needs_human_review'].includes(row.status)) {
+        const capture_handoff = captureFailureHandoff(job,
+          { status: row.status, retryable: row.status === 'ai_worker_error' },
+          { ok: true, row });
+        if (capture_handoff) return { ok: false, skipped: true, capture_handoff };
+      }
+    }
     const result = await getAiJobDispatcher()(job, context);
     if (gatewayTransportEnabled && !recoveryHold && await recoverFailedGatewayDispatch({
       result,

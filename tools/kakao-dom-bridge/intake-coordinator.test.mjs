@@ -6,6 +6,25 @@ test('crash between event acceptance and debounce replays full exact event',asyn
 test('job is persisted before dispatch and source acknowledged only to durable job',async t=>{const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true}));let dispatched;const c=createIntakeCoordinator({...f,gateway:{get:async()=>null},dispatch:async j=>{assert.equal(f.journal.pending({limit:10}).filter(x=>x.event.kind==='job').length,1);dispatched=j;return {durable:true};}});const e=c.accept({eventHash:'a'});await c.submit({...job,intakeIds:[e.id]});assert.deepEqual(dispatched,job);assert.equal(f.journal.status().pending,0);});
 test('existing authoritative gateway job prevents re-execution after crash',async t=>{const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true}));f.journal.accept({kind:'job',job});let runs=0;const c=createIntakeCoordinator({...f,gateway:{get:async()=>({job_id:job.jobId,room_key:job.roomKey,room_revision:3})},dispatch:async()=>runs++});await c.replay();assert.equal(runs,0);assert.equal(f.journal.status().pending,0);});
 test('uncertain result stays pending and retry waits instead of assuming success',async t=>{const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true}));let runs=0;const c=createIntakeCoordinator({...f,gateway:{get:async()=>null},now:()=>0,dispatch:async()=>{runs++;return {ok:false};}});await c.submit(job);await c.replay();assert.equal(runs,1);assert.equal(f.journal.status().pending,1);});
+test('only the exact persisted capture receipt releases the local retry', async t => {
+ const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true}));
+ let clock=0, calls=0;
+ const exact={row_id:'supabase-1',job_id:job.jobId,room_key:job.roomKey,room_revision:job.roomRevision,status:'ai_worker_error'};
+ const c=createIntakeCoordinator({...f,now:()=>clock,gateway:{get:async()=>null},dispatch:async()=>{
+  calls++;
+  return {ok:false,capture_handoff:calls===1?{...exact,room_revision:job.roomRevision+1}:exact};
+ }});
+ await c.submit(job);
+ assert.equal(f.journal.status().pending,1);
+ const [pending]=f.journal.pending();
+ clock+=61_000;
+ await c.replay();
+ clock+=61_000;
+ await c.replay();
+ assert.equal(calls,2);
+ assert.equal(f.journal.read(pending.id).proof.destination,'supabase_capture_recovery');
+ assert.equal(f.journal.status().pending,0);
+});
 test('legacy duplicate with no durable gateway proof is preserved for review',async t=>{const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true}));let runs=0;const c=createIntakeCoordinator({...f,gateway:{get:async()=>null},dispatch:async()=>runs++});await c.submit(job,{blocked:true});await c.replay();assert.equal(runs,0);assert.equal(f.journal.pending({limit:10})[0].event.kind,'review_required');});
 test('identity mismatch never dispatches or acknowledges',async t=>{const f=fixture();t.after(()=>fs.rmSync(f.directory,{recursive:true}));const c=createIntakeCoordinator({...f,gateway:{get:async()=>({room_key:'wrong'})},dispatch:()=>assert.fail()});assert.equal((await c.submit(job)).blocked,true);assert.equal(f.journal.pending()[0].event.kind,'review_required');});
 

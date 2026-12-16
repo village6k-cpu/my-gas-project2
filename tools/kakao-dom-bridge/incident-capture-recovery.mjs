@@ -20,3 +20,18 @@ export function isIncidentCaptureRetry(row = {}, freezeBefore, now = Date.now(),
   }
   return true;
 }
+export function captureFailureHandoff(job, policy, persistence) {
+  const row = persistence?.row;
+  const capture = row?.payload?.capture_retry;
+  const captureState = policy.retryable ? 'pending' : 'needs_review';
+  if (persistence?.ok !== true || !row?.id || row.payload?.gateway_dispatch
+    || row.event_hash !== (job.eventHash || job.jobId)
+    || row.room_key !== job.roomKey || row.payload?.jobId !== job.jobId
+    || Number(row.payload?.roomRevision) !== Number(job.roomRevision)
+    || row.status !== policy.status || capture?.state !== captureState
+    || capture?.stage !== 'before_gateway_enqueue') return null;
+  return {
+    row_id: row.id, job_id: job.jobId, room_key: job.roomKey,
+    room_revision: job.roomRevision, status: row.status
+  };
+}

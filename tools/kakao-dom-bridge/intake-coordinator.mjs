@@ -76,6 +76,12 @@ export function createIntakeCoordinator({journal,gateway,dispatch,schedule,now=D
      return hold('durable_intake_correlation_conflict');
     }
    }
+   const capture=result?.capture_handoff;
+   if(capture?.row_id&&capture.job_id===clean.jobId&&capture.room_key===clean.roomKey
+    && capture.room_revision===clean.roomRevision&&['ai_worker_error','needs_human_review'].includes(capture.status)){
+    journal.mark(row.id,{durable:true,destination:'supabase_capture_recovery',...capture});
+    return result;
+   }
    if(result?.durable===true){journal.mark(row.id,{durable:true,destination:'gateway',job_id:clean.jobId});return result;}
    next.set(row.id,now()+60000);return result;
   }finally{running.delete(row.id);if(ownsSlot)activeDispatches--;}
