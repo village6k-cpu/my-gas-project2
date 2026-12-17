@@ -2,7 +2,7 @@
 import fs from 'node:fs';import path from 'node:path';import {createHash} from 'node:crypto';import {fileURLToPath} from 'node:url';
 import {parseDecision,reconcileReservations,reconcileObligations} from './reconcile.mjs';
 import {publishReview} from './publish.mjs';
-import {readIngress,captureGaps} from './coverage.mjs';
+import {readIngress,captureGaps,uncapturedConfirmationAttempts} from './coverage.mjs';
 import {confirmedAttempts, bookingCaptureTail, continuedConfirmations, bookingGasClient, trackConfirmed} from './confirmed-bookings.mjs';
 import {publishConfirmedBookings,readResolvedBookingLink} from './confirmed-booking-publication.mjs';
 const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
@@ -59,6 +59,9 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
       }
       index[name]=entry;if(entry.job&&(Date.parse(entry.createdAt)>=cutoff||retainedRooms.has(entry.room)))jobs.push(entry.job);
     }
+    let ingress, ingressError;
+    try { ingress = readIngress({ queueDir, previous: previous.ingress, cutoff }); }
+    catch (error) { ingressError = error; }
     const readApp = async id => {
       const [trades, items] = await Promise.all([
         fetchRows(env,'village','trades','trade_id,customer_name,customer_phone,checkout_at,return_at,contract_status,updated_at','trade_id',fetchImpl,id),
@@ -71,7 +74,8 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
     const gas = bookingGasClient(env, fetchImpl);
     const confirmedBookings = await trackConfirmed({
       attempts: [...jobs.flatMap(job => job.confirmedAttempts || []),
-        ...continuedConfirmations(jobs, continuedConfirmationStart, now)], previous: previous.confirmedBookings,
+        ...continuedConfirmations(jobs, continuedConfirmationStart, now),
+        ...uncapturedConfirmationAttempts({ ingress: ingress || previous.ingress || {}, jobs, now })], previous: previous.confirmedBookings,
       trades: app?.trades, items: app?.items, search: gas.search, now, rawConfirmationStart,
       repairProjection: publish ? gas.repairProjection : undefined, readAppTrade: readApp,
       readResolvedLink: watch => readResolvedBookingLink(watch, env, fetchImpl)
@@ -94,6 +98,7 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
       });
     }
     if (appError) throw appError;
+    if (ingressError) throw ingressError;
     const { trades, items } = app;
     const [ledger, links] = await Promise.all([
       fetchRows(env,'village','equipment_ledger','equipment_id,name,aliases','equipment_id',fetchImpl),
@@ -102,7 +107,6 @@ export async function runAudit({envFile,queueDir,outputDir,now=new Date().toISOS
     const aliases=ledger.flatMap(r=>(Array.isArray(r.aliases)?r.aliases:[]).map(a=>[a,r.name]));
     for(const l of links){if(ledger.some(e=>e.equipment_id===l.equipment_id&&e.name===l.equipment_name))aliases.push([l.source_name,l.equipment_name]);}
     const report=reconcileReservations({jobs,trades,items,aliases,now,windowStart:new Date(cutoff).toISOString()});
-    const ingress=readIngress({queueDir,previous:previous.ingress,cutoff});
     const capture=captureGaps({ingress,jobs,inventory:read(path.join(outputDir,'room-inventory.json'),null),manualCaptures:read(path.join(outputDir,'manual-live-captures.json'),[]),now});
     report.coverage={...report.coverage,...capture.coverage};report.findings.push(...capture.gaps);report.verifiedKeys.push(...capture.verifiedKeys);
     const obligations=reconcileObligations({previous:previous.obligations,findings:report.findings,verifiedKeys:report.verifiedKeys,now});

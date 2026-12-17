@@ -169,3 +169,59 @@ test('a newer captured room tail preserves an explicit confirmation followed by 
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('an uncaptured staff confirmation stays actionable after the list preview changes', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reservation-preview-alert-'));
+  try {
+    const queueDir = path.join(dir, 'queue');
+    const outputDir = path.join(dir, 'out');
+    const envFile = path.join(dir, 'env.json');
+    fs.mkdirSync(path.join(queueDir, 'hermes-gateway'), { recursive: true });
+    fs.writeFileSync(envFile, JSON.stringify({
+      SUPABASE_URL: 'https://example.invalid', SUPABASE_SERVICE_ROLE_KEY: 'test',
+      AI_WORKER_PRICING_OWNER_SLACK_USER_ID: 'UOWNER', SLACK_CARD_MENTION_USER_IDS: 'UOWNER',
+      SLACK_BOT_TOKEN: 'test'
+    }));
+    const customerName = '테스트감독';
+    const event = (body, clock, receivedAt) => ({ roomKey: 'chat:41', customerName, receivedAt,
+      previewText: `중요 ${customerName} ${body} 오전 ${clock}` });
+    const events = [
+      event('네 잡아드렸습니다', '12:47', '2026-12-16T15:47:03Z'),
+      event('네 잡아드렸습니다', '12:47', '2026-12-16T15:47:14Z'),
+      event('로드도 부탁드립니다', '12:48', '2026-12-16T15:48:05Z'),
+      { ...event('1 네 잡아드렸습니다', '12:48', '2026-12-16T15:48:10Z'), roomKey: 'chat:42' },
+      { ...event('예약 확정됐나요?', '12:49', '2026-12-16T15:49:04Z'), roomKey: 'chat:43' }
+    ];
+    fs.writeFileSync(path.join(queueDir, 'events.ndjson'), events.map(row => JSON.stringify(row)).join('\n') + '\n');
+    const deliveries = [];
+    const fetchImpl = async (input, options) => {
+      const url = new URL(input);
+      if (url.hostname === 'slack.com') {
+        deliveries.push(JSON.parse(options.body));
+        return { ok: true, json: async () => ({ ok: true, ts: '1234567890.123456' }) };
+      }
+      if (url.pathname.endsWith('/work_items_v2')) {
+        return { ok: true, json: async () => [{ id: 'existing-review', state: 'open', version: 1,
+          payload: {}, summary: '이전 검토' }] };
+      }
+      return { ok: false, status: 503 };
+    };
+    const now = '2026-12-16T15:50:00Z';
+    for (let scan = 0; scan < 2; scan++) {
+      await assert.rejects(runAudit({ envFile, queueDir, outputDir, now, publish: true, fetchImpl }), /canonical_read_failed/);
+    }
+    assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0].channel, 'UOWNER');
+    assert.match(deliveries[0].text, /확답 문구.*상담 본문이 수집되지/);
+    const state = JSON.parse(fs.readFileSync(path.join(outputDir, 'state.json')));
+    assert.equal(state.confirmedBookings.length, 1);
+    const watch = state.confirmedBookings[0];
+    assert.equal(watch.sourceAt, '2026-12-16T15:47:00.000Z');
+    assert.equal(watch.firstSeen, now);
+    assert.equal(watch.state, 'open');
+    assert.equal(watch.pickup, null);
+    assert.equal(watch.tradeId, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -383,3 +383,17 @@ test('a recent staff hold followed by a customer acknowledgement starts a watch'
   captured.local_context.job.previewText = messages[2].text;
   assert.deepEqual(confirmedAttempts(captured), []);
 });
+
+test('staff linkage closes a list-only alert only after exact GAS and app readback', async () => {
+  const preview = { ...attempt, key: 'preview', operationId: 'preview-key', phone: '',
+    plan: [], pickup: null, dropoff: null, status: 'confirmation_preview_without_capture' };
+  const input = { attempts: [preview], now, trades: [trade], items, search,
+    readResolvedLink: async () => trade.trade_id };
+  const [unlinked] = await trackConfirmed({ ...input, readResolvedLink: async () => null });
+  const [mismatch] = await trackConfirmed({ ...input, items: items.slice(0, 1) });
+  const [verified] = await trackConfirmed(input);
+  assert.equal(unlinked.state, 'open');
+  assert.equal(mismatch.state, 'open');
+  assert.equal(verified.state, 'verified');
+  assert.equal(verified.verifiedTradeId, trade.trade_id);
+});

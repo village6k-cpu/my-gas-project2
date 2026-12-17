@@ -392,8 +392,25 @@ export async function trackConfirmed({
 
 async function checkRegistration(watch, trades, items, search, now, repairProjection, readAppTrade, readResolvedLink) {
   if (!watch.pickup) {
-    watch.reason = 'confirmed_plan_unavailable';
+    watch.reason = watch.status === 'confirmation_preview_without_capture'
+      ? watch.status : 'confirmed_plan_unavailable';
     watch.shouldNotify = true;
+    if (watch.reason === 'confirmation_preview_without_capture' && trades && items && readResolvedLink) {
+      // A staff/audit resolution explicitly links this list observation to an
+      // identified trade. Independently verify that live trade and all rows.
+      try {
+        const id = tradeId(await readResolvedLink(watch));
+        const trade = id && trades.find(row => row.trade_id === id && active(row.contract_status));
+        const schedule = trade && items.filter(row => row.trade_id === id
+          && !row.removed_at && row.checkout_state !== 'excluded');
+        if (schedule?.length && await verifyGas({
+          ...watch, tradeId: id, pickup: trade.checkout_at, dropoff: trade.return_at
+        }, { trade, schedule }, search)) {
+          Object.assign(watch, { state: 'verified', verifiedTradeId: id, verifiedAt: now,
+            reason: null, shouldNotify: false });
+        }
+      } catch { /* Preserve the open preview if a readback is unavailable. */ }
+    }
     return;
   }
   if (!trades || !items) {

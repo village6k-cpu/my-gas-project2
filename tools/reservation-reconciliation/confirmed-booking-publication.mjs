@@ -7,6 +7,7 @@ import { flushPricingOwnerNotices, queuePricingOwnerNotice } from '../ai-browser
 const active = new Set(['open', 'in_progress', 'snoozed']);
 const schema = 'village-confirmed-booking-owner-notice/v1';
 const reasons = {
+  confirmation_preview_without_capture: '카톡 목록에 확답 문구가 보이지만 상담 본문이 수집되지 않아 대여기간과 거래번호를 확인하지 못했습니다',
   confirmed_plan_unavailable: '카톡 확답을 확인했으나 대여기간과 거래번호를 아직 연결하지 못했습니다',
   app_trade_unverified: '헤이빌리에서 일치하는 거래번호 미확인',
   pending_request_no_trade: '확인요청만 저장됐고 등록 거래번호가 없습니다',
@@ -55,7 +56,9 @@ export function bookingNotice(watch, owner, now, kind = 'open') {
   const lines = [
     located ? '정정 · 카톡 확답 건의 실제 거래번호 확인'
       : cancelled ? '카톡 확답 건 후속 취소 확인' : verified ? '카톡 확답 건 등록 확인 완료'
-      : kind === 'deadline' ? '반출 임박 · 카톡 확답 건 등록 확인 필요' : '긴급 · 카톡 확답 건 예약 등록 확인 필요',
+      : kind === 'deadline' ? '반출 임박 · 카톡 확답 건 등록 확인 필요'
+      : watch.status === 'confirmation_preview_without_capture' ? '긴급 · 카톡 목록의 확답 문구 원문 확인 필요'
+      : '긴급 · 카톡 확답 건 예약 등록 확인 필요',
     '고객: ' + clean(watch.customer),
     '반출: ' + displayTime(pickup) + (pickup ? ' KST' : ''),
     '확인요청: ' + (watch.requestId || '미확인'),
@@ -76,7 +79,8 @@ export function bookingNotice(watch, owner, now, kind = 'open') {
 }
 
 export function bookingWork(watch, now) {
-  const title = '카톡 확답 · 실제 예약 등록 확인 필요';
+  const title = watch.status === 'confirmation_preview_without_capture'
+    ? '카톡 확답 문구 · 상담 원문 및 거래번호 확인 필요' : '카톡 확답 · 실제 예약 등록 확인 필요';
   const reason = reasons[watch.reason] || '등록 결과 미확인';
   const pickup = watch.pickup || watch.pickupHint;
   const summary = `반출 ${displayTime(pickup)} · ${watch.requestId || '확인요청 번호 미확인'} · ${reason}`;
