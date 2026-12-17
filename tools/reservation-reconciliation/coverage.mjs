@@ -4,7 +4,8 @@ import fs from 'node:fs';import path from 'node:path';import {createHash} from '
 export function readIngress({queueDir,previous={files:{},rooms:{}},cutoff}){
   const files={},rooms={...previous.rooms};
   const confirmationPreviews={...previous.confirmationPreviews};
-  const cursors = previous.confirmationPreviews ? previous.files : {};
+  const previewVersion = 1;
+  const cursors = previous.confirmationPreviewVersion === previewVersion ? previous.files : {};
   let bytesRead=0;
   for(const name of fs.readdirSync(queueDir).filter(n=>/^(events|initial-scans|backstop-events)\.ndjson(?:\.|$)/.test(n))){
     const file=path.join(queueDir,name),stat=fs.statSync(file),old=cursors[name];
@@ -25,7 +26,7 @@ export function readIngress({queueDir,previous={files:{},rooms:{}},cutoff}){
   for (const [key, preview] of Object.entries(confirmationPreviews)) {
     if (Date.parse(preview.sourceAt) < cutoff) delete confirmationPreviews[key];
   }
-  return {files,rooms,confirmationPreviews,bytesRead};
+  return {files,rooms,confirmationPreviews,confirmationPreviewVersion:previewVersion,bytesRead};
 }
 function inventoryMessageAt(row,capturedAt){
   const date=new Date(Date.parse(capturedAt)+9*3600000).toISOString().slice(0,10),year=Number(date.slice(0,4));
