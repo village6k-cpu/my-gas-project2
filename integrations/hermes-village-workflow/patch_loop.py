@@ -18,6 +18,7 @@ def patch_loop(source):
                                 messages=messages,
                                 response=final_response,
                                 attempts=village_workflow_attempts,
+                                context=getattr(agent, "ephemeral_system_prompt", None),
                             )
                         if not village_nudge:
                             village_correction = correct_unverified_completion(
@@ -44,7 +45,12 @@ def patch_loop(source):
 
 """
     if "from agent.village_workflow import build_nudge" in source:
-        return source
+        if rule in source:
+            return source
+        previous = rule.replace('                                context=getattr(agent, "ephemeral_system_prompt", None),\n', '')
+        if source.count(previous) != 1:
+            raise ValueError("Unknown version of Village stop check")
+        return source.replace(previous, rule, 1)
     return source.replace(counter, counter + "    village_workflow_attempts = 0\n", 1).replace(
         anchor, rule + anchor, 1
     )

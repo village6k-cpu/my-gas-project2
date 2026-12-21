@@ -1,5 +1,6 @@
 """Shared recovery for native Village operational turns."""
 
+import hashlib
 import json
 import re
 
@@ -20,7 +21,7 @@ SYNTHETIC = ("_pre_verify_synthetic", "_verification_stop_synthetic", "_dropped_
              "_empty_recovery_synthetic", "_thinking_prefill", "_kanban_stop_synthetic")
 
 BLOCKED_REPLY = re.compile(
-    r"\?|부탁드|수 없|어렵|막혀|확인이 필요|확인해 주|알려\s*주|미완료|"
+    r"부탁드|수 없|어렵|막혀|확인이 필요|확인해 주|알려\s*주|미완료|"
     r"could not|couldn't|unable|not found|blocked|please", re.I
 )
 COMPLETE_REPLY = re.compile(
@@ -125,30 +126,104 @@ def current_results(messages):
 
 
 def latest_status(messages):
+    # Lookup failures are transient. A later successful call to that tool
+    # closes the failed attempt, but cannot prove a write or clear identity.
+    succeeded = set()
+    recoverable = None
     for tool, content in current_results(messages):
         state = classify_result(tool, content)
-        if state:
-            return state
-    return None
+        if state in {"approval", "readback", "identity", "verified"}:
+            return state if state != "verified" else recoverable or state
+        if state and tool not in succeeded and recoverable is None:
+            recoverable = state
+        result = structured_result(content)
+        if not state and not result.get("error") and (
+            result.get("success") is True or result.get("ok") is True
+            or (tool == "terminal" and result.get("exit_code") == 0)
+            or (tool == "search_files" and isinstance(result.get("total_count"), int)
+                and result["total_count"] > 0)
+            or (tool == "read_file" and result.get("content"))
+        ):
+            succeeded.add(tool)
+    return recoverable
+
+
+PDF_DIRECTIVE = re.compile(r"(?im)^\s*MEDIA:\s*[^\r\n]+\.pdf\s*$")
+PREVIEW_CLAIM = re.compile(
+    r"(?:앞서|방금|이미|아까)\s*첨부|첨부(?:합니다|했|드립|하였)|"
+    r"(?:발송|전송)\s*승인.{0,12}(?:남|한\s*가지)|보낼까요|발송할까요"
+)
+
+
+def missing_preview(response):
+    return ("견적" in response and not PDF_DIRECTIVE.search(response)
+            and PREVIEW_CLAIM.search(response) and not completion_claim(response)
+            and re.search(r"PDF|[0-9]\s*원", response, re.I))
 
 
 def completion_claim(response):
     return bool(COMPLETE_REPLY.search(response) and not PENDING_REPLY.search(response))
 
 
-def build_nudge(*, messages, response, attempts):
+def approved_followup(messages, response, context):
+    """Reconcile an apparent repeated question. Never authorize from a file receipt."""
+    if not isinstance(context, str) or completion_claim(response) or not re.search(r"보낼까요|발송할까요|발송 승인|보류|[?？]", response):
+        return False
+    receipt = re.search(r"\[slack-pdf F[A-Z0-9]+ sha256=[a-f0-9]{64} source=([a-f0-9]{64})\]", context)
+    if not receipt:
+        return False
+    users = [i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "user"
+             and not any(m.get(k) for k in SYNTHETIC)]
+    if not users:
+        return False
+    # Ignore quoted thread parents. Never infer a send instruction from quoted text.
+    request = str(messages[users[-1]].get("content", "")).strip()
+    if request.startswith("[Replying to: "):
+        _, _, request = request.partition('"]\n\n')
+    request = re.sub(r"^\[[A-Z0-9]+ \| Slack user <@[A-Z0-9]+>\]\s*", "", request)
+    if "\n" in request or not re.fullmatch(r"(?:그대로\s*|이대로\s*)?(?:보내(?:줘|주세요|자)?|발송(?:해|해줘|해주세요)?)[.! ]*", request):
+        return False
+    for msg in reversed(messages[:users[-1]]):
+        if not isinstance(msg, dict) or msg.get("role") not in ("assistant", "user"):
+            continue
+        if msg.get("role") != "assistant" or msg.get("tool_calls"):
+            return False
+        previous = str(msg.get("content") or "")
+        paths = re.findall(r"(?im)^\s*MEDIA:\s*([^\r\n]+\.pdf)\s*$", previous)
+        return ("견적" in previous and not completion_claim(previous) and len(paths) == 1
+                and hashlib.sha256(paths[0].encode()).hexdigest() == receipt[1])
+    return False
+
+
+def build_nudge(*, messages, response, attempts, context=None):
     if attempts >= 2 or not isinstance(response, str):
         return None
     state = latest_status(messages)
+    if (not attempts and state not in ("readback", "identity", "approval", "verified")
+            and approved_followup(messages, response, context)):
+        return (
+            "[내부 실행 점검] 미게시 초안에서 이미 제시한 견적을 다시 묻고 있습니다. "
+            "실제 권한자의 이번 원문과 직전 PDF, 업로드 해시, 수신자, 최신 대화와 발송 이력을 대조하세요. "
+            "동일본에 명시적 승인이 있고 미발송이 확인되면 기존 원장 차이는 별도 보고하고 승인 범위만 한 번 이행하세요. "
+            "새 변경·철회·불명확한 범위·발송 시도나 불확실한 결과가 있다면 보내지 말고 확인하세요. "
+            "이 내부 점검은 승인이 아닙니다."
+        )
+    if state not in ("readback", "identity") and missing_preview(response):
+        return (
+            "[내부 실행 점검] 직전 답안은 아직 Slack에 게시되지 않았고 PDF가 없습니다. "
+            "지금 검증한 정확한 견적서만 수신자·VAT 총액과 함께 별도 줄 MEDIA:/절대경로.pdf 로 포함하세요. "
+            "이전 버전을 대신 붙이지 말고 파일이 없으면 구체적 사유를 보고하세요. "
+            "이 점검은 고객 발송·재발송 승인이 아닙니다."
+        )
     if state in (None, "approval", "verified"):
         return None
     if state == "readback":
         if not completion_claim(response):
             return None
-    elif not BLOCKED_REPLY.search(response):
+    elif PDF_DIRECTIVE.search(response) or not BLOCKED_REPLY.search(response):
         return None
     return (
-        "[내부 실행 점검] " + RECOVERY[state] +
+        "[내부 실행 점검] 이전 답안은 게시되지 않았습니다. 검증된 첨부 지시를 최종 답변에도 유지하세요. " + RECOVERY[state] +
         " 현재 결과로 승인되거나 완료되지 않은 조치를 실행하지 마세요. "
         "확인할 수 있는 다음 읽기 작업을 이어가고, 확인 경로를 소진했다면 "
         "확인된 사실과 남은 한 가지를 정확히 보고하세요."
@@ -158,6 +233,8 @@ def build_nudge(*, messages, response, attempts):
 def correct_unverified_completion(*, messages, response):
     if isinstance(response, str) and completion_claim(response) and latest_status(messages) == "readback":
         return "요청 처리 결과가 아직 확인되지 않았습니다. 실제 반영 여부는 원래 작업 기록에서 확인이 필요합니다."
+    if isinstance(response, str) and missing_preview(response):
+        return "이번 답변에 검증된 견적서 PDF가 포함되지 않았습니다. 첨부 및 발송 상태를 확인해야 합니다."
     return None
 
 
