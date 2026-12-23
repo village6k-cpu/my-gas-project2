@@ -103,7 +103,7 @@ test('registration stage applies accessory context only from its own request and
   assert.equal(c.stage().prices[0], 5000);
   c.allData[1][0] = 'RQ-1';
   assert.equal(c.stage().prices[0], 0);
-  assert.equal(c.stage().notes[0], '[정식상품]릴선');
+  assert.equal(c.stage().notes[0], '[단가확정:무상]\n[정식상품]릴선');
   assert.equal(c.allData[0][5], '릴선 - 1ea'); assert.equal(c.allData[0][6], 2);
 });
 
@@ -141,4 +141,16 @@ test('touch catalog options prevent input blur before click; name editor commits
  const option=tree.props.children[0][0];assert.equal(typeof option.props.onPointerDown,'function');
  option.props.onPointerDown({pointerType:'touch',preventDefault(){prevented=true;}});assert(prevented);option.props.onClick();assert.equal(saved,item.name);
  assert.match(ui,/saveValue\(exactMatch\?\.name \?\? q, !exactMatch\)/);
+});
+
+test('approved zero wagon and extra-only memory/battery rates keep the standalone prohibition', () => {
+  const {c, lookup} = harness();
+  lookup.prices['웨건'] = 0;
+  assert.equal(c.requireSetMasterPrice_('웨건', lookup, {names:['웨건']}), 0);
+  for (const [name, price] of [['SD카드 128GB',10000], ['NP-FZ100',5000], ['BP 배터리 세트',15000], ['970 배터리',0]]) {
+    lookup.items[name] = true;
+    lookup.prices[name] = price;
+    assert.throws(() => c.requireSetMasterPrice_(name, lookup, {names:[name]}), /개별 대여 불가/);
+    assert.equal(c.requireSetMasterPrice_(name, lookup, {names:['소니 FX3 바디세트',name]}), price);
+  }
 });
