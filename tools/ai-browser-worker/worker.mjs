@@ -822,6 +822,8 @@ CLAUDE COWORKER POLICY TO CARRY FORWARD:
 - 예약/가격/FAQ/무시를 AI가 분류한다. 미리보기 텍스트만으로 예약·가격·FAQ를 확정하지 않는다.
 - 킬 스위치 상태는 paused / price_paused / active 중 하나다. paused면 실제 자동 발송은 중단하고 시트/처리판 기록은 계속한다. price_paused면 가격 자동 응답만 중단한다.
 - CURRENT_CONFIRMED_POLICY가 최신 FAQ/정책 기준이다. RAG가 충돌하면 현재 정책으로 고치고, 없는 정책 FAQ는 high/retrieved RAG로 보강하거나 draft_only/follow_up.
+- 단가 미확정으로 넘기기 전에 대화의 최종 변경, 반출 내역과 village_read catalog에서 홈페이지 표기·판매상품별칭·정식 상품을 대조한다. 한 상품으로 확인되면 G열 단가(명시된 0원 포함)를 쓴다. 구성이 다른 유사 상품은 자동 선택하지 않는다. 모델만 모호하면 직원에게 두 후보를 제시해 한 번만 묻고 같은 거래의 답을 적용한다. 예를 들어 플로우텍 에이스 M은 ‘최종 삼각대가 셔틀러 플로우텍인가요, 셔틀러 에이스 M인가요?’라고 묻는다. 300D는 미보유다.
+- 배터리·메모리 단독 대여 금지. 캠코더당 메모리 1장, FX3/A7S3/A7M5/FX6 대당 2장, NP-FZ100 사용 바디당 기본 3개 포함. 총 요청량에서는 포함 수량을 한 번만 빼고 명시적 추가분은 그대로 사용한다. SD 128GB 초과분 장당 10,000원, NP-FZ100 초과분 개당 5,000원. 기본분은 세트 구성품으로 유지하고 별도 청구 행에는 초과 수량만 넣는다. 과거 무상 예외는 새 거래에 적용하지 않는다. 인디7 케이지 세팅은 본체 1대이며 같은 본체에 중복 청구하지 않는다.
 - 가격은 세트마스터 G열 단가·고객할인(현재 대화 우선, 없으면 동일 고객DB)·장기할인으로 계산한다. 청구 라인은 별도 과금 품목이며 세트 전체가 1개다. 세트 구성품·포함 액세서리(AC라인, 소프트박스, 케이블 등)는 청구 라인이 아니므로 단가 0·미등록(❓)·모델선택 필요 표시가 있어도 가격 근거를 깨지 않는다 — 그런 표시는 등록 절차 이슈일 뿐이다. 요청된 모든 청구 라인의 단가가 세트마스터/시트에서 확인되고 금액 산식대로 계산됐을 때만 safetyClass="sensitive_commitment" + grounding="authoritative_sheet"로 auto_send 가능. 일부 청구 라인의 단가를 못 찾았으면 부분합계를 전체 금액처럼 안내하지 말고 초안/follow_up. price_paused면 가격 자동발송 금지.
 - 서류(계약서/견적서/세금계산서/거래명세서)는 계산 생략 금지. 거래ID는 계약마스터+스케줄상세 대표/단품 L열 단가로 수량×일수×단가 계산; RQ는 확인요청 결과+세트마스터 단가로 부분계산하고 미등록/단가불명은 "미계산/확인 필요"로 표시한다.
 -반복견적=내예약 견적 안내
@@ -2945,24 +2947,49 @@ function shouldCalculateForFollowUp(row = {}) {
   return /(계약서|견적서|세금계산|거래명세|결제|금액|정산|서류)/.test(followUpCombinedText(row));
 }
 
+function priceQuestion(item) {
+  const name = item.name + ' x' + item.qty;
+  if (/플로우텍/i.test(name) && /(?:에이스|ace)\s*m/i.test(name)) {
+    return name + ' — 최종 삼각대가 셔틀러 플로우텍인가요, 셔틀러 에이스 M인가요?';
+  }
+  if (/^(?:어퓨[처쳐]\s*)?300D$/i.test(item.name)) return name + ' — 미보유 장비입니다. 실제 대체 모델을 확인해 주세요.';
+  return name;
+}
+
 async function fetchSetMasterPrice(config = {}, name = '') {
   const query = text(name).trim();
-  if (!query) return null;
-  const results = await fetchGasSearch(config, '세트마스터', 1, query);
-  const rows = results.map((entry) => Array.isArray(entry?.data) ? entry.data : []);
-  const exact = rows.filter((row) => text(row[0]).trim() === query && parseNumber(row[6], 0) > 0);
-  const exactStandalone = exact.find((row) => !text(row[1]).trim());
-  if (new Set(exact.map(row => parseNumber(row[6], 0))).size > 1) return null;
-  // GAS search is substring-like: searching a component bundle such as
-  // "메모리*1 / 배터리*2 / ..." can return its parent set row (e.g. 소니 Z90).
-  // For calculation enrichment, do not price non-exact hits as separate billable
-  // items; otherwise expanded components double-count the parent set.
-  const chosen = exactStandalone || exact[0];
-  if (!chosen) return null;
-  return {
-    name: text(chosen[0]).trim() || query,
-    price: parseNumber(chosen[6], 0)
-  };
+  if (!query || /(?:\*\s*\d+.*\/|^세트구성품)/.test(query) || (/플로우텍/i.test(query) && /(?:에이스|ace)\s*m/i.test(query))) return null;
+  // Column A searches product names only. GAS adds the canonical product
+  // for reviewed names. Never accept an arbitrary substring or component.
+  const results = await fetchGasSearch(config, '세트마스터', 'A', query);
+  const key = value => text(value).normalize('NFC').toLowerCase().replace(/\s+/g, '');
+  const rows = results.filter(entry => Array.isArray(entry?.data) && text(entry.data[0]).trim());
+  let matches = rows.filter(({data,matchedProduct}) =>
+    text(data[0]).trim() === query || matchedProduct === text(data[0]).trim());
+  if (!matches.length && rows.length) {
+    // Older deployments have no matchedProduct field. Their resolver ignores
+    // whitespace, but substring search preserves it. Confirm the same product
+    // with a spacing variant which cannot be a literal hit in column A.
+    const chars = Array.from(key(query));
+    if (chars.length < 2) return null;
+    const probe = chars.join('  ');
+    const verified = await fetchGasSearch(config, '세트마스터', 'A', probe);
+    const names = new Set(verified.map(entry => text(entry?.data?.[0]).trim())
+      .filter(value => value && !value.toLowerCase().includes(probe)));
+    matches = rows.filter(({data}) => names.has(text(data[0]).trim()));
+  }
+  const names = new Set(matches.map(entry => text(entry.data[0]).trim()));
+  if (names.size !== 1) return null;
+  const prices = new Set();
+  for (const {data} of matches) {
+    const raw = String(data[6] ?? '').trim();
+    if (!raw) continue;
+    if (!/^(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(raw)) return null;
+    const price = Number(raw.replace(/,/g, ''));
+    if (!Number.isSafeInteger(price)) return null;
+    prices.add(price);
+  }
+  return prices.size === 1 ? {name:[...names][0], price:[...prices][0]} : null;
 }
 
 async function fetchVerifiedReferralRate(config, id, phone) {
@@ -2988,15 +3015,26 @@ async function buildContractCalculation(config = {}, tradeId = '') {
     parentName: text(row[2]).trim(),
     name: text(row[3] || row[2]).trim(),
     qty: parseNumber(row[4], 1) || 1,
+    confirmedFree: row[11] === 0 && /^\[단가확정:무상\]$/m.test(text(row[10])),
     price: parseNumber(row[11], 0)
   }));
   const pricedItems = scheduleItems.filter((item) => item.name && item.price > 0);
-  const pricedParentNames = new Set(pricedItems.map((item) => item.parentName).filter(Boolean));
-  // A zero-priced expanded component belongs to its priced parent set. A
-  // zero-priced standalone row is an incomplete billable item and must never be
-  // silently dropped from a customer total.
+  // Existing API versions wrote numeric zero without a note. Only accept
+  // those standalone rows if the current master independently confirms zero.
+  const unmarked = scheduleItems.filter((item, index) => item.name && !item.confirmedFree
+    && (!item.parentName || item.parentName === item.name) && schedule[index][11] === 0
+    && !text(schedule[index][10]).includes('[단가확인필요]'));
+  for (let offset = 0; offset < unmarked.length; offset += 4) {
+    await Promise.all(unmarked.slice(offset, offset + 4).map(async item => {
+      const info = await fetchSetMasterPrice(config, item.name).catch(() => null);
+      item.confirmedFree = info?.price === 0;
+    }));
+  }
+  const includedItems = scheduleItems.filter(item => item.confirmedFree);
+  const pricedParentNames = new Set([...pricedItems, ...includedItems].map((item) => item.parentName).filter(Boolean));
+  // An unverified standalone zero must still block a total.
   const unresolvedItems = scheduleItems
-    .filter((item) => item.name && item.price <= 0 && (
+    .filter((item) => item.name && !item.confirmedFree && item.price <= 0 && (
       !item.parentName
       || item.parentName === item.name
       || !pricedParentNames.has(item.parentName)
@@ -3021,6 +3059,7 @@ async function buildContractCalculation(config = {}, tradeId = '') {
     discountType: text(contract[10]).trim() || '일반',
     period: `${normalizeDatePart(first[5])} ${normalizeTimePart(first[6])} ~ ${normalizeDatePart(first[7])} ${normalizeTimePart(first[8])}`.replace(/\s+/g, ' ').trim(),
     pricedItems,
+    includedItems,
     unresolvedItems,
     payment
   };
@@ -3043,7 +3082,7 @@ async function buildConfirmRequestCalculation(config = {}, reqID = '') {
   if (!start || !end || end <= start) return { kind: 'confirm_request', reqID, error: 'incomplete_quote_period' };
   const days = calcRentalDaysForQuote(first['반출일'], first['반출시간'], first['반납일'], first['반납시간']);
   const items = [];
-  const unresolved = [];
+  const unresolved = [], includedItems = [];
   for (const row of rows) {
     // Q is the authoritative parent-set marker; expanded accessories are not
     // additional billable lines even when they have their own catalog price.
@@ -3053,7 +3092,8 @@ async function buildConfirmRequestCalculation(config = {}, reqID = '') {
     const qty = parseNumber(row['수량'], 1) || 1;
     let priceInfo = null;
     try { priceInfo = await fetchSetMasterPrice(config, name); } catch {}
-    if (priceInfo?.price > 0) {
+    if (priceInfo?.price === 0) includedItems.push({name,qty,price:0});
+    else if (priceInfo?.price > 0) {
       items.push({
         name,
         qty,
@@ -3090,6 +3130,7 @@ async function buildConfirmRequestCalculation(config = {}, reqID = '') {
     discountType,
     period: `${normalizeDatePart(first['반출일'])} ${normalizeTimePart(first['반출시간'])} ~ ${normalizeDatePart(first['반납일'])} ${normalizeTimePart(first['반납시간'])}`.replace(/\s+/g, ' ').trim(),
     pricedItems: items,
+    includedItems,
     unresolvedItems: unresolved,
     payment: baseAmount ? payment : null,
     availabilityLines: rows.map((row) => `${text(row['장비or세트명']).trim()}: ${text(row['결과']).trim()} ${text(row['상세']).trim()}`.trim()).filter(Boolean)
@@ -3213,23 +3254,24 @@ export async function executeVillageReadOnlyLookup(config = {}, request = {}) {
       const conversationDiscount = normalizeCustomerDbDiscountType(quote.discount_type);
       const discount = conversationDiscount || customer.discountType || '일반';
       const days = calcRentalDaysForQuote(quote.start_date,quote.start_time,quote.end_date,quote.end_time);
-      const pricedItems = [], unresolvedItems = [];
+      const pricedItems = [], unresolvedItems = [], includedItems = [];
       for (let offset = 0; offset < quote.items.length; offset += 4) {
         const batch = quote.items.slice(offset, offset + 4);
         const prices = await Promise.all(batch.map(item => fetchSetMasterPrice(config, item.name)));
         batch.forEach((item, index) => {
           const price = prices[index];
           if (price?.price > 0) pricedItems.push({name:item.name,qty:item.quantity,price:price.price});
+          else if (price?.price === 0) includedItems.push({name:item.name,qty:item.quantity,price:0});
           else unresolvedItems.push({name:item.name,qty:item.quantity});
         });
       }
       const baseAmount = pricedItems.reduce((sum,item) => sum + item.qty * item.price * days, 0);
       calculation = {kind:'catalog',customer:quote.customer_name,discountType:discount,
         customerDiscountSource:conversationDiscount ? 'conversation' : (customer.discountType ? 'customer_db' : 'default'),
-        pricedItems,unresolvedItems,
+        pricedItems,includedItems,unresolvedItems,
         payment:unresolvedItems.length ? null : calculateVillagePayment(baseAmount,days,discount)};
     }
-    const unresolved = (calculation?.unresolvedItems || []).map(item => item.name + ' x' + item.qty);
+    const unresolved = (calculation?.unresolvedItems || []).map(priceQuestion);
     const complete = Boolean(calculation && !calculation.error && calculation.payment
       && !unresolved.length && calculation.payment.finalVatIncluded > 0);
     // Keep the verified amount and its basis before variable-length details.
@@ -3374,12 +3416,12 @@ export async function buildAuthoritativePriceVerification(config = {}, decision 
 
 function formatCalculationLine(calc = {}) {
   if (calc.kind === 'contract') {
-    const unresolved = (calc.unresolvedItems || []).map((item) => `${item.name} x${item.qty}`).join(', ');
+    const unresolved = (calc.unresolvedItems || []).map(priceQuestion).join(', ');
     if (calc.error) return `거래 ${calc.tradeId}: 금액 계산 실패(${calc.error})${unresolved ? ` / 미계산 ${unresolved}` : ''}`;
     return `거래 ${calc.tradeId}: 계산 가능 항목 정가 ${formatMoney(calc.payment.baseAmount)} → 할인 후 ${formatMoney(calc.payment.discountedAmount)} → VAT 포함 ${formatMoney(calc.payment.finalVatIncluded)} (${calc.payment.days}일, ${discountLabel(calc.payment)})${unresolved ? ` / 미계산 ${unresolved}` : ''}`;
   }
   if (calc.kind === 'confirm_request') {
-    const unresolved = (calc.unresolvedItems || []).map((item) => `${item.name} x${item.qty}`).join(', ');
+    const unresolved = (calc.unresolvedItems || []).map(priceQuestion).join(', ');
     if (!calc.payment) return `RQ ${calc.reqID}: 계산 가능한 단가 없음${unresolved ? ` / 미계산 ${unresolved}` : ''}`;
     return `RQ ${calc.reqID}: 계산 가능 항목 정가 ${formatMoney(calc.payment.baseAmount)} → VAT 포함 ${formatMoney(calc.payment.finalVatIncluded)} (${calc.payment.days}일, ${discountLabel(calc.payment)})${unresolved ? ` / 미계산 ${unresolved}` : ''}`;
   }
@@ -3390,7 +3432,7 @@ function buildCalculationPayload(calculations = []) {
   const lines = calculations.map(formatCalculationLine).filter(Boolean);
   const unresolved = calculations
     .flatMap((calc) => calc.unresolvedItems || [])
-    .map((item) => `${item.name} x${item.qty}`);
+    .map(priceQuestion);
   const totalVatIncluded = calculations.reduce((sum, calc) => sum + (calc.payment?.finalVatIncluded || 0), 0);
   return {
     calculations,

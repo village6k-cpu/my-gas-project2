@@ -9144,6 +9144,7 @@ function rentalAccessoryKind_(name, lookup) {
   if (key === '릴선' || key === '릴선-1ea') return 'extension';
   if (key === '샌드백') return 'sandbag';
   if (key === '웨건') return 'wagon';
+  if (/^(?:sd카드128gb|bp배터리세트|970배터리\(전체\))$/.test(key)) return 'restricted';
   // 충전기/어댑터/더미는 배터리 자체와 구분한다. 세트 구성품은 이 가격함수를 호출하지 않는다.
   if (!/충전|charger|더미|dummy|어댑터|adapter|리더|reader/.test(key) &&
       (/배터리$|battery$/.test(key) || /^(?:np-f(?:z)?|bp-u)\d+/.test(key) ||
@@ -9172,6 +9173,7 @@ function resolveRentalAccessoryPrice_(name, lookup, context) {
   var settlement = String(context.settlementStatus || '').trim().toLowerCase();
   if (settlement === '무상' || settlement === 'free') return 0;
   if (settlement === '유상' || settlement === 'paid' || kind === 'restricted') return null;
+  if (kind === 'wagon' && lookup.prices['웨건'] === 0 && !(lookup.priceErrors && lookup.priceErrors['웨건'])) return 0;
   if (kind === 'wagon') throw new Error('대여 정책 확인 필요: 웨건 — 유상 장비 대여 5만원 기준의 기간·할인 적용을 확인하세요');
   var canonical = resolveSetMasterProduct_(name, lookup).canonicalName;
   if (!canonical) throw new Error('세트마스터 정식 상품 확인 필요: ' + name);
@@ -10155,12 +10157,14 @@ function dashboardAddEquipments(tid, entries, options) {
     }
     var newRows = [];
     rowSpecs.forEach(function(spec) {
+      var priceNote = spec.pricingPending ? "[단가확인필요]" : (spec.canonicalName && spec.canonicalName !== spec.name ? "[정식상품]" + spec.canonicalName : "");
+      if (!spec.pricingPending && spec.price === 0) priceNote = "[단가확정:무상]" + (priceNote ? "\n" + priceNote : "");
       if (spec.components.length > 0) {
         maxN++;
         newRows.push([
           tid + "-" + String(maxN).padStart(2, "0"),
           tid, spec.name, spec.name, spec.qty, 반출일, 반출시간, 반납일, 반납시간,
-          "대기", spec.pricingPending ? "[단가확인필요]" : (spec.canonicalName && spec.canonicalName !== spec.name ? "[정식상품]" + spec.canonicalName : ""), spec.price, 예약자명
+          "대기", priceNote, spec.price, 예약자명
         ]);
         spec.components.forEach(function(component) {
           maxN++;
@@ -10176,7 +10180,7 @@ function dashboardAddEquipments(tid, entries, options) {
         newRows.push([
           tid + "-" + String(maxN).padStart(2, "0"),
           tid, setMasterName, spec.name, spec.qty, 반출일, 반출시간, 반납일, 반납시간,
-          "대기", spec.pricingPending ? "[단가확인필요]" : (spec.canonicalName && spec.canonicalName !== spec.name ? "[정식상품]" + spec.canonicalName : ""), spec.price, 예약자명
+          "대기", priceNote, spec.price, 예약자명
         ]);
       }
     });
@@ -17850,6 +17854,9 @@ function registerByReqID(sheet, triggerRow, registerOptions) {
       registrationPriceNotes[i] = '[단가확인필요]';
     } else if (priceResolution.canonicalName !== String(allData[i][5] || '').trim()) {
       registrationPriceNotes[i] = '[정식상품]' + priceResolution.canonicalName;
+    }
+    if (!priceResolution.pricingPending && priceResolution.unitPrice === 0) {
+      registrationPriceNotes[i] = '[단가확정:무상]' + (registrationPriceNotes[i] ? '\n' + registrationPriceNotes[i] : '');
     }
   });
 

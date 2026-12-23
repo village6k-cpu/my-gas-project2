@@ -1623,8 +1623,10 @@ function searchSheet(sheetName, col, query) {
     } else {
       match = row.some(cell => String(cell).toLowerCase().includes(queryLower));
     }
-    if (match || (canonical && String(row[0]).trim() === canonical)) {
+    const matched = canonical && String(row[0]).trim() === canonical;
+    if (match || matched) {
       results.push({
+        ...(matched && sheetName === '세트마스터' ? {matchedProduct: canonical} : {}),
         row: idx + 2,
         data: row.map(cell => {
           if (cell instanceof Date) {
