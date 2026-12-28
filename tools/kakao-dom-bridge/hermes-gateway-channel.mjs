@@ -423,6 +423,29 @@ function exactReplyReadbackForAudit(job) {
     : null;
 }
 
+const kakaoQueueClock = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+});
+
+function isCurrentStartupObservation(event) {
+  if (event.reason !== 'startup_catchup' || event.recoveryOf) return false;
+  const clock = /^(오전|오후)\s*(0?[1-9]|1[0-2]):([0-5]\d)$/.exec(String(event.displayTime || '').trim());
+  const detectedAt = Date.parse(event.detectedAt);
+  if (!clock || !Number.isFinite(detectedAt)) return false;
+  const [hour, minute] = kakaoQueueClock.format(detectedAt).split(':').map(Number);
+  const previewMinutes = (Number(clock[2]) % 12 + (clock[1] === '오후' ? 12 : 0)) * 60 + Number(clock[3]);
+  const age = hour * 60 + minute - previewMinutes;
+  // A trailing Kakao clock denotes today; dated history and future clocks stay in recovery order.
+  return age >= 0 && age <= 20;
+}
+
+function claimPriority(job) {
+  const events = job.local_context?.job?.events;
+  if (!Array.isArray(events) || !events.length || events.some((event) => event.recoveryOnly !== true)
+    || events.some(isCurrentStartupObservation)) return 0;
+  return events.some((event) => event.recoveryOf) ? 1 : 2;
+}
+
 export function createHermesGatewayChannel({ directory, leaseMs = 300000, maxAttempts = 2, now = Date.now, storage = {}, heldJobs = [], freezeBefore = null } = {}) {
   const queueDirectory = path.join(requiredString(directory, 'directory'), 'hermes-gateway');
   const leaseDuration = Number(leaseMs);
@@ -784,7 +807,7 @@ export function createHermesGatewayChannel({ directory, leaseMs = 300000, maxAtt
     const activeRooms = new Set([...jobs.values()].filter((job) => job.state === 'claimed' && isAuthoritative(job)).map((job) => job.room_key));
     const candidate = [...jobs.values()]
       .filter((job) => !isHeldJob(job) && job.state === 'ready' && isAuthoritative(job) && !activeRooms.has(job.room_key))
-      .sort((left, right) => left.queue_order - right.queue_order)[0];
+      .sort((left, right) => claimPriority(left) - claimPriority(right) || left.queue_order - right.queue_order)[0];
     if (!candidate) return null;
     const nowMs = currentTime();
     return clone(await update(candidate, {

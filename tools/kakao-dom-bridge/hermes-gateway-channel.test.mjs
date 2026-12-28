@@ -11,6 +11,30 @@ function event(jobId, roomKey, roomRevision, detectedAt = '2026-08-21T00:00:00.0
   return { job_id: jobId, room_key: roomKey, room_revision: roomRevision, detected_at: detectedAt };
 }
 
+test('fresh Kakao startup catch-up keeps its place ahead of later live jobs and after earlier live jobs', async () => {
+  await withChannel(async ({ channel }) => {
+    const detectedAt = '2026-11-30T11:30:29.006Z';
+    for (const [job, events] of [
+      ['dated-history', [{ reason: 'startup_catchup', recoveryOnly: true, displayTime: '11월 29일', detectedAt }]],
+      ['older-time', [{ reason: 'startup_catchup', recoveryOnly: true, displayTime: '오후 7:20', detectedAt }]],
+      ['future-time', [{ reason: 'startup_catchup', recoveryOnly: true, displayTime: '오후 8:40', detectedAt }]],
+      ['earlier-live', [{ reason: 'mutation' }]],
+      ['fresh-startup', [{ reason: 'startup_catchup', recoveryOnly: true, displayTime: '오후 8:28', detectedAt }]],
+      ['later-live', [{ reason: 'mutation' }]],
+      ['receipt-recovery', [{ reason: 'startup_catchup', recoveryOnly: true, recoveryOf: 'attempt', displayTime: '오후 8:29', detectedAt }]]
+    ]) {
+      await channel.enqueue(event(job, 'room-' + job, 1, detectedAt), { localContext: { job: { events } } });
+    }
+    const order = [];
+    for (let count = 0; count < 7; count += 1) {
+      const next = await channel.claim({ consumerId: 'gateway', waitMs: 0 });
+      order.push(next.job_id);
+    }
+    assert.deepEqual(order, ['earlier-live', 'fresh-startup', 'later-live', 'receipt-recovery',
+      'dated-history', 'older-time', 'future-time']);
+  });
+});
+
 test('missing intake cannot complete; a durable repair hint survives native no-final retry', async () => {
   await withChannel(async ({channel}) => {
     await channel.enqueue({...event('missing-intake','room-intake',1),prompt:'original evidence'});
