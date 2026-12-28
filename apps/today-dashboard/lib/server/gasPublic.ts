@@ -41,10 +41,10 @@ export async function gasGet(params: Record<string, string>): Promise<unknown> {
   return res.json();
 }
 
-export async function gasPost(body: Record<string, unknown>): Promise<unknown> {
+export async function gasPost(body: Record<string, unknown>, query?: URLSearchParams): Promise<unknown> {
   let res: Response;
   try {
-    res = await fetch(GAS_URL, {
+    res = await fetch(query ? GAS_URL + "?" + query.toString() : GAS_URL, {
       method: "POST",
       redirect: "follow",
       cache: "no-store",
