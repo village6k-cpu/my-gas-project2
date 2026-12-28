@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState, type ReactNode } from "react";
+import { RepeatAndInvite } from "./RepeatAndInvite";
 import { GuideVideoLibrary } from "@/components/guides/GuideVideoLibrary";
 
 interface ReqItem {
@@ -274,6 +275,10 @@ function MyPageContent({ data, token, refreshing }: { data: MyPageData; token: s
           </ul>
         </section>
       ) : null}
+
+      {trade && /^(예약|반출|반납완료)$/.test(trade.status) && (
+        <RepeatAndInvite key={token+trade.tradeId} items={trade.items} token={token} kakaoUrl={data.kakaoUrl} />
+      )}
 
       <GuideVideoLibrary mode="reservation" equipmentNames={guideEquipmentNames} />
 

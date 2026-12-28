@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { ReferralPanel } from "./ReferralPanel";
 import { authFetch } from "@/lib/data/authFetch";
 import { ViewHeader } from "@/components/ViewHeader";
 import { Refresh } from "@/components/icons";
@@ -135,6 +136,7 @@ export function OperationsView({ active = true }: { active?: boolean }) {
       <main className="flex-1 space-y-3.5 p-3 pb-24">
         {/* 도구 & 성장 — 반출/반납 같은 메인 업무가 아닌 분석·성장·교육 도구 모음 */}
         <ToolsHub />
+        <ReferralPanel />
 
         {error && <div className="rounded-xl bg-attention-bg px-3.5 py-2.5 text-[13px] font-medium text-attention-fg ring-1 ring-attention-ring">{error}</div>}
         {!data && !error && <div className="py-16 text-center text-[14px] text-ink-faint">불러오는 중…</div>}
