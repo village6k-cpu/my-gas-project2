@@ -8,6 +8,7 @@ import {
   buildGrowth,
   selectedIds,
   decompose,
+  displayedChange,
   addDays,
 } from "../lib/domain/growth.ts";
 
@@ -132,4 +133,11 @@ test("operations growth is a private read and excludes removed, component and on
     /\.eq\("is_component",false\)\.eq\("onsite",false\)\.is\("removed_at",null\)/,
   );
   assert.doesNotMatch(source, /\.(insert|delete|update|upsert)\(/);
+});
+
+test("표시된 두 열과 동일한 단위로 차이를 계산하고 미집계는 유지한다", () => {
+  assert.equal(displayedChange(140710.27, 120676.55, 0), -20033);
+  assert.equal(displayedChange(443 / 84, 365 / 83, 2), -0.87);
+  assert.equal(displayedChange(1.275, 1.62, 1), 0.3);
+  assert.equal(displayedChange(0, null, 0), null);
 });
