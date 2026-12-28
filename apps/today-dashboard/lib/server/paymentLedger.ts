@@ -112,11 +112,11 @@ export function receiptCandidates(receipt: Row, accounts: Row[]) {
     return a.balance === receipt.remaining_amount && Number.isFinite(checkout) && Math.abs(at - checkout) <= 2 * 86400000;
   });
 }
-export function selectAutomaticBankAccount(receipt: Row, accounts: Row[]) {
-  const candidates = receiptCandidates(receipt, accounts);
-  if (candidates.length === 1) {
-    return receipt.remaining_amount <= candidates[0].balance ? candidates[0] : undefined;
-  }
+const bankDay = new Intl.DateTimeFormat("ko-KR", { timeZone: "Asia/Seoul", dateStyle: "short" });
+
+export function selectAutomaticBankMatch(receipt: Row, accounts: Row[], candidates = receiptCandidates(receipt, accounts)) {
+  const amount = receipt.remaining_amount;
+  if (receipt.source !== "bank" || !Number.isSafeInteger(amount) || amount <= 0) return;
   // Compare the actual sender display, separate from bank channel and transfer-type remarks.
   const sender = String(receipt.raw?.remark1 ?? "").trim();
   const senderNames = [normalizedName(sender), normalizedName(sender.replace(/\s*\([^()]+\)\s*$/, ""))];
@@ -128,14 +128,35 @@ export function selectAutomaticBankAccount(receipt: Row, accounts: Row[]) {
       const name = normalizedName(value);
       return name.length >= 2 && senderNames.includes(name);
     });
-  const samePayer = candidates.filter(sameRecentPayer);
-  if (samePayer.length < 2) return;
-  const exact = samePayer.filter(account => account.balance === receipt.remaining_amount);
+  const matchesSupply = (account: Row) => account.billed_amount > amount &&
+    Math.round(account.billed_amount / 1.1) === amount;
+  const sameDay = (account: Row) => sameRecentPayer(account) &&
+    bankDay.format(new Date(account.checkout_at)) === bankDay.format(new Date(occurredAt));
+  const supplyOnly = candidates.filter(account => account.balance === account.billed_amount && matchesSupply(account));
+  if (supplyOnly.length) {
+    const exactSupply = supplyOnly.filter(sameDay);
+    const competing = accounts.some(account => sameRecentPayer(account) && (
+      account.balance === amount ||
+      (account.balance === 0 && account.billed_amount === amount) ||
+      (account.trade_id !== exactSupply[0]?.trade_id && matchesSupply(account) && sameDay(account))
+    ));
+    if (exactSupply.length === 1 && !competing) {
+      return { account: exactSupply[0], basis: "supply_only_candidate" } as const;
+    }
+    // Keep a possible VAT-exclusive transfer for review if the stronger evidence is ambiguous.
+    if (exactSupply.length) return;
+  }
+  if (candidates.length === 1) {
+    return amount === candidates[0].balance ? { account: candidates[0], basis: "billed_balance" } as const : undefined;
+  }
+  const recent = candidates.filter(sameRecentPayer);
+  const exact = recent.filter(account => account.balance === amount);
   if (exact.length !== 1) return;
+  if (recent.length === 1 && !sameDay(exact[0])) return;
   const alreadyPaid = accounts.some(account =>
-    account.balance === 0 && account.billed_amount === receipt.remaining_amount && sameRecentPayer(account)
+    account.balance === 0 && account.billed_amount === amount && sameRecentPayer(account)
   );
-  if (!alreadyPaid) return exact[0];
+  if (!alreadyPaid) return { account: exact[0], basis: "billed_balance" } as const;
 }
 export async function allocatePayment(input: Row, actor: string, allowOverpay = false, db = paymentDb()) {
   if (!Array.isArray(input.allocations) || typeof input.requestId !== "string" || !input.requestId.trim()) throw new Error("배분 요청 형식 오류");
@@ -253,13 +274,14 @@ export async function ingestPayment(input: Row, actor: string, options: { refres
   let stored = checked(await db.from("payment_receipt_balances").select("*").eq("id", result.receiptId).single()) as Row;
   const cutover = Date.parse(process.env.PAYMENT_LEDGER_CUTOVER_AT ?? "");
   const newReceipt = Number.isFinite(cutover) && Date.parse(occurredAt) >= cutover;
-  if (options.auto !== false && stored.source === "bank" && stored.revision === 1 && stored.status === "active" && !stored.review_reason && stored.allocated_amount === 0 && newReceipt) {
-    const account = selectAutomaticBankAccount(stored, await paymentBalances(undefined, db));
-    if (account) {
+  if (options.auto !== false && canMatchUnallocatedBankReceipt(stored) && stored.revision === 1 && newReceipt) {
+    const match = selectAutomaticBankMatch(stored, await paymentBalances(undefined, db));
+    if (match?.basis === "billed_balance") {
       checked(await db.rpc("payment_set_allocations", {
-        p_receipt_id: stored.id, p_allocations: [{ trade_id: account.trade_id, amount: stored.amount }],
+        p_receipt_id: stored.id, p_allocations: [{ trade_id: match.account.trade_id, amount: stored.amount }],
         p_expected_revision: stored.revision, p_request_id: `auto:${stored.id}`,
-        p_actor: "automatic_unique_candidate", p_note: "현재 잔액과 유일한 입금 후보 확인", p_allow_overpay: false,
+        p_actor: "automatic_unique_candidate", p_note: "현재 잔액과 유일한 입금 후보 확인",
+        p_allow_overpay: false,
       }));
       stored = checked(await db.from("payment_receipt_balances").select("*").eq("id", stored.id).single()) as Row;
     }
@@ -269,6 +291,10 @@ export async function ingestPayment(input: Row, actor: string, options: { refres
   return { success: true, receiptId: stored.id, revision: stored.revision,
     status: stored.status === "cancelled" ? "cancelled" : stored.remaining_amount === 0 ? "allocated" : "unmatched",
     duplicate: result.duplicate, reviewReason: stored.review_reason, syncWarnings, receipt: stored };
+}
+function canMatchUnallocatedBankReceipt(receipt: Row) {
+  return receipt.source === "bank" && receipt.status === "active" && !receipt.review_reason &&
+    receipt.allocated_amount === 0 && receipt.remaining_amount > 0;
 }
 export async function getPaymentWorkspace(search = "", refresh = true) {
   const db = paymentDb();
@@ -282,13 +308,18 @@ export async function getPaymentWorkspace(search = "", refresh = true) {
     balance: a.balance, credit: a.credit, status: a.status, revision: a.revision }));
   const filtered = receipts.filter(r => !needle || normalizedName([r.payer_name, r.source_id, ...(r.allocations ?? []).map((a: Row) => a.trade_id)].join(" ")).includes(needle) || receiptCandidates(r, accounts).some(a => normalizedName(a.trade_id + a.customer_name).includes(needle)));
   return {
-    receipts: filtered.sort((a, b) => Date.parse(b.occurred_at) - Date.parse(a.occurred_at)).map(r => ({
-      id: r.id, source: r.source, sourceId: r.source_id, amount: r.amount, allocatedAmount: r.allocated_amount,
-      unallocatedAmount: r.remaining_amount, occurredAt: r.occurred_at, payerName: r.payer_name || "",
-      status: r.status, revision: r.revision, reviewReason: r.review_reason,
-      allocations: (r.allocations ?? []).map((a: Row) => ({ tradeId: a.trade_id, amount: a.amount })),
-      candidates: receiptCandidates(r, accounts).map(a => a.trade_id),
-    })), trades,
+    receipts: filtered.sort((a, b) => Date.parse(b.occurred_at) - Date.parse(a.occurred_at)).map(r => {
+      const candidates = receiptCandidates(r, accounts);
+      const match = canMatchUnallocatedBankReceipt(r) ? selectAutomaticBankMatch(r, accounts, candidates) : undefined;
+      return {
+        id: r.id, source: r.source, sourceId: r.source_id, amount: r.amount, allocatedAmount: r.allocated_amount,
+        unallocatedAmount: r.remaining_amount, occurredAt: r.occurred_at, payerName: r.payer_name || "",
+        status: r.status, revision: r.revision, reviewReason: r.review_reason,
+        allocations: (r.allocations ?? []).map((a: Row) => ({ tradeId: a.trade_id, amount: a.amount })),
+        candidates: candidates.map(a => a.trade_id),
+        supplyOnlyTradeId: match?.basis === "supply_only_candidate" ? match.account.trade_id : null,
+      };
+    }), trades,
     counts: { unmatched: receipts.filter(r => r.status === "active" && r.remaining_amount > 0 && r.allocated_amount === 0).length,
       partial: receipts.filter(r => r.status === "active" && r.remaining_amount > 0 && r.allocated_amount > 0).length,
       credit: accounts.filter(a => a.credit > 0).length },

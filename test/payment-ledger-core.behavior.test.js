@@ -111,6 +111,14 @@ test('unique bank payer can automatically allocate on first receipt revision', a
   const allocation = h.calls.rpc.find(call => call.name === 'payment_set_allocations');
   assert.deepEqual(allocation.args.p_allocations, [{ trade_id: '261020-001', amount: 100000 }]);
 });
+test('an arbitrary shortfall or surplus remains unallocated even for a unique payer', async () => {
+  for (const amount of [95000, 105000]) {
+    const h = harness({ receipts: [receipt({ amount, remaining_amount: amount })] });
+    const result = await h.api.ingestPayment({ ...inputFor('bank'), amount }, 'bank_bridge', { refresh: false, project: false });
+    assert.equal(result.status, 'unmatched');
+    assert.equal(h.calls.rpc.some(call => call.name === 'payment_set_allocations'), false);
+  }
+});
 test('bank sender with multiple reservations matches the unique exact balance using the sender field', async () => {
   const h = harness({
     accounts: [account(), account({ trade_id: '261020-002', balance: 60000 })],
@@ -145,6 +153,58 @@ test('duplicate bank receipt manually unlinked at a later revision never automat
   assert.equal(result.status, 'unmatched');
   assert.equal(h.calls.rpc.some(call => call.name === 'payment_set_allocations'), false);
   assert.equal(h.state.receipts[0].revision, 3);
+});
+const supplyPayment = receipt({
+  amount: 160000, remaining_amount: 160000,
+  occurred_at: '2026-10-19T15:13:51Z',
+  payer_name: '김수납 021381 모바일', raw: { remark1: '김수납' },
+});
+const supplyAccount = account({ billed_amount: 176000, balance: 176000 });
+const olderOpenAccount = account({
+  trade_id: '260926-003', billed_amount: 27500, balance: 27500,
+  checkout_at: '2026-09-26T00:00:00Z',
+});
+
+test('a unique same-day supply payment is surfaced without leaving an assumed VAT receivable', async () => {
+  const h = harness({ accounts: [supplyAccount, olderOpenAccount], receipts: [supplyPayment] });
+  const result = await h.api.ingestPayment(
+    { ...inputFor('bank'), amount: 160000, occurredAt: supplyPayment.occurred_at },
+    'bank_bridge', { refresh: false, project: false },
+  );
+  assert.equal(result.status, 'unmatched');
+  assert.equal(h.calls.rpc.some(call => call.name === 'payment_set_allocations'), false);
+  const workspace = await h.api.getPaymentWorkspace('', false);
+  assert.equal(workspace.receipts[0].supplyOnlyTradeId, supplyAccount.trade_id);
+});
+
+test('the same receipt fully covers a confirmed supply-only ledger amount even with an older open trade', async () => {
+  const h = harness({
+    accounts: [{ ...supplyAccount, billed_amount: 160000, balance: 160000 }, olderOpenAccount],
+    receipts: [supplyPayment],
+    duplicate: true,
+  });
+  const result = await h.api.ingestPayment(
+    { ...inputFor('bank'), amount: 160000, occurredAt: supplyPayment.occurred_at },
+    'bank_bridge', { refresh: false, project: false },
+  );
+  assert.equal(result.status, 'allocated');
+  const allocation = h.calls.rpc.find(call => call.name === 'payment_set_allocations').args;
+  assert.deepEqual(allocation.p_allocations, [{ trade_id: supplyAccount.trade_id, amount: 160000 }]);
+  assert.equal(allocation.p_allow_overpay, false);
+});
+
+test('supply payment inference needs exact sender, same Korean date and one plausible trade', () => {
+  const { api } = harness();
+  for (const [transfer, accounts] of [
+    [receipt({ ...supplyPayment, raw: {} }), [supplyAccount, olderOpenAccount]],
+    [receipt({ ...supplyPayment, raw: { remark1: '김수납대행' } }), [supplyAccount, olderOpenAccount]],
+    [receipt({ ...supplyPayment, occurred_at: '2026-10-19T14:59:59Z' }), [supplyAccount, olderOpenAccount]],
+    [supplyPayment, [supplyAccount, { ...supplyAccount, trade_id: '261020-002' }]],
+    [supplyPayment, [supplyAccount, { ...supplyAccount, trade_id: '261020-002', balance: 0, paid_amount: 176000 }]],
+    [supplyPayment, [{ ...supplyAccount, paid_amount: 10000, balance: 166000 }, olderOpenAccount]],
+  ]) {
+    assert.equal(api.selectAutomaticBankMatch(transfer, accounts), undefined);
+  }
 });
 test('front approval is durably ingested before GAS snapshot failure', async () => {
   const h = harness({ receipts: [], gasError: 'GAS timeout' });
