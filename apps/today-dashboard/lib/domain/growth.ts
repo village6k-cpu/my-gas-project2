@@ -161,3 +161,9 @@ export function decompose(a: Summary, b: Summary) {
   const volume = Math.round((b.priced - a.priced) * a.ticket);
   return { volume, ticket: b.revenue - a.revenue - volume };
 }
+
+// 표는 표시 정밀도로 맞춘 두 값의 차이를 사용하고 청구액 분해에는 원본을 유지한다.
+export function displayedChange(before: number | null, after: number | null, digits: number) {
+  if (before === null || after === null) return null;
+  return Number((Number(after.toFixed(digits)) - Number(before.toFixed(digits))).toFixed(digits));
+}

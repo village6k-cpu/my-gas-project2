@@ -5,6 +5,7 @@ import { authFetch } from "@/lib/data/authFetch";
 import {
   addDays,
   decompose,
+  displayedChange,
   LAUNCH,
   LENGTHS,
   type GrowthData,
@@ -91,8 +92,9 @@ function SummaryNotes({ title, s, hasGear }: { title: string; s: Summary; hasGea
         재예약 {num(s.repeats)}건 / 식별 {num(s.known)}건
       </div>
       <div>
-        재예약 청구액 {won(s.repeatRevenue)} ({s.repeatPriced}/{s.repeats}건) · 소개 청구액 {won(s.inviteRevenue)}{" "}
-        {s.invited !== null && "(" + s.invitePriced + "/" + s.invited + "건)"}
+        재예약 청구액 {won(s.repeatRevenue)} {s.repeats > 0 && "(" + s.repeatPriced + "/" + s.repeats + "건)"} ·
+        소개 청구액 {won(s.inviteRevenue)}{" "}
+        {s.invited !== null && s.invited > 0 && "(" + s.invitePriced + "/" + s.invited + "건)"}
       </div>
     </div>
   );
@@ -134,7 +136,7 @@ export function GrowthComparison({ report, mode, length }: { report: GrowthData;
       </div>
       <table className="w-full table-fixed text-right text-[clamp(11px,3.1vw,13px)]">
         <caption className="sr-only">
-          예약 등록일 기준 {prev}와 {next} 핵심 지표
+          예약 등록일 기준 핵심 지표 비교 · {prev} / {next}
         </caption>
         <thead className="bg-paper/80 text-ink-mute">
           <tr>
@@ -148,7 +150,7 @@ export function GrowthComparison({ report, mode, length }: { report: GrowthData;
           {metrics.map((m) => {
             const left = a[m.key],
               right = b?.[m.key] ?? null;
-            const delta = left !== null && right !== null ? right - left : null;
+            const delta = displayedChange(left, right, m.digits);
             return (
               <tr key={m.key} className="border-b border-line/60">
                 <th scope="row" className="py-2.5 pl-1 text-left font-semibold text-ink-soft">
@@ -156,11 +158,7 @@ export function GrowthComparison({ report, mode, length }: { report: GrowthData;
                 </th>
                 <td className="font-medium text-ink-soft">{metric(m, left)}</td>
                 <td className="font-extrabold text-ink">{metric(m, right)}</td>
-                <td
-                  className={"pr-1 font-semibold " + tone(delta === null ? null : Number(delta.toFixed(m.digits)))}
-                >
-                  {metric(m, delta, true)}
-                </td>
+                <td className={"pr-1 font-semibold " + tone(delta)}>{metric(m, delta, true)}</td>
               </tr>
             );
           })}
