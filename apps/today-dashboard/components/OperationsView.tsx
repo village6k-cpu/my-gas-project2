@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { GrowthPanel } from "./GrowthPanel";
 import { ReferralPanel } from "./ReferralPanel";
 import { authFetch } from "@/lib/data/authFetch";
 import { ViewHeader } from "@/components/ViewHeader";
@@ -135,6 +136,7 @@ export function OperationsView({ active = true }: { active?: boolean }) {
 
       <main className="flex-1 space-y-3.5 p-3 pb-24">
         {/* 도구 & 성장 — 반출/반납 같은 메인 업무가 아닌 분석·성장·교육 도구 모음 */}
+        <GrowthPanel active={active} />
         <ToolsHub />
         <ReferralPanel />
 
