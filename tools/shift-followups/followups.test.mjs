@@ -248,3 +248,21 @@ test('첫 검수자가 담당, 없으면 첫 배정자가 맡고 검수 이력�
   h.snap.actors.clear();h.poll(start+2*MIN);
   assert.equal(h.state.cases[t.trade_id].owner,'lee');
 });
+test('Slack은 최초 검수자 대신 확정된 인계 이력의 최신 담당자를 표시한다',async()=>{
+  const t=trade();
+  const registered={...cfg,settlements:{after:start,ownerTrades:{}}};
+  const state=empty();
+  const snap=await snapshot(registered,state,start,async (table,columns,order)=>{
+    if (table==='trades') return [t];
+    if (table==='payment_account_balances') return [{trade_id:t.trade_id,balance:0}];
+    if (table==='return_ownership') {
+      assert.equal(order,'trade_id,revision.desc');
+      return [{trade_id:t.trade_id,revision:2,assigned_staff:'lee'},{trade_id:t.trade_id,revision:1,assigned_staff:'jang'}];
+    }
+    return [];
+  });
+  const [m]=plan(state,snap,registered,start,{});
+  assert.match(m.text,/담당 직원나 \/ 대행/);
+  assert.equal(m.recipient,'jang');
+  assert.equal(state.cases[t.trade_id].owner,'lee');
+});

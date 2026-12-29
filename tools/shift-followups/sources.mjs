@@ -55,22 +55,48 @@ export async function snapshot(cfg,state,now,db=database(cfg)) {
   const payFields='trade_id,billed_amount,balance,status,observed_at,review_required,contract_status,needs_projection';
   const last=new Map(reviews.map(v=>[v.case_key,v]));
   const reviewedIds=[...last.values()].filter(r=>['해결','제외'].includes(r.state)&&validId(r.case_key)).map(r=>r.case_key);
-  const actorCols='trade_id,actor,created_at,version', actorOrder='trade_id,version';
+  const actorCols='trade_id,assigned_staff,revision', actorOrder='trade_id,revision.desc';
   const [accounts,events,evidence]=await Promise.all([
     full?db('payment_account_balances',payFields,'trade_id'):byIds('payment_account_balances',payFields,'trade_id',ids),
-    full?db('packing_audit',actorCols,actorOrder,{action:'eq.receive'}):byIds('packing_audit',actorCols,actorOrder,ids,{action:'eq.receive'}),
+    full?db('return_ownership',actorCols,actorOrder):byIds('return_ownership',actorCols,actorOrder,ids),
     byIds('incident_evidence','trade_id,evidence_hash','trade_id',reviewedIds)
   ]);
   const actors=new Map();
   for (const e of events) {
-    const person=Object.keys(cfg.people).find(k=>k!=='owner' && cfg.people[k].actor===e.actor);
-    if (person && !actors.has(e.trade_id)) actors.set(e.trade_id,person);
+    if (actors.has(e.trade_id)) continue;
+    if (!cfg.people[e.assigned_staff]?.actor) throw Error('담당자 명부 불일치');
+    actors.set(e.trade_id,e.assigned_staff);
   }
   const blocked=new Set(pendingRows.map(r=>r.explicit_trade_id));
   const money=new Map(accounts.map(a=>[a.trade_id,a]));
-  if (full && (!money.size||!events.length)) throw Error('수납 또는 검수 원장 조회 확인 필요');
+  if (full && !money.size) throw Error('수납 원장 조회 확인 필요');
   const reviewed=new Set(evidence.filter(e=>e.evidence_hash===last.get(e.trade_id)?.evidence_hash).map(e=>e.trade_id));
   return {trades,money,actors,blocked,reviewed,full};
+}
+
+// Keep the first shift assignment in the dashboard. The database serializes it
+// against real inspections and manual transfers, which take precedence.
+export async function saveShiftOwners(cfg, state, snap, messages, post=fetch) {
+  const ids=new Set(messages.filter(m=>m.kind==='start'||m.kind==='due').flatMap(m=>m.ids));
+  const missing=[...ids].filter(id=>validId(id) && !snap.actors.has(id));
+  if (!missing.length) return;
+  const {NEXT_PUBLIC_SUPABASE_URL:base,SUPABASE_SERVICE_ROLE_KEY:key}=env(cfg.dashboardEnv);
+  if (!key || !/^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/.test(base)) throw Error('담당자 연결 설정 오류');
+  for (const trade of missing) {
+    const actor=cfg.people[state.cases[trade].owner]?.actor;
+    if (!actor) throw Error('근무자 계정 연결 필요');
+    const r=await post(base+'/rest/v1/rpc/record_return_inspection',{
+      method:'POST',signal:AbortSignal.timeout(10000),redirect:'error',
+      headers:{apikey:key,Authorization:'Bearer '+key,'Content-Profile':'village','Content-Type':'application/json'},
+      body:JSON.stringify({p_trade:trade,p_actor:actor,p_source:'shift'})
+    });
+    if (!r.ok) throw Error('근무 배정 저장 지연');
+  }
+  const rows=await database(cfg)('return_ownership','trade_id,assigned_staff,revision','trade_id,revision.desc',{trade_id:'in.('+missing.join(',')+')'});
+  for (const id of missing) {
+    if (rows.find(r=>r.trade_id===id)?.assigned_staff!==state.cases[id].owner)
+      throw Error('담당자 변경 감지, 다음 조회에서 다시 배정');
+  }
 }
 
 export function slackClient(cfg) {

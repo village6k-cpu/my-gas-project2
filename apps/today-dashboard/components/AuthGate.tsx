@@ -75,9 +75,14 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     if (!supabase) return;
     setBusy(true);
     setErr("");
-    const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password: pw });
-    if (error) setErr("로그인 실패 — 이메일·비밀번호를 확인하세요.");
-    setBusy(false);
+    try {
+      const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password: pw });
+      if (error) setErr("로그인 실패 — 이메일·비밀번호를 확인하세요.");
+    } catch {
+      setErr("로그인 서버 연결을 확인하고 다시 시도해 주세요.");
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
@@ -130,7 +135,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
           </button>
         </div>
 
-        <div className="mt-5 text-center text-[12px] font-medium text-ink-faint">계정은 관리자에게 문의하세요.</div>
+        <div className="mt-5 text-center text-[12px] font-medium text-ink-faint">반납 담당 기록을 위해 본인의 직원 계정으로 로그인하세요.</div>
       </form>
     </div>
   );
@@ -138,5 +143,8 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
 
 /** 로그아웃 (헤더 등에서 사용) */
 export async function signOut() {
-  if (supabase) await supabase.auth.signOut();
+  if (supabase) {
+    const { error } = await supabase.auth.signOut({ scope: "local" });
+    if (error) window.alert("로그아웃에 실패했습니다. 연결을 확인한 뒤 다시 시도해 주세요.");
+  }
 }

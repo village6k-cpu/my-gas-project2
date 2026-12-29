@@ -51,6 +51,7 @@ async function callCheckoutItems_(payload: Record<string, unknown>) {
 async function persistCompletionAuthority_(
   action: "toggleSetup" | "toggleReturn",
   body: Record<string, unknown>,
+  returnActor?: string,
 ): Promise<{
   done: boolean;
   doneAt: string | null;
@@ -66,14 +67,17 @@ async function persistCompletionAuthority_(
   const confirmedContractStatus = String(body.remoteContractStatus ?? body.contractStatus ?? "").trim();
   const revision = Number(body.completionRevision);
   if (!Number.isSafeInteger(revision) || revision <= 0) throw new Error("invalid completion revision");
-  const { data, error } = await client.rpc("apply_trade_completion", {
+  const args = {
     p_trade_id: tradeId,
     p_kind: action === "toggleSetup" ? "setup" : "return",
     p_done: done,
     p_done_at: doneAt,
     p_contract_status: confirmedContractStatus || (done ? "반납완료" : "반출"),
     p_revision: revision,
-  });
+  };
+  const { data, error } = action === "toggleReturn"
+    ? await client.rpc("apply_staff_return_completion", { ...args, p_actor: returnActor })
+    : await client.rpc("apply_trade_completion", args);
   if (error || !data || typeof data !== "object" || Array.isArray(data)) {
     throw error ?? new Error("completion CAS readback failed");
   }
@@ -405,6 +409,11 @@ async function callPost(req: NextRequest) {
     payload[key] = value;
   });
 
+  // Read identity from the verified request, never from the trade or the browser payload.
+  const returnActor = action === "toggleReturn" ? (await getAuthedUser(req))?.id : undefined;
+  if (action === "toggleReturn" && !returnActor) {
+    return NextResponse.json({ error: "반납 직원 로그인 필요" }, { status: 401 });
+  }
   const completionAction = action === "toggleSetup" || action === "toggleReturn";
   const photoWrite = isPhotoWriteAction(action);
   // 완료 상태 순서는 GAS mutation 원장이 먼저 결정하고, Supabase 저장은 그 응답을 따른다.
@@ -492,7 +501,7 @@ async function callPost(req: NextRequest) {
               ? (confirmed.setupDoneAt ?? confirmed.returnDoneAt ?? confirmed.doneAt ?? "")
               : "",
             remoteContractStatus: confirmed.contractStatus ?? "",
-          });
+          }, returnActor);
           packingRelease = true;
           // 느린 옛 요청이 CAS에서 기각되면 DB가 돌려준 최신 정본으로 브라우저도 수렴한다.
           confirmed[field] = authority.done;

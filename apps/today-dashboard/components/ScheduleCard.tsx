@@ -11,6 +11,7 @@ import { PaymentControls } from "./PaymentControls";
 import { MyReservationLinkButton } from "./MyReservationLinkButton";
 import { CustomerSheet } from "./CustomerSheet";
 import { Check, ChevronRight, Phone } from "./icons";
+import { ReturnOwner } from "./ReturnOwner";
 import { TradeNotes } from "./TradeNotes";
 import { TradeActions } from "./TradeActions";
 
@@ -178,6 +179,8 @@ export const ScheduleCard = memo(function ScheduleCard({
       <div className="px-4 pl-5 pt-3">
         <TradeActions trade={trade} compact />
       </div>
+
+      {!isCheckout && <ReturnOwner key={trade.tradeId} tradeId={trade.tradeId} expanded={open} />}
 
       {/* 전체메모는 접힘 여부와 관계없이 완료 버튼보다 먼저 읽는다. */}
       <TradeNotes

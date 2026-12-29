@@ -4,7 +4,7 @@ import {fileURLToPath} from 'node:url';
 import {DatabaseSync} from 'node:sqlite';
 import {createHash} from 'node:crypto';
 import {plan, shiftAt, local, nextShift, evaluate, MIN} from './policy.mjs';
-import {snapshot, slackClient} from './sources.mjs';
+import {snapshot, slackClient, saveShiftOwners} from './sources.mjs';
 
 export function store(file) {
   const db=new DatabaseSync(file);
@@ -174,6 +174,7 @@ async function main() {
       throw e;
     }
     const events=plan(state,snap,cfg,now,log.sent());
+    if (now<shift.to) await saveShiftOwners(cfg,state,snap,events);
     state.to=shift.to;
     state.lastPoll=now;
     delete state.failure;

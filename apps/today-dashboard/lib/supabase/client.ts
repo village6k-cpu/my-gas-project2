@@ -35,11 +35,26 @@ let cachedAccessToken: string | null = null;
 export function getCachedAccessToken(): string | null {
   return cachedAccessToken;
 }
+// A tab stays bound to its first authenticated employee. Do not replay another
+// employee's deferred check-in mutations after a shared device changes account.
+let activeUserId = "";
+export function employeeStorageKey(base: string) {
+  if (!activeUserId || typeof window === "undefined") return base;
+  // Preserve pending entries from the unscoped version for the original session.
+  const legacyOwner = base + ":legacy-owner";
+  if (window.localStorage.getItem(base) && !window.localStorage.getItem(legacyOwner))
+    window.localStorage.setItem(legacyOwner, activeUserId);
+  return window.localStorage.getItem(legacyOwner) === activeUserId ? base : base + ":" + activeUserId;
+}
 if (supabase) {
-  supabase.auth.getSession().then(({ data }) => {
-    cachedAccessToken = data.session?.access_token ?? null;
-  });
   supabase.auth.onAuthStateChange((_event, session) => {
+    const id = session?.user.id || "";
+    if (activeUserId && activeUserId !== id) {
+      cachedAccessToken = null;
+      if (typeof window !== "undefined") window.location.reload();
+      return;
+    }
+    activeUserId = id;
     cachedAccessToken = session?.access_token ?? null;
   });
 }
