@@ -63,6 +63,33 @@ class Evidence(unittest.TestCase):
                 classify(svc,job,None,{}, {self.tid:[dict(stateCode=600)]})
             svc.issue.assert_called_once()
 
+    def test_notification_marker_requires_original_proof_and_unique_matching_ledger(self):
+        import json
+        with TemporaryDirectory() as temp:
+            svc=Mock(log=Path(temp))
+            key=mgt_key(self.tid)
+            (svc.log/(self.tid+'.json')).write_text(json.dumps(dict(buyer=self.buyer)))
+            result=dict(proofs=[dict(key=key)],auto=True)
+            svc.review_attempt.return_value=result
+            item=dict(self.item,mgtKey='알림톡발송완료',status='issued',proofType='세금계산서',
+                      issueStatus='발행완료',buyer=self.buyer)
+            job=dict(ids=[self.tid],item=item,amount=item['amount'])
+            row=dict(invoicerMgtKey=key)
+            index={self.tid:[row]}
+            self.assertEqual(classify(svc,job,None,{},index),result)
+            for change in [dict(mgtKey='other'),dict(status='needs_info'),dict(proofType='현금영수증'),
+                           dict(amount=1),dict(issueStatus='발행요청'),dict(tradeId='261222-002'),
+                           dict(buyer=dict(self.buyer,corpNum='other')),dict(buyer=dict(self.buyer,email=''))]:
+                with self.subTest(change=change), self.assertRaises(Hold):
+                    classify(svc,dict(job,item=dict(item,**change)),None,{},index)
+            for rows in ([],[row,row],[dict(invoicerMgtKey='other')]):
+                with self.assertRaises(Hold):
+                    classify(svc,job,None,{},{self.tid:rows})
+            svc.review_attempt.side_effect=Hold('팝빌 원본 확인 불가')
+            with self.assertRaises(Hold):
+                classify(svc,job,None,{},index)
+            svc.issue.assert_not_called()
+
     def test_unknown_result_is_never_retried(self):
         with TemporaryDirectory() as temp:
             svc=Service.__new__(Service)

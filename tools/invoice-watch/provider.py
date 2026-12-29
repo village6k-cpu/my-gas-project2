@@ -255,7 +255,19 @@ def classify(service, job, case, sales, index):
     if tid and (service.log/(tid+'.json')).exists():
         result=service.review_attempt(job,service.log/(tid+'.json'),tid)
         expected=result['proofs'][0]['key']
-        require(not item or item.get('mgtKey') in (*EMPTY,expected), "발행 후 원장 관리번호 충돌")
+        # The legacy checkTaxInvoiceStatus trigger replaces O after a successful notification.
+        # The marker alone is never evidence of issue. Keep the key in the request log.
+        if item and item.get('mgtKey')=='알림톡발송완료':
+            buyer=load(service.log/(tid+'.json'))['buyer']
+            ledger=item.get('buyer') or {}
+            require(item.get('tradeId')==tid and item.get('amount')==job['amount']
+                    and item.get('proofType')=='세금계산서' and item.get('issueStatus')=='발행완료'
+                    and item.get('status')=='issued' and ledger.get('corpNum')==buyer['corpNum']
+                    and simple(ledger.get('email'))==simple(buyer['email'])
+                    and [x.get('invoicerMgtKey') for x in index.get(tid,[])]==[expected],
+                    "알림톡 발송 후 원장·팝빌 대조 필요")
+        else:
+            require(not item or item.get('mgtKey') in (*EMPTY,expected), "발행 후 원장 관리번호 충돌")
         require(not any(x.get('invoicerMgtKey')!=expected for x in index.get(tid,[])),
                 "추가 발행·수정 내역 확인")
         return result
