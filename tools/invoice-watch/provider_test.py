@@ -83,6 +83,23 @@ class Evidence(unittest.TestCase):
                 with self.assertRaises(Hold):
                     svc.issue(job,self.item,self.buyer,None)
             svc.api.registIssue.assert_called_once()
+    def test_monthly_proofs_cover_every_rental_even_when_inbox_has_one_id(self):
+        job=dict(ids=[self.tid],room='chat:1',title='대여',signals=[],first='1')
+        ids=[self.tid,'261222-456','261122-789']
+        proofs=[dict(invoicerMgtKey=k,invoiceeCorpNum='buyer',writeDate=day,totalAmount=11000*len(ts),tradeIds=ts)
+                for k,day,ts in [('a','20261222',ids[:2]),('b','20261122',ids[2:])]]
+        rows={p['invoicerMgtKey']:dict(p,issueDT='now',stateCode=300,ntsconfirmNum='ok',invoicerCorpNum='seller',
+            supplyCostTotal=p['totalAmount']*10//11,taxTotal=p['totalAmount']//11,taxType='과세') for p in proofs}
+        case=dict(job,proofs=proofs,resolve=True)
+        index={t:[r] for r in rows.values() for t in r['tradeIds']}
+        with TemporaryDirectory() as temp:
+            svc=Mock(log=Path(temp),seller='seller')
+            self.assertEqual(classify(svc,job,case,rows,index)['ids'],ids)
+            for bad in ([],[rows['b']],[rows['a'],dict(rows['a'],invoicerMgtKey='other')]):
+                with self.assertRaises(Hold):
+                    classify(svc,job,case,rows,{**index,ids[1]:bad})
+            svc.issue.assert_not_called()
+
     def test_changed_request_cannot_inherit_proof(self):
         job=dict(ids=[self.tid],room='chat:1',title='test',signals=['new'],first='1')
         with TemporaryDirectory() as temp:

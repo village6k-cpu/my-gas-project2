@@ -96,7 +96,7 @@ export function reconcile({rows,items,signals,now,previous=[]}) {
 }
 
 export function plan(report,now) {
-  const {pending}=report;
+  const pending=report.pending.filter(r=>!r.waiting);
   if (!pending.length) return null;
   const lines=pending.map(r=>[r.repeat?'재요청':r.urgent?'긴급':r.overdue?'기한 경과':'접수',day(r.first).slice(5),
     r.title.slice(0,36),r.ids.join(', '),r.amount? r.amount.toLocaleString('ko-KR')+'원':'',r.reason].filter(Boolean).join(' · '));
@@ -104,7 +104,10 @@ export function plan(report,now) {
   const summary=full.length<=4900?full:full.slice(0,4800)+'\n… 나머지 대조 항목은 비공개 점검 보고서에서 확인하세요.';
   const reason='미발행 확정 수가 아닙니다. '+lines.slice(0,3).join(' / ');
   const paid=pending.filter(r=>r.paidReview);
-  const title=paid.length?'계산서 · 입금 후 발행 대조 '+paid.length+'건 · '+paid.reduce((n,r)=>n+r.amount,0).toLocaleString('ko-KR')+'원 · 기타 '+(pending.length-paid.length)+'건':'계산서 대조 · '+pending.length+'건 확인 · 재요청 '+pending.filter(r=>r.repeat).length+' · 기한 경과 '+pending.filter(r=>r.overdue).length;
+  const other=pending.length-paid.length;
+  const title=paid.length
+    ? '계산서 · 입금 후 발행 대조 '+paid.length+'건 · '+paid.reduce((n,r)=>n+r.amount,0).toLocaleString('ko-KR')+'원'+(other?' · 기타 '+other+'건':'')
+    : '계산서 대조 · '+pending.length+'건 확인 · 재요청 '+pending.filter(r=>r.repeat).length+' · 기한 경과 '+pending.filter(r=>r.overdue).length;
   const fingerprint=digest([title,summary,pending.map(r=>[r.key,r.signals,r.due])]);
   return {work_key:overviewKey,room_key:overviewKey,work_type:'human_review',priority:'urgent',title,summary,
     state:'open',due_at:pending.map(r=>r.due).reduce(earlier),source_event_keys:['invoice-watch:'+fingerprint],

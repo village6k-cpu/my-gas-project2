@@ -29,6 +29,7 @@ export function noticePlan(previous,report,signals,now,error) {
   const actionable=new Set(signals.filter(s=>s.source!=='decision').map(s=>s.key));
   const reported=new Set(previous.reported||[]);
   const auto=report.verified?.filter(r=>r.auto&&!reported.has(r.proofs[0].key))||[];
+  const needsReview=report.pending.filter(r=>!r.waiting);
   if (auto.length) {
     const keys=auto.map(r=>r.proofs[0].key);
     const lines=auto.map(r=>[r.title.replace(/[<>@\r\n]/g,' ').slice(0,38),r.ids.join(', '),
@@ -36,11 +37,11 @@ export function noticePlan(previous,report,signals,now,error) {
       r.proofs[0].state===304?'국세청 성공':'국세청 결과 대기'].join(' · '));
     const text=['세금계산서 자동 발행 완료 · '+auto.length+'건 · '+auto.reduce((n,r)=>n+r.amount,0).toLocaleString('ko-KR')+'원',
       ...lines,'은행 입금과 거래별 수납을 확인하고 팝빌 발행 원본을 다시 조회했습니다.',
-      '추가 대조 '+report.pending.length+'건 · 헤이빌리 후속조치에서 확인'].join('\n');
+      needsReview.length?'추가 대조 '+needsReview.length+'건 · 헤이빌리 후속조치에서 확인':'대표 확인이 필요한 건은 없습니다.'].join('\n');
     return {key:hash(keys),text,next:{...previous,reported:[...reported,...keys],lastSuccess:now}};
   }
   // Do not interrupt the owner for routine incoming requests while payment is pending.
-  const pending=report.providerChecked ? report.pending.filter(r=>!r.waiting &&
+  const pending=report.providerChecked ? needsReview.filter(r=>
     (r.overdue||r.urgent||r.repeat||r.closed||r.gap||/잠금|오류|불일치|반려|충돌/.test(r.reason))) : report.pending;
   const tokens=r=>[...(r.gap||r.signals.some(k=>actionable.has(k))?[]:[r.key]),...r.signals.filter(k=>actionable.has(k)),
     ...(r.closed?['closed:'+r.key]:[]),...(r.overdue?['due:'+(r.signals[0]||r.key)]:[])];

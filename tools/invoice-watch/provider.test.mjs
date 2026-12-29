@@ -52,3 +52,11 @@ test('같은 증빙 재실행은 쓰지 않고 국세청 성공으로 변경되�
   assert.deepEqual(await recordProofs(db,[old],sent,at),['a']);
   await assert.rejects(recordProofs({write:async()=>({})},[work],result,at),/readback/);
 });
+test('발행 사후 보고에 입금 대기 건을 대표 확인으로 집계하지 않는다',()=>{
+  const waiting={...row,key:'b',waiting:true};
+  const n=noticePlan({},{...result,pending:[waiting]},[signal],at);
+  assert.match(n.text,/자동 발행 완료/);
+  assert.doesNotMatch(n.text,/추가 대조/);
+  const mixed=noticePlan({},{...result,pending:[waiting,{...row,key:'c'}]},[signal],at);
+  assert.match(mixed.text,/추가 대조 1건/);
+});

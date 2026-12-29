@@ -275,6 +275,18 @@ def classify(service, job, case, sales, index):
                     and row['invoiceeCorpNum']==p['invoiceeCorpNum'] and row['writeDate']==p['writeDate'],
                     "팝빌 증빙 변경 확인")
                 proofs.append(receipt(row))
+            # An inbox reference may be empty or mention only the last rental in a group.
+            # Keep its original identity check above, then audit each reviewed document's own lines.
+            if any('tradeIds' in p for p in case['proofs']):
+                covered=[]
+                for p in case['proofs']:
+                    require(p.get('tradeIds'), "합산 계산서 거래번호 확인")
+                    for trade in p['tradeIds']:
+                        matches=[r.get('invoicerMgtKey') for r in index.get(trade,[]) if r['stateCode']!=600]
+                        require(trade not in covered and matches==[p['invoicerMgtKey']], "합산 계산서 거래별 발행 내역 확인")
+                        covered.append(trade)
+                require(set(ids).issubset(covered), "기존 요청과 합산 거래 대조")
+                return dict(proofs=proofs,resolve=case['resolve'],ids=covered,amount=sum(p['amount'] for p in proofs))
             return dict(proofs=proofs,resolve=case['resolve'])
         if case.get('hold'):
             refs=case.get('covered') or ids

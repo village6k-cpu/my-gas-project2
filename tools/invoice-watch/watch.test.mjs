@@ -208,3 +208,13 @@ test('기존 요청의 재촉이 늦게 확인되면 한 번 더 알린다',()=>
   assert.match(next.text,/재요청/);
   assert.equal(noticePlan(next.next,after,signals,now).text,undefined);
 });
+test('반납 예정과 입금 대기는 감시를 유지하고 대표 판단 목록에서 제외한다',()=>{
+  const report=check();
+  const waiting={...report.pending[0],title:'입금 대기',waiting:true};
+  assert.equal(plan({pending:[waiting]},now),null);
+  const mixed={pending:[waiting,{...report.pending[0],paidReview:true,amount:27720}]};
+  const card=plan(mixed,now);
+  assert.doesNotMatch(card.summary,/입금 대기/);
+  assert.doesNotMatch(card.title,/기타 0건/);
+  assert.equal(mixed.pending.length,2);
+});
