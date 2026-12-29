@@ -106,6 +106,11 @@ class Evidence(unittest.TestCase):
             self.assertTrue(svc.issue(job,self.item,self.buyer,None)['ready'])
             svc.api.registIssue.assert_not_called()
             svc.live=True
+            svc.claim_invoice=Mock(return_value=False)
+            with self.assertRaises(Hold):
+                svc.issue(job,self.item,self.buyer,None)
+            svc.api.registIssue.assert_not_called()
+            svc.claim_invoice.return_value=True
             for _ in range(2):
                 with self.assertRaises(Hold):
                     svc.issue(job,self.item,self.buyer,None)

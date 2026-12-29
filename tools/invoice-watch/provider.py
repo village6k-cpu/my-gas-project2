@@ -202,6 +202,18 @@ class Service:
             taxTotal=tax,supplyCostTotal=cost,totalAmount=str(item['amount']),remark1='빌리지 거래 '+tid,
             detailList=[TaxinvoiceDetail(serialNum=1,purchaseDT=date,itemName=name,qty='1',unitCost=cost,supplyCost=cost,tax=tax)])
 
+    def claim_invoice(self, job, tid):
+        # Shared durable reservation with the staff workbench. No provider call
+        # on a timeout, an existing claim, or an unresolved desk decision.
+        key=self.config["SUPABASE_SERVICE_ROLE_KEY"]
+        url=self.config["SUPABASE_URL"]+'/rest/v1/rpc/service_claim_invoice'
+        headers={'apikey':key,'Authorization':'Bearer '+key,'Content-Type':'application/json',
+                 'Accept-Profile':'village','Content-Profile':'village'}
+        payload=dict(p_trade=tid,p_source=job['key'],p_version=job['version'],p_actor=None,p_path='monitor')
+        req=urllib.request.Request(url,data=json.dumps(payload).encode(),headers=headers)
+        with urllib.request.urlopen(req,timeout=12) as response:
+            return json.load(response) is True
+
     def issue(self, job, item, buyer, payer):
         tid=item['tradeId']
         file=self.log/(tid+'.json')
@@ -213,6 +225,7 @@ class Service:
             return dict(ready=True,date=date,reason="입금·거래·발행처 대조 통과")
         require(0<=(dt.datetime.now(KST)-stamp(job['checked'])).total_seconds()<120,"원장 재조회 대기")
         require(date==self.paid(job,item,buyer,payer),"입금·거래 변경")
+        require(self.claim_invoice(job,tid), "기존 발행 시도 또는 근무자 대조 중 · 재발행 보류")
         record=dict(work=job['key'],signals=sorted(job['signals']),amount=item['amount'],date=date,
                     buyer=buyer,key=mgt_key(tid),status="attempt")
         # Record before calling. A timeout, interrupted write or an NTS rejection never authorizes a retry.

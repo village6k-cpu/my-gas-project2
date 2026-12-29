@@ -34,13 +34,17 @@ test('새 고객 직접 요청과 단순 문의를 구분한다',()=>{
   assert.equal(text('계산서 발행 부탁드립니다').explicit,true);
   assert.equal(text('계산서 가능할까요?').explicit,false);
 });
-test('발행한 건은 한 번만 사후 보고하고 은행 대기는 조용히 감시한다',()=>{
+test('발행한 건과 은행 대기는 조용히 감시하고 새 증빙 충돌만 한 번 보고한다',()=>{
   const n=noticePlan({},result,[signal],at);
-  assert.match(n.text,/자동 발행 완료/);
+  assert.equal(n.text,undefined);
+  assert.deepEqual(n.next.reported,['invoice']);
   assert.equal(noticePlan(n.next,result,[signal],at).text,undefined);
   const waiting=applyProvider(report,{a:{reason:'대기',waiting:true}});
   assert.equal(noticePlan({},waiting,[signal],at).text,undefined);
   const dropped=applyProvider(result,{a:{reason:'팝빌 증빙 변경 확인'}});
+  const conflict=noticePlan(n.next,dropped,[signal],at);
+  assert.match(conflict.text,/증빙 판단 필요/);
+  assert.equal(noticePlan(conflict.next,dropped,[signal],at).text,undefined);
   assert.equal(dropped.pending.length,1);
   assert.equal(dropped.verified.length,0);
 });
@@ -55,8 +59,8 @@ test('같은 증빙 재실행은 쓰지 않고 국세청 성공으로 변경되�
 test('발행 사후 보고에 입금 대기 건을 대표 확인으로 집계하지 않는다',()=>{
   const waiting={...row,key:'b',waiting:true};
   const n=noticePlan({},{...result,pending:[waiting]},[signal],at);
-  assert.match(n.text,/자동 발행 완료/);
-  assert.doesNotMatch(n.text,/추가 대조/);
+  assert.equal(n.text,undefined);
+  assert.deepEqual(n.next.reported,['invoice']);
   const mixed=noticePlan({},{...result,pending:[waiting,{...row,key:'c'}]},[signal],at);
-  assert.match(mixed.text,/추가 대조 1건/);
+  assert.equal(mixed.text,undefined);
 });

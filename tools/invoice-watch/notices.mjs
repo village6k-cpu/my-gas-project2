@@ -30,6 +30,19 @@ export function noticePlan(previous,report,signals,now,error) {
   const reported=new Set(previous.reported||[]);
   const auto=report.verified?.filter(r=>r.auto&&!reported.has(r.proofs[0].key))||[];
   const needsReview=report.pending.filter(r=>!r.waiting);
+  if (report.providerChecked) {
+    // Service desk tracks every delivery. DM only fresh provider conflicts.
+    const conflicts=needsReview.filter(r=>/오류|불일치|반려|충돌|팝빌 증빙 변경|후속 문서 확인/.test(r.reason));
+    const keys=new Set(previous.conflicts||[]);
+    const keyFor=r=>hash([r.key,r.reason,r.ids]);
+    const fresh=conflicts.filter(r=>!keys.has(keyFor(r)) && (previous.conflicts ||
+      !known.has(r.key)&&!r.signals.some(k=>known.has(k))));
+    const next={...previous,lastSuccess:now,failure:null,conflicts:conflicts.map(keyFor),
+      reported:[...reported,...auto.map(r=>r.proofs[0].key)]};
+    if(!fresh.length)return {next};
+    return {key:hash(fresh.map(keyFor)),text:['계산서 발행 증빙 판단 필요 · '+fresh.length+'건',
+      ...fresh.slice(0,5).map(linesFor),'팝빌 원본을 확인하기 전에는 재발행을 보류합니다.'].join('\n'),next};
+  }
   if (auto.length) {
     const keys=auto.map(r=>r.proofs[0].key);
     const lines=auto.map(r=>[r.title.replace(/[<>@\r\n]/g,' ').slice(0,38),r.ids.join(', '),
