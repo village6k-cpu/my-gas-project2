@@ -6,6 +6,7 @@ import {execFileSync} from 'node:child_process';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {getVillageGasInternalKey} from '../../apps/today-dashboard/lib/server/gasInternalKey.mjs';
+import {applyProvider,checkProvider,recordProofs} from './provider.mjs';
 import {notifyOwner} from './notices.mjs';
 import {digest,scan,day,withdrawals} from './capture.mjs';
 import {reconcile,targets,overviewKey,plan} from './model.mjs';
@@ -85,8 +86,10 @@ export async function ledger(env,rows,send=fetch) {
     for (const t of batch) {
       const matches=data.items.filter(x=>x.workspaceKey===t.key&&x.tradeId===t.tradeId);
       if (matches.length!==1) throw Error('ledger_key_mismatch');
-      const {workspaceKey,tradeId,status,amount,proofType,issueStatus,mgtKey,missing,buyer}=matches[0];
-      items.push({workspaceKey,tradeId,status,amount,proofType,issueStatus,mgtKey,missing,buyer:{corpNum:buyer?.corpNum}});
+      const {workspaceKey,tradeId,status,amount,proofType,issueStatus,mgtKey,missing,buyer,customerName,checkoutAt,checkinAt,depositStatus,paymentMethod,issueNote,supplyCost,tax}=matches[0];
+      items.push({workspaceKey,tradeId,status,amount,proofType,issueStatus,mgtKey,missing,buyer,customerName,
+        checkoutAt,checkinAt,depositStatus,paymentMethod,issueNote,supplyCost,tax,
+        registered:!t.buyer&&!!buyer?.corpNum&&data.buyers?.filter(b=>b.id===buyer.corpNum&&b.name===buyer.corpName).length===1});
     }
   }
   return items;
@@ -94,7 +97,7 @@ export async function ledger(env,rows,send=fetch) {
 
 function recovery(r,now) {
   const key='invoice-watch:'+digest([r.room,r.signals[0]]);
-  const text=day(r.first)+' 카카오 계산서 요청입니다. 기존 발행 여부와 대상 거래를 먼저 확인하세요. 자동 발행하지 않습니다.';
+  const text=day(r.first)+' 카카오 계산서 요청입니다. 기존 발행 여부와 대상 거래를 먼저 확인하세요. 고객 요청과 거래·입금·발행처를 연결해야 합니다.';
   return {work_key:key,room_key:r.room,work_type:'tax_invoice',title:r.title,summary:text,priority:r.urgent?'urgent':'normal',
     state:'open',actionable_at:now,first_opened_at:r.first,last_activity_at:now,due_at:r.due,automation_state:'needs_human',
     source_event_keys:r.signals.map(k=>'invoice-watch:'+k),payload:{requires_human_action:true,invoice_signal_keys:r.signals,
@@ -136,7 +139,10 @@ export async function run({envFile,queue,output,publishLive=false,now=new Date()
   try {
     const env=read(envFile,{});
     if (!env.SUPABASE_URL||!env.SUPABASE_SERVICE_ROLE_KEY) throw Error('config_missing');
-    const db=store(env,send),prev=read(stateFile,{}),start=prev.start||now;
+    // A preview of an installed watcher starts at its current journal offsets.
+    // A pre-install preview can contain stale provisional signals from earlier rule sets.
+    const baseline=path.join(output,'state.json');
+    const db=store(env,send),prev=read(!publishLive && fs.existsSync(baseline)?baseline:stateFile,{}),start=prev.start||now;
     stage='capture';
     const source=scan(queue,prev.source,now);
     const withdrawn=withdrawals(queue,read(path.join(output,'withdrawals.json'),[]),source.signals);
@@ -146,22 +152,32 @@ export async function run({envFile,queue,output,publishLive=false,now=new Date()
     const watched=new Set(prev.watched||[]);
     const select=all=>all.filter(w=>active.includes(w.state)||watched.has(w.id)||Date.parse(w.first_opened_at)>=cutoff||Date.parse(w.updated_at)>=cutoff);
     let rows=select(await db.list());
-    const compare=items=>reconcile({rows,items,signals,previous:prev.pending,now});
+    const enabled=fs.existsSync(path.join(output,'policy.json'));
+    let results;
+    const compare=items=>applyProvider(reconcile({rows,items,signals,previous:prev.pending,now}),results);
     // Recheck the ledger on a new message, closure, edit or at least every 30 minutes.
     const fingerprint=digest([targets(rows),rows.map(w=>[w.id,w.version,w.state,w.updated_at]),source.signals]);
     stage='ledger';
     let snapshot=prev.snapshot,failed=false;
-    if (snapshot?.fingerprint!==fingerprint||Date.parse(now)-Date.parse(snapshot.at)>=1800000) {
-      try { snapshot={fingerprint,at:now,items:await ledger(env,rows,send)}; }
+    if (enabled||snapshot?.fingerprint!==fingerprint||Date.parse(now)-Date.parse(snapshot.at)>=1800000) {
+      try { snapshot={fingerprint,items:await ledger(env,rows,send),at:enabled?new Date().toISOString():now}; }
       catch { failed=true; snapshot=null; }
     }
     let report=compare(snapshot?.items||[]),changed=[],ownerCard=null;
+    if (enabled && !snapshot) throw Error('ledger_read_failed');
+    if (enabled && snapshot) {
+      stage='provider';
+      results=checkProvider({dir:output,envFile,rows,report,signals,snapshot,live:publishLive,changes:source.changes});
+      report=compare(snapshot.items);
+      if (Object.values(results).some(r=>r.error)) failed=true;
+    }
     let delivery;
     if (publishLive) {
       stage='notify';
-      delivery=await notifyOwner({dir,env,report,signals,now,send,error:failed?'ledger':''});
+      delivery=await notifyOwner({dir,env,report,signals,now,send,error:failed?(enabled?'provider':'ledger'):''});
       stage='publish';
       changed=await publish(db,rows,report,now,start);
+      if (results) changed.push(...await recordProofs(db,rows,report,now));
       if (changed.length) {
         rows=select(await db.list());
         if (!changed.every(id=>rows.some(w=>w.id===id))) throw Error('inbox_readback_failed');
@@ -171,8 +187,10 @@ export async function run({envFile,queue,output,publishLive=false,now=new Date()
       if (candidate||!failed) ownerCard=await db.overview(candidate,now);
     }
     stage='save';
-    const health={delivery,status:failed?'ledger_failed':delivery?.status==='pending'?'delivery_failed':'ok',checkedAt:now,ledgerAt:snapshot?.at||null,
+    const health={delivery,status:failed?(enabled?'provider_failed':'ledger_failed'):delivery?.status==='pending'?'delivery_failed':'ok',checkedAt:now,ledgerAt:snapshot?.at||null,
       latestJournal:source.latestJournal,allChatsVerified:false,withdrawn:withdrawn.size,signals:source.signals.length,tracked:rows.length,
+      provider:!!results,auto:report.verified.filter(r=>r.auto).length,excluded:report.excluded?.length||0,
+      ntsWaiting:report.verified.filter(r=>r.proofs?.some(p=>p.state!==304)).length,
       verified:report.verified.length,pending:report.pending.length,unlinked:report.pending.filter(x=>x.gap).length,
       repeat:report.pending.filter(x=>x.repeat).length,overdue:report.pending.filter(x=>x.overdue).length,
       changed:changed.length,ownerCard};

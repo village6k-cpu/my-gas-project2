@@ -1,0 +1,93 @@
+import datetime as dt
+import unittest
+from tempfile import TemporaryDirectory
+from pathlib import Path
+from unittest.mock import Mock
+from provider import Service, Hold, eligibility, proof_ok, references, mgt_key, classify
+
+class Evidence(unittest.TestCase):
+    def setUp(self):
+        tid='261221-123'
+        self.tid=tid
+        t='2026-12-21T12:00:00+09:00'
+        self.item=dict(tradeId=tid,amount=11000,tax=1000,supplyCost=10000,customerName='예시',buyer={},
+            checkoutAt=t,checkinAt=t,depositStatus='입금완료',paymentMethod='',missing=[])
+        self.buyer=dict(corpNum='1234567891',corpName='테스트',ceoName='예시',email='test@example.org')
+        self.trade=dict(trade_id=tid,customer_name='예시',contract_status='반납완료',return_done=True,return_done_at=t,
+            payment_warning=False,checkout_at=t,return_at=t,amount='11000',deposit_status='입금완료',payment_method=None)
+        self.account=dict(trade_id=tid,billed_amount=11000,status='입금완료',payment_method='계좌이체',review_required=False,
+          credit=0,balance=0,opening_paid=0,allocated_amount=11000,paid_amount=11000)
+        self.alloc=dict(trade_id=tid,amount=11000,receipt_id='r')
+        self.pay=dict(id='r',source='bank',source_id='bank:abc',amount=11000,status='active',payer_name='테스트',
+          occurred_at=t,raw=dict(tid='abc',trdt='20261221120000',accIn=11000,accOut=0,remark1='테스트'))
+        self.today=dt.date(2026,12,30)
+    def check(self):
+        return eligibility(self.item,self.buyer,self.trade,self.account,self.alloc,self.pay,None,self.today)
+    def test_gates(self):
+        self.assertEqual(self.check(),'20261221')
+        for target,k,v in [(self.account,'balance',1),(self.account,'review_required',True),(self.pay,'source','card'),
+            (self.alloc,'amount',2200),(self.pay,'source_id','bank:def'),(self.pay,'status','void'),(self.pay['raw'],'accOut',1),
+            (self.pay['raw'],'trdt','20261221120001'),(self.pay['raw'],'remark1','동명이인'),(self.item,'mgtKey','doc'),
+            (self.item,'proofType','현금영수증'),(self.item,'issueStatus','발행완료'),(self.trade,'contract_status','취소'),
+            (self.buyer,'email',''),(self.buyer,'corpNum','1234567890'),(self.item,'buyer',dict(email='other@example.com'))]:
+            old=target.get(k)
+            target[k]=v
+            with self.subTest(k=k), self.assertRaises(Hold):
+                self.check()
+            target[k]=old
+        self.today=dt.date(2027,1,1)
+        with self.assertRaises(Hold):
+            self.check()
+    def test_status(self):
+        row=dict(stateCode=300,issueDT='now',ntsconfirmNum='ref',invoicerCorpNum='s',taxType='과세')
+        self.assertTrue(proof_ok(row,'s'))
+        for state in (301,302,303):
+            self.assertTrue(proof_ok(dict(row,stateCode=state),'s'))
+        for state in (600,100,304,305):
+            self.assertFalse(proof_ok(dict(row,stateCode=state),'s'))
+        self.assertTrue(proof_ok(dict(row,stateCode=304,ntssendErrCode='SUC001'),'s'))
+        self.assertEqual(references(dict(detailList=[dict(itemName='대여 (261221-123)')])),{('261221','123')})
+        self.assertTrue(('261221','123') in references(dict(invoicerMgtKey=mgt_key(self.tid))))
+    def test_new_registered_client_without_backfill(self):
+        job=dict(ids=[self.tid],item=dict(self.item,buyer=self.buyer),candidate=True,explicit=True,
+                 registered=True,amount=11000,special=False,reason='hold')
+        with TemporaryDirectory() as temp:
+            svc=Mock(log=Path(temp),today=self.today)
+            svc.issue.return_value={'ready':True}
+            self.assertTrue(classify(svc,job,None,{}, {})['ready'])
+            svc.issue.assert_called_once()
+            for k,v in [('explicit',False),('special',True),('candidate',False),('registered',False)]:
+                with self.subTest(k=k), self.assertRaises(Hold):
+                    classify(svc,dict(job,**{k:v}),None,{}, {})
+            with self.assertRaises(Hold):
+                classify(svc,job,None,{}, {self.tid:[dict(stateCode=600)]})
+            svc.issue.assert_called_once()
+
+    def test_unknown_result_is_never_retried(self):
+        with TemporaryDirectory() as temp:
+            svc=Service.__new__(Service)
+            svc.seller='seller'
+            svc.log=Path(temp)
+            svc.api=Mock()
+            svc.api.registIssue.side_effect=TimeoutError()
+            svc.api.checkMgtKeyInUse.return_value=False
+            svc.invoice=Mock()
+            svc.paid=Mock(return_value='20261221')
+            svc.duplicate_guard=Mock()
+            svc.live=False
+            job=dict(key='job',amount=11000,signals=['event'],checked=dt.datetime.now(dt.timezone.utc).isoformat())
+            self.assertTrue(svc.issue(job,self.item,self.buyer,None)['ready'])
+            svc.api.registIssue.assert_not_called()
+            svc.live=True
+            for _ in range(2):
+                with self.assertRaises(Hold):
+                    svc.issue(job,self.item,self.buyer,None)
+            svc.api.registIssue.assert_called_once()
+    def test_changed_request_cannot_inherit_proof(self):
+        job=dict(ids=[self.tid],room='chat:1',title='test',signals=['new'],first='1')
+        with TemporaryDirectory() as temp:
+            with self.assertRaises(Hold):
+                classify(Mock(log=Path(temp)),job,dict(job,signals=['old'],exclude='cash'),{},{})
+
+if __name__=='__main__':
+    unittest.main()

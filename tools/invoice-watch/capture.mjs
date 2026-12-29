@@ -41,7 +41,9 @@ export function withdrawals(queue,entries,signals) {
 }
 function signal(room,name,at,text,source,ref='') {
   const s=compact(text);
-  return {key:digest([room,day(at),s]),room,name:String(name||'이름 미확인').slice(0,40),at,source,ref,
+  const explicit=source==='customer' && /부탁|발행요청|발급요청|신청|해주세|해주실/.test(s)
+    && !/청구|전에|누락|언제|받았|보내|혹시|수정|정정|영수증|취소|나중|보류|다음달|말일|아직|재발|발행했|발행된|말아|변경/.test(s);
+  return {key:digest([room,day(at),s]),explicit,room,name:String(name||'이름 미확인').slice(0,40),at,source,ref,
     urgent:/금일|오늘|당일|급하|긴급|제발|꼭|다시|재요청|아직|누락/.test(s),
     special:/재발[급행]|재전송|다시보내|정정|수정|취소|합산|(?:[2-9]|두|세|여러)건/.test(s)};
 }
@@ -104,7 +106,15 @@ export function capture(j) {
   return [signal(room,job?.customerName,p?.at||at,p?latest:'업무 후보 '+ref,'decision',ref)];
 }
 
+// Store only the timestamp of a later stop/change, never the customer's email or message.
+export function changeHint(text) {
+  return /계산서.{0,20}(필요없|안해|안하|말아|하지마|보류|취소|다른|변경|다시|정정)|발행.{0,8}(하지마|중지|말아|보류)|메일.{0,9}(오타|다시|변경|수정)|사업자.{0,10}(바뀌|변경|다른)|환불|계산서대신|카드로결제|현금영수증/.test(compact(text));
+}
 export function scan(queue,previous={},now) {
+  const changes={...previous.changes};
+  function change(room,at,text) {
+    if (validRoom(room)&&changeHint(text)&&Date.parse(at)>(Date.parse(changes[room])||0)) changes[room]=at;
+  }
   const cutoff=Math.min(Date.parse(now)-30*86400000, Date.parse(previous.checkedAt||now)-86400000);
   const signals=new Map((previous.signals||[]).map(s=>[s.key,s]));
   const rank={preview:0,decision:1,customer:2};
@@ -114,6 +124,7 @@ export function scan(queue,previous={},now) {
     if (!old) return signals.set(s.key,s);
     if (old.ref && s.ref && old.ref!==s.ref) return add({...s,key:digest([s.key,s.ref])});
     if (rank[s.source]>rank[old.source]) old.source=s.source;
+    if(s.explicit && s.ref) old.explicit=true;
     if (!old.ref) old.ref=s.ref;
     if (Date.parse(s.at)<Date.parse(old.at)) old.at=s.at;
   }
@@ -126,6 +137,9 @@ export function scan(queue,previous={},now) {
     files[name]=stamp;
     if (previous.files?.[name]===stamp) continue;
     const j=JSON.parse(fs.readFileSync(file,'utf8'));
+    const e=j.local_context?.turn_internal?.snapshot?.navigation?.conversation_evidence;
+    const last=e?.messages?.at(-1);
+    if (inbound(last)) change(j.room_key,j.created_at,last.text);
     for (const s of capture(j)) add(s);
     readJobs++;
   }
@@ -145,11 +159,15 @@ export function scan(queue,previous={},now) {
       const end=data.lastIndexOf(10)+1;
       bytes+=data.length;
       for (const line of data.subarray(0,end).toString('utf8').split('\n')) {
-        if (/계\s*산\s*서|세\s*금/.test(line)) add(preview(JSON.parse(line)));
+        if (/계\s*산\s*서|세\s*금|메일|사업자|환불|영수증|카드|발행/.test(line)) {
+          const event=JSON.parse(line);
+          change(event.roomKey||event.room_key,event.receivedAt||event.detectedAt||event.at,event.previewText);
+          add(preview(event));
+        }
       }
       offset+=end;
     }
     files[name]={ino:stat.ino,offset};
   }
-  return {files,signals:[...signals.values()],checkedAt:now,readJobs,bytes,latestJournal:new Date(latest).toISOString()};
+  return {files,changes,signals:[...signals.values()],checkedAt:now,readJobs,bytes,latestJournal:new Date(latest).toISOString()};
 }

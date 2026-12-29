@@ -6,7 +6,7 @@ import {day} from './capture.mjs';
 
 const hash=data=>createHash('sha256').update(JSON.stringify(data)).digest('hex');
 const uuid=h=>h.slice(0,8)+'-'+h.slice(8,12)+'-4'+h.slice(13,16)+'-a'+h.slice(17,20)+'-'+h.slice(20,32);
-const label={capture:'카카오 수집 기록',ledger:'계산서 원장',inbox:'계산서 업무 목록',publish:'헤이빌리 반영',save:'점검 기록'};
+const label={provider:'팝빌 발행 이력',capture:'카카오 수집 기록',ledger:'계산서 원장',inbox:'계산서 업무 목록',publish:'헤이빌리 반영',save:'점검 기록'};
 const display=at=>new Date(Date.parse(at)+9*3600000).toISOString().slice(5,16).replace('T',' ');
 function linesFor(row) {
   const title=row.title.replace(/[<>@\r\n]/g,' ').slice(0,50);
@@ -27,7 +27,21 @@ export function noticePlan(previous,report,signals,now,error) {
   const hour=new Date(Date.parse(now)+9*3600000).getUTCHours();
   const known=new Set(previous.seen||[]);
   const actionable=new Set(signals.filter(s=>s.source!=='decision').map(s=>s.key));
-  const pending=report.pending;
+  const reported=new Set(previous.reported||[]);
+  const auto=report.verified?.filter(r=>r.auto&&!reported.has(r.proofs[0].key))||[];
+  if (auto.length) {
+    const keys=auto.map(r=>r.proofs[0].key);
+    const lines=auto.map(r=>[r.title.replace(/[<>@\r\n]/g,' ').slice(0,38),r.ids.join(', '),
+      r.amount.toLocaleString('ko-KR')+'원',r.proofs[0].key,
+      r.proofs[0].state===304?'국세청 성공':'국세청 결과 대기'].join(' · '));
+    const text=['세금계산서 자동 발행 완료 · '+auto.length+'건 · '+auto.reduce((n,r)=>n+r.amount,0).toLocaleString('ko-KR')+'원',
+      ...lines,'은행 입금과 거래별 수납을 확인하고 팝빌 발행 원본을 다시 조회했습니다.',
+      '추가 대조 '+report.pending.length+'건 · 헤이빌리 후속조치에서 확인'].join('\n');
+    return {key:hash(keys),text,next:{...previous,reported:[...reported,...keys],lastSuccess:now}};
+  }
+  // Do not interrupt the owner for routine incoming requests while payment is pending.
+  const pending=report.providerChecked ? report.pending.filter(r=>!r.waiting &&
+    (r.overdue||r.urgent||r.repeat||r.closed||r.gap||/잠금|오류|불일치|반려|충돌/.test(r.reason))) : report.pending;
   const tokens=r=>[...(r.gap||r.signals.some(k=>actionable.has(k))?[]:[r.key]),...r.signals.filter(k=>actionable.has(k)),
     ...(r.closed?['closed:'+r.key]:[]),...(r.overdue?['due:'+(r.signals[0]||r.key)]:[])];
   const repeats=new Set(previous.repeats||[]);
@@ -36,14 +50,16 @@ export function noticePlan(previous,report,signals,now,error) {
   const daily=hour>=10 && previous.reminded!==date;
   const recovering=!!previous.failure;
   const seen=[...new Set(pending.flatMap(tokens))].sort();
-  const next={seen,repeats:pending.filter(r=>r.repeat).map(r=>r.key),lastSuccess:now,reminded:daily||initial?date:previous.reminded};
+  const next={reported:[...reported],seen,repeats:pending.filter(r=>r.repeat).map(r=>r.key),lastSuccess:now,reminded:daily||initial?date:previous.reminded};
   if (!recovering && (!pending.length || !initial&&!daily&&!fresh.length)) return {next};
   const rows=initial||daily?pending:fresh;
   const total=pending.length, repeat=pending.filter(r=>r.repeat).length;
+  const paid=pending.filter(r=>r.paidReview);
+  const summary=paid.length?'입금 확인 · 팝빌에서 일치 내역 미확인 '+paid.length+'건 · '+paid.reduce((sum,r)=>sum+r.amount,0).toLocaleString('ko-KR')+'원':'';
   const heading=recovering?'계산서 점검 재개':initial?'계산서 누락 점검 시작':daily?'계산서 미처리 점검':'계산서 요청 확인 필요';
   const text=[heading+' · 재요청 '+repeat+'건 · 대조 필요 '+total+'건',
-    ...rows.slice(0,initial?2:5).map(linesFor),
-    total?'발행 여부가 확인되지 않은 후보입니다. 입금·사업자 자료와 기존 발행 이력을 먼저 확인해 주세요.':'확인 대기 건이 없습니다.',
+    ...(summary?[summary]:[]),...rows.slice(0,initial?2:5).map(linesFor),
+    total?'발행 여부가 확인되지 않은 후보입니다. 확인된 입금과 발행처가 일치하는 단일 거래는 자동 처리합니다.':'확인 대기 건이 없습니다.',
     '헤이빌리 → 후속조치 → 대표 확인 / 계산서 요청','https://today-dashboard-ten.vercel.app/follow-ups'].join('\n\n');
   return {key:hash([date,heading,seen,next.repeats]),text,next};
 }
