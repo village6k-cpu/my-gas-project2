@@ -63,7 +63,7 @@ export function evaluate(row, account, blocked, reviewed, approved, now, settlem
   const unpaid = ['미입금','부분입금'].includes(row.deposit_status);
   // Missing/legacy fields and a positive projection are not proof of a debt.
   // The handover applies to money only. A later extension cannot transfer an existing debt.
-  const staffSettlement = !settlements || (due > settlements.after && !settlements.ownerTrades[row.trade_id]);
+  const staffSettlement = !settlements?.ownerOnly && (!settlements || (due > settlements.after && !settlements.ownerTrades[row.trade_id]));
   const check = staffSettlement && (positive || unpaid || row.payment_warning) &&
     !(account?.status==='입금완료' && balance===0 && !account.review_required && !account.needs_projection) &&
     row.deposit_status !== '환불';
@@ -107,7 +107,7 @@ export function staffText(type, rows, person, cfg, until, now) {
     ...(hasMoney ? ['정산 표시가 있는 건만 수납을 대조하십시오. 최종 견적과 입금 확인 전에는 독촉하지 마십시오.'] : []),
     '해결 시 원장을 갱신하십시오. 미해결이면 거래번호 → 반납 카드 → *반납 메모* 맨 아래에 다음 확인 시각과 결과를 한 줄 추가하십시오. (DM 답장은 미반영)',
     '예시  `후속 '+stamp(example.from)+' 통화 부재, 재연락`  또는  `대표확인 파손 처리 판단 필요`',
-    '각 항목이 해결될 때까지 추적하십시오. 퇴근 시 조치 기록이 없으면 대표에게 보고됩니다.'].join('\n');
+    '각 항목이 해결될 때까지 추적하십시오. 퇴근 전 미완료 건에는 다음 확인 시각과 조치 내용을 반드시 남기십시오.'].join('\n');
 }
 
 // Run only against a complete snapshot. Keep only the relevant command from the check-in note.
@@ -127,7 +127,7 @@ export function plan(state, snapshot, cfg, now, sent) {
   const openIds = new Set();
   for (const row of snapshot.trades) {
     const id=row.trade_id;
-    const c=evaluate(row,snapshot.money.get(id),snapshot.blocked.has(id),snapshot.reviewed.has(id),cfg.approved?.[id],now,cfg.settlements);
+    const c=evaluate(row,snapshot.money.get(id),snapshot.blocked.has(id),snapshot.reviewed.has(id),cfg.approved?.[id],now,{ownerOnly:true});
     if (!c) {delete state.cases[id]; continue;}
     openIds.add(id);
     const prev=state.cases[id];
@@ -206,16 +206,5 @@ export function plan(state, snapshot, cfg, now, sent) {
     emit('help','owner',chunk,['🟠 *대표 판단 필요*',...chunk.map(c=>link(c,cfg)+' · '+escape(c.help))].join('\n'),chunk.map(c=>c.id+'@'+c.noted).join(','));
     chunk.forEach(c=>{c.reportedHelp=true;});
   });
-  if (now>=to && !batch.reported) {
-    batch.reported=true;
-    const outstanding=active.filter(c=>{
-      const delivered=sent[batch.assigned[c.id].notice];
-      return delivered && delivered+30*MIN<=to && !(c.at && c.at>batch.assigned[c.id].at);
-    });
-    groups(outstanding,(chunk,i)=>emit('report','owner',chunk,
-      ['🔴 *퇴근 시 조치 기록 미확인* · '+cfg.people[person].name+' · '+local(from)+' 근무',
-      '원장과 후속 기록을 확인해 주세요. 연락 여부는 별도 확인이 필요합니다.',
-      ...chunk.map(c=>rowText(c,cfg,person))].join('\n'),String(i)));
-  }
   return messages;
 }

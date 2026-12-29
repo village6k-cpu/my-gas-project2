@@ -53,7 +53,7 @@ test('신규 우선, 기존 미마감 3건만, 불완전한 기록을 고객 미
   assert.equal(h.poll(start+30*MIN)[0].ids.length,3);
   assert.equal(h.poll(T('29T18:00'))[0].ids.length,4);
 });
-test('출근, 30분 후, 퇴근 30분 전, 종료 보고 한 번씩만',()=>{
+test('출근, 30분 후, 퇴근 30분 전 한 번씩만, 일반 종료 보고 없음',()=>{
   const h=harness(trade());
   assert.deepEqual(h.kinds(start),['start']);
   assert.deepEqual(h.kinds(start+29*MIN),[]);
@@ -61,7 +61,7 @@ test('출근, 30분 후, 퇴근 30분 전, 종료 보고 한 번씩만',()=>{
   assert.deepEqual(h.kinds(start+31*MIN),[]);
   assert.deepEqual(h.kinds(end-30*MIN),['close']);
   assert.deepEqual(h.kinds(end-29*MIN),[]);
-  const [report]=h.poll(end);assert.equal(report.kind,'report');assert.equal(report.recipient,'owner');
+  assert.deepEqual(h.kinds(end),[]);
   assert.deepEqual(h.kinds(end+MIN),[]);
 });
 test('조치 시각 변경, 재배정, 실제 반납 후 자동 해제',()=>{
@@ -104,7 +104,7 @@ test('부적절한 후속 메모는 실제 처리로 보지 않고 수정 기회
   t.note_checkin='후속 날짜 미정';
   assert.deepEqual(h.kinds(start+5*MIN),['invalid']);
   assert.deepEqual(h.kinds(start+6*MIN),[]);
-  assert.deepEqual(h.kinds(end),['report']);
+  assert.deepEqual(h.kinds(end),[]);
 });
 test('퇴근 직전 또는 실패한 최초 DM은 대표 미조치 보고에서 제외',()=>{
   const h=harness(trade());h.poll(start,false);
@@ -118,8 +118,8 @@ test('취소, 미래, 연장 및 정상 마감은 제외. 파손과 부분입금
   t.contract_status='예약';t.return_at=new Date(start+DAY).toISOString();assert.deepEqual(h.kinds(start),[]);
   t.return_at=new Date(start-DAY).toISOString();t.return_done=true;assert.deepEqual(h.kinds(start),[]);
   t.packed={k:{lost:1,damaged:2}};t.deposit_status='부분입금';
-  const m=h.poll(start+MIN)[0];assert.match(m.text,/파손 2개.*분실 1개.*정산 대조/);
-  h.snap.reviewed.add(t.trade_id);assert.match(h.poll(start+31*MIN)[0].text,/정산 대조/);
+  const m=h.poll(start+MIN)[0];assert.match(m.text,/파손 2개.*분실 1개/);assert.doesNotMatch(m.text,/정산 대조/);
+  h.snap.reviewed.add(t.trade_id);assert.deepEqual(h.poll(start+31*MIN),[]);
   t.deposit_status='입금완료';assert.deepEqual(h.kinds(end),[]);
 });
 test('검증되지 않은 미수액·불일치·미배분·오래된 원장·정산 완료',()=>{
@@ -235,9 +235,9 @@ test('기존 미정산과 반납·파손이 겹치면 실물 확인만 배정하
   t.return_done=true;t.return_counts={};
   assert.deepEqual(h.run(start+2*MIN),[]);assert.deepEqual(h.state.cases,{});
 });
-test('기준 이후 처음 반납 기한이 지난 미정산은 배정하고 기존 거래 연장분은 제외',()=>{
+test('새 거래와 기존 연장분 모두 직원 입금 대조 제외',()=>{
   const t={...trade(),return_done:true,deposit_status:'미입금',return_at:new Date(paymentCutover+1).toISOString()};
-  assert.match(afterCutover(t).run(start)[0].text,/정산 대조/);
+  assert.deepEqual(afterCutover(t).run(start),[]);
   assert.deepEqual(afterCutover(t,{ownerTrades:{[t.trade_id]:true}}).run(start),[]);
 });
 test('첫 검수자가 담당, 없으면 첫 배정자가 맡고 검수 이력이 확인되면 갱신',()=>{

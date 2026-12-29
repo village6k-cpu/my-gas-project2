@@ -36,7 +36,7 @@ const { ScheduleCard } = component('ScheduleCard.tsx', {
   },
   '@/lib/data/store': { ensureTradePhotos() {}, setKakaoConversationChecked() {}, toggleReturn() {}, toggleSetup() {} },
   './TradeNotes': { TradeNotes },
-  ...Object.fromEntries(['ReturnOwner', 'HandoverChecklist', 'RiskPanel', 'PhotoStrip', 'PaymentControls', 'MyReservationLinkButton', 'CustomerSheet', 'TradeActions'].map(name => [`./${name}`, { [name]: Empty }])),
+  ...Object.fromEntries(['FieldQuality', 'CustomerContinuity', 'ReturnOwner', 'HandoverChecklist', 'RiskPanel', 'PhotoStrip', 'PaymentControls', 'MyReservationLinkButton', 'CustomerSheet', 'TradeActions'].map(name => [`./${name}`, { [name]: Empty }])),
   './PaymentControls': { PaymentControls: () => React.createElement('div', {'data-testid':'payment-controls'}, '계약서 열기') },
   './icons': { Check: Empty, ChevronRight: Empty, Phone: Empty },
 });

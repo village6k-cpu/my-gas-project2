@@ -5,10 +5,9 @@ import { createPortal } from "react-dom";
 import { supabase } from "@/lib/supabase/client";
 import { authFetch } from "@/lib/data/authFetch";
 import { ChevronLeft, Phone } from "@/components/icons";
+import { CustomerContinuity } from "./CustomerContinuity";
 
-// 고객 카드 — "이 사람 누구지?"를 3초 안에.
-// 5년 프로필(단골 등급/연도별/장비 취향/미수 의심 — 인증 API)과
-// 헤이빌리 라이브 거래(파손·분실·결제경고 이력)를 한 장에 모은다. 읽기 전용.
+// 이름과 휴대폰이 일치한 대여 기록을 먼저 보여준다. 과거 이름 기준 자료는 요청한 경우에만 읽는다.
 
 type ReceivableCase = { date: string; equipment: string; status: string; basis: string };
 type Profile = {
@@ -56,16 +55,58 @@ function fmtDate(iso: string | null): string {
   return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
-export function CustomerSheet({ name, phone, onClose }: { name: string; phone?: string | null; onClose: () => void }) {
-  // "failed"(401/5xx/네트워크)와 null(정말 기록 없음)을 절대 섞지 않는다 —
-  // 토큰 만료를 '신규 고객'으로 오표시하면 미수 경고가 무음 소실되기 때문.
-  const [profile, setProfile] = useState<Profile | null | "loading" | "failed">("loading");
-  const [live, setLive] = useState<LiveTrade[] | null | "failed">(null);
+export function CustomerSheet({ tradeId, name, phone, onClose }: {
+  tradeId: string; name: string; phone?: string | null; onClose: () => void;
+}) {
+  const [legacyFor, setLegacyFor] = useState<string | null>(null);
+  const context = JSON.stringify([tradeId, name, phone]);
+  const legacyOpen = legacyFor === context;
 
   useEffect(() => {
     document.body.style.overflow = "hidden";
     return () => { document.body.style.overflow = ""; };
   }, []);
+
+  if (typeof document === "undefined") return null;
+  // 포털 필수 — 카드 내부(done 카드 opacity-75) 마운트 시 시트가 반투명해지고 탭바 아래에 깔린다
+  return createPortal(
+    <div className="fixed inset-0 z-50 overflow-y-auto bg-paper">
+      <div className="mx-auto max-w-2xl px-4 pb-16 pt-3">
+        <button onClick={onClose} className="tap mb-2 flex items-center gap-1 rounded-full py-1 pr-3 text-[13px] font-bold text-ink-mute">
+          <ChevronLeft className="h-4 w-4" /> 닫기
+        </button>
+
+        <div className="flex items-baseline justify-between gap-2">
+          <h2 className="text-[20px] font-extrabold leading-tight text-ink">{name}</h2>
+          {phone && (
+            <a href={`tel:${phone.replace(/-/g, "")}`} className="flex shrink-0 items-center gap-1 text-[13px] font-bold text-brand-700">
+              <Phone className="h-3.5 w-3.5" />{phone}
+            </a>
+          )}
+        </div>
+        <CustomerContinuity tradeId={tradeId} customerName={name} phone={phone || ""} defaultOpen />
+
+        <button type="button" aria-expanded={legacyOpen} onClick={() => setLegacyFor(legacyOpen ? null : context)}
+          className="tap mt-4 min-h-11 w-full border-t border-line text-left text-[13px] font-bold text-ink-mute">
+          이름만 일치하는 5년 자료 · 본인 미확인 {legacyOpen ? "접기" : "보기"}
+        </button>
+        {legacyOpen && <>
+          <p className="rounded-xl bg-warn-bg p-3 text-[13px] font-semibold text-warn-fg">
+            동명이인의 거래가 포함될 수 있습니다. 아래 자료만으로 미수·파손 내역을 고객에게 안내하지 마세요.
+          </p>
+          <LegacyHistory name={name} />
+        </>}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function LegacyHistory({ name }: { name: string }) {
+  // "failed"(401/5xx/네트워크)와 null(정말 기록 없음)을 절대 섞지 않는다 —
+  // 토큰 만료를 '신규 고객'으로 오표시하면 미수 경고가 무음 소실되기 때문.
+  const [profile, setProfile] = useState<Profile | null | "loading" | "failed">("loading");
+  const [live, setLive] = useState<LiveTrade[] | null | "failed">(null);
 
   useEffect(() => {
     let dead = false;
@@ -109,25 +150,8 @@ export function CustomerSheet({ name, phone, onClose }: { name: string; phone?: 
   const p = profile === "loading" || profile === "failed" ? null : profile;
   const tier = p ? tierLabel(p.tier) : null;
 
-  if (typeof document === "undefined") return null;
-  // 포털 필수 — 카드 내부(done 카드 opacity-75) 마운트 시 시트가 반투명해지고 탭바 아래에 깔린다
-  return createPortal(
-    <div className="fixed inset-0 z-50 overflow-y-auto bg-paper">
-      <div className="mx-auto max-w-2xl px-4 pb-16 pt-3">
-        <button onClick={onClose} className="tap mb-2 flex items-center gap-1 rounded-full py-1 pr-3 text-[13px] font-bold text-ink-mute">
-          <ChevronLeft className="h-4 w-4" /> 닫기
-        </button>
-
-        <div className="flex items-baseline justify-between gap-2">
-          <h2 className="text-[20px] font-extrabold leading-tight text-ink">{name}</h2>
-          {phone && (
-            <a href={`tel:${phone.replace(/-/g, "")}`} className="flex shrink-0 items-center gap-1 text-[13px] font-bold text-brand-700">
-              <Phone className="h-3.5 w-3.5" />{phone}
-            </a>
-          )}
-        </div>
-        <p className="mt-0.5 text-[10.5px] text-ink-faint">아래 기록은 이름 일치 기준 — 동명이인이 섞일 수 있어요.</p>
-
+  return (
+    <>
         {p && (
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[12px] font-bold">
             {tier && <span className={`rounded-full px-2.5 py-1 ${TIER_STYLE[p.tier!] || "bg-line/40 text-ink-soft"}`}>{tier}</span>}
@@ -236,9 +260,7 @@ export function CustomerSheet({ name, phone, onClose }: { name: string; phone?: 
             </ul>
           )}
         </div>
-      </div>
-    </div>,
-    document.body,
+    </>
   );
 }
 

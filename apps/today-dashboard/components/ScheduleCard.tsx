@@ -14,6 +14,8 @@ import { Check, ChevronRight, Phone } from "./icons";
 import { ReturnOwner } from "./ReturnOwner";
 import { TradeNotes } from "./TradeNotes";
 import { TradeActions } from "./TradeActions";
+import { CustomerContinuity } from "./CustomerContinuity";
+import { FieldQuality } from "./FieldQuality";
 
 const STATUS_BADGE: Record<string, string> = {
   예약: "bg-line/40 text-ink-soft",
@@ -152,7 +154,7 @@ export const ScheduleCard = memo(function ScheduleCard({
               type="button"
               onClick={() => setCustomerOpen(true)}
               className="tap font-bold text-ink underline decoration-dotted underline-offset-2"
-              title="고객 카드 — 5년 이력 보기"
+              title="고객 요청과 지난 대여 보기"
             >
               {trade.customerName}
             </button>
@@ -180,6 +182,7 @@ export const ScheduleCard = memo(function ScheduleCard({
         <TradeActions trade={trade} compact />
       </div>
 
+      <CustomerContinuity key={trade.tradeId} tradeId={trade.tradeId} customerName={trade.customerName} phone={trade.customerPhone} />
       {!isCheckout && <ReturnOwner key={trade.tradeId} tradeId={trade.tradeId} expanded={open} />}
 
       {/* 전체메모는 접힘 여부와 관계없이 완료 버튼보다 먼저 읽는다. */}
@@ -233,6 +236,10 @@ export const ScheduleCard = memo(function ScheduleCard({
           </label>
         </div>
       )}
+
+      <div className="px-4 pl-5 pt-2">
+        <FieldQuality key={trade.tradeId} tradeId={trade.tradeId} />
+      </div>
 
       {/* 진행 + 토글 */}
       <div className="flex items-center gap-2.5 px-4 pl-5 pt-3">
@@ -305,7 +312,7 @@ export const ScheduleCard = memo(function ScheduleCard({
         <PaymentControls trade={trade} />
       </div>
 
-      {customerOpen && <CustomerSheet name={trade.customerName} phone={trade.customerPhone} onClose={() => setCustomerOpen(false)} />}
+      {customerOpen && <CustomerSheet tradeId={trade.tradeId} name={trade.customerName} phone={trade.customerPhone} onClose={() => setCustomerOpen(false)} />}
     </div>
   );
 });

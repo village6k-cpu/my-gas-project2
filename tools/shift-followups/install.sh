@@ -9,12 +9,12 @@ node=${NODE_BIN:-/usr/local/bin/node}
 domain="gui/$(id -u)"
 export NODE_NO_WARNINGS=1
 test -f "$base/settings.json" || { echo "비공개 근무표와 직원 매핑 설정이 필요합니다."; exit 1; }
-"$node" --test followups.test.mjs
+"$node" --test followups.test.mjs desk.test.mjs
 "$node" run.mjs preview "$base"
 mkdir -p "$base/bin" "$HOME/Library/LaunchAgents"
 chmod 700 "$base" "$base/bin"
 chmod 600 "$base/settings.json"
-for file in run.mjs policy.mjs sources.mjs; do
+for file in run.mjs policy.mjs sources.mjs desk.mjs; do
   install -m 600 "$file" "$base/bin/$file.new"
 done
 /usr/bin/python3 - "$node" "$base" "$agent.new" "$label" <<'PY'
@@ -36,7 +36,7 @@ plutil -lint "$agent.new"
 if launchctl print "$domain/$label" >/dev/null 2>&1; then
   launchctl bootout "$domain/$label"
 fi
-for file in run.mjs policy.mjs sources.mjs; do
+for file in run.mjs policy.mjs sources.mjs desk.mjs; do
   mv "$base/bin/$file.new" "$base/bin/$file"
 done
 mv "$agent.new" "$agent"

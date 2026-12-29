@@ -23,9 +23,9 @@ async function workspace(tids: string[], options: Row = {}): Promise<Row> {
   if (tids.some(id => !result.items.some((item: Row) => item.tradeId === id))) throw new Error('계산서 원본 조회 결과가 누락되었습니다');
   return result;
 }
-export async function listInvoiceRequests(countOnly = false) {
+export async function listInvoiceRequests(countOnly = false, manager = false) {
   const db = invoiceDb();
-  if (countOnly) {
+  if (countOnly && manager) {
     const result = await db.from('work_items_v2').select('id', { count: 'exact', head: true }).eq('work_type', 'tax_invoice').in('state', ['open', 'in_progress', 'snoozed']);
     if (result.error || result.count === null) throw new Error('계산서 요청 건수를 확인하지 못했습니다');
     return { ok: true, count: result.count };
@@ -37,6 +37,17 @@ export async function listInvoiceRequests(countOnly = false) {
     work.push(...rows);
     if (rows.length < 1000) break;
     if (offset === 4000) throw new Error('계산서 요청이 조회 범위를 초과했습니다');
+  }
+  if (!manager) {
+    const active=work.filter(w=>w.state!=='resolved');
+    const allowed=new Set<string>();
+    for (let i=0;i<active.length;i+=100) {
+      const refs=checked(await db.schema('village').from('service_links').select('source_id,service_tasks!inner(lane,phase,next_at)')
+        .in('source_id',active.slice(i,i+100).map(w=>w.id)).eq('active',true).eq('service_tasks.lane','staff')) as Row[];
+      for(const row of refs) if(row.service_tasks.phase!=='closed'&&(!row.service_tasks.next_at||Date.parse(row.service_tasks.next_at)<=Date.now())) allowed.add(row.source_id);
+    }
+    if(countOnly) return {ok:true,count:allowed.size};
+    for(let i=work.length-1;i>=0;i--) if(work[i].state!=='resolved'&&!allowed.has(work[i].id)) work.splice(i,1);
   }
   const targets = work.flatMap(w => { const r = invoiceWorkReferences(w); return r.ids.length === 1
     ? [{ key: w.id, tradeId: r.ids[0], ...(r.buyer ? { buyer: r.buyer } : {}), ...(r.expectedAmount != null ? { expectedAmount: r.expectedAmount } : {}) }] : []; });
@@ -68,6 +79,8 @@ async function currentWork(body: Row, db: ReturnType<typeof invoiceDb>) {
 export async function processInvoiceRequest(body: Row, actor: string) {
   if (!['prepare', 'issue'].includes(body.action) || !/^\d{6}-\d{3}$/.test(body.tradeId || '')) throw new InvoiceRequestError('발행할 거래를 선택해주세요');
   const db = invoiceDb(), work = await currentWork(body, db);
+  if(work.resolution_evidence?.popbill || work.resolution_evidence?.taxInvoice)
+    throw new InvoiceRequestError('발행 기록이 있습니다. 재발행하지 말고 전달 상태를 대조하세요.',409);
   const references = invoiceWorkReferences(work);
   if (body.action === 'issue' && references.complexReason) throw new InvoiceRequestError(references.complexReason);
   const options = { ...(body.buyerId ? { buyerId: body.buyerId } : {}), ...(body.buyer ? { buyer: body.buyer } : {}) };
@@ -87,6 +100,12 @@ export async function processInvoiceRequest(body: Row, actor: string) {
   if (preview?.success !== true || !preview.item || !preview.alreadyIssued && preview.item.canIssue !== true) throw new InvoiceRequestError(preview?.error || '발행 정보를 다시 확인해주세요', 409);
   if (body.dryRun === true) return { ok: true, dryRun: true, row: invoiceRequestRow(work, preview.item) };
   await currentWork(body, db); // 원본 조회 중 다른 직원이 종료·수정한 요청은 발행하지 않는다.
+  if(!preview.alreadyIssued) {
+    const {data:reserved,error}=await db.schema('village').rpc('service_claim_invoice',{
+      p_source:work.id,p_version:work.version,p_trade:body.tradeId,p_actor:actor.replace(/^heybilli:/,''),p_path:'staff',
+    });
+    if(error||reserved!==true) throw new InvoiceRequestError('발행 보류 · 거래 연결, 기존 발행 시도와 팝빌 내역을 확인하세요. 중복 발행하지 마세요.',409);
+  }
   const operationId = createHash('sha256').update(`${body.tradeId}:${body.fingerprint}`).digest('hex');
   let result: Row;
   try {

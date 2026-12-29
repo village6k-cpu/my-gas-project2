@@ -4,6 +4,7 @@ import {fileURLToPath} from 'node:url';
 import {DatabaseSync} from 'node:sqlite';
 import {createHash} from 'node:crypto';
 import {plan, shiftAt, local, nextShift, evaluate, MIN} from './policy.mjs';
+import {capture,deskSnapshot,planDesk} from './desk.mjs';
 import {snapshot, slackClient, saveShiftOwners} from './sources.mjs';
 
 export function store(file) {
@@ -58,6 +59,7 @@ export async function dispatch(log,slack,state,now,clock=Date.now,onlyFault=fals
         else errors.push('발송 결과 미확인 '+marker);
         continue;
       }
+      if ((m.kind==='deskFailure'&&!state.deskFailedAt)||m.kind==='report'||(m.kind==='desk'&&!state.liveDesk?.includes(m.id))) {log.skip(m.id);continue;}
       if (!m.id.startsWith(shift.key+'|') || (m.recipient!=='owner' && now>=state.to)) {
         if (m.kind==='help') {
           for (const id of m.ids) if (state.cases[id]) state.cases[id].reportedHelp=false;
@@ -77,7 +79,6 @@ export async function dispatch(log,slack,state,now,clock=Date.now,onlyFault=fals
         // Never retry a stale list: reassign remaining undelivered work on the next poll.
         if (m.kind==='start'||m.kind==='due') for (const id of current) delete shift.assigned[id];
         if (m.kind==='help') for (const id of current) state.cases[id].reportedHelp=false;
-        if (m.kind==='report') shift.reported=false;
         log.save(state,[],now);log.skip(m.id);continue;
       }
       const channel=await slack.channel(m.recipient);
@@ -127,6 +128,8 @@ async function main() {
     const snap=await snapshot(cfg,state,now);
     const when=Math.max(start.from,now);
     const msgs=plan(state,snap,cfg,when,{});
+    const desk=await deskSnapshot(cfg,false);
+    msgs.push(...planDesk(cfg,state,start,when,desk,snap,{}));
     const nextPoll=await snapshot(cfg,state,when);
     if (!Object.keys(state.cases).every(id=>nextPoll.trades.some(t=>t.trade_id===id))) throw Error('재조회 거래 불일치');
     const candidates=snap.trades.map(t=>evaluate(t,snap.money.get(t.trade_id),snap.blocked.has(t.trade_id),snap.reviewed.has(t.trade_id),cfg.approved[t.trade_id],now,cfg.settlements)).filter(Boolean);
@@ -174,6 +177,24 @@ async function main() {
       throw e;
     }
     const events=plan(state,snap,cfg,now,log.sent());
+    state.liveDesk=[];
+    if (now<shift.to) {
+      // Failures in one source must not suppress independent return reminders.
+      let problem=false;
+      try {await capture(cfg,state,now);} catch {problem=true;console.error(local(now),'카톡 수집 상태 확인 필요');}
+      try {
+        const desk=await deskSnapshot(cfg);
+        events.push(...planDesk(cfg,state,shift,now,desk,snap,log.sent(),log.pending()));
+      } catch {problem=true;console.error(local(now),'후속업무 배정 조회 확인 필요');}
+      if(problem) {
+        state.deskFailedAt??=now;
+        if(now-state.deskFailedAt>=10*MIN) {
+          const id=shift.key+'|deskFailure';
+          if(!log.sent()[id])events.push({kind:'deskFailure',id,recipient:'owner',ids:[],
+            text:'⚠️ 카톡 수집 또는 근무 후속업무 연결을 10분 이상 확인할 수 없습니다. 카카오 채널과 후속업무 원본을 직접 대조해 주세요.'});
+        }
+      } else delete state.deskFailedAt;
+    }
     if (now<shift.to) await saveShiftOwners(cfg,state,snap,events);
     state.to=shift.to;
     state.lastPoll=now;

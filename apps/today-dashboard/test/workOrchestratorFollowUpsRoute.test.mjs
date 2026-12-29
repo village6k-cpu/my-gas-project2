@@ -66,6 +66,7 @@ function loadRoute({
         shouldHideLowValueActiveItem: () => false,
         summarize: (items) => ({ total: items.length, open: items.length, urgent: 0, high: 0, byType: [] }),
       };
+      if (specifier === "@/lib/server/serviceAccess") return { serviceAccess: async () => ({manager:true}) };
       throw new Error(`unexpected import: ${specifier}`);
     },
     fetch: fetchImpl,
