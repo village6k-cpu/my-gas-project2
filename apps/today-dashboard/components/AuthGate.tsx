@@ -30,7 +30,46 @@ function LoginWordmark() {
 // 고객용 공개 경로 — /my는 토큰으로 본인 예약만, /guides는 공개 사용법 영상만 조회.
 const PUBLIC_PATHS = ["/my", "/guides"];
 
-// 로그인 게이트: 세션 없으면 로그인 폼, 있으면 앱. (시드 모드면 통과)
+// 계정을 바꾸면 이전 계정의 권한 결과를 재사용하지 않는다.
+function MemberGate({ children }: { children: React.ReactNode }) {
+  const [status, setStatus] = useState<"loading" | "allowed" | "denied" | "error">("loading");
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const db = supabase;
+    if (!db) return;
+    let active = true;
+    async function checkMembership() {
+      try {
+        const { data, error } = await db!.rpc("dashboard_member");
+        if (active) setStatus(error ? "error" : data === true ? "allowed" : "denied");
+      } catch {
+        if (active) setStatus("error");
+      }
+    }
+    void checkMembership();
+    return () => { active = false; };
+  }, [attempt]);
+  if (status === "allowed") return <>{children}</>;
+  return (
+    <div className="flex min-h-dvh flex-col items-center justify-center gap-4 bg-paper px-5 text-center text-sm text-ink">
+      <LoginWordmark />
+      <p role="status">
+        {status === "loading" ? "직원 계정 확인 중…" :
+          status === "error" ? "계정을 확인할 수 없습니다. 연결 상태를 확인해 주세요." :
+          "대시보드 사용이 허용되지 않은 계정입니다."}
+      </p>
+      {status === "error" && (
+        <button type="button" className="p-2 font-bold text-brand-600"
+          onClick={() => { setStatus("loading"); setAttempt(n => n + 1); }}>다시 확인</button>
+      )}
+      {status !== "loading" && (
+        <button type="button" className="p-2 underline" onClick={() => void signOut()}>계정 변경</button>
+      )}
+    </div>
+  );
+}
+
+// 로그인 게이트: 공개 경로와 시드 모드를 제외하고 등록된 직원 계정만 허용한다.
 export function AuthGate({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const [session, setSession] = useState<Session | null>(null);
@@ -68,7 +107,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
       </div>
     );
   }
-  if (session) return <>{children}</>;
+  if (session) return <MemberGate key={session.user.id}>{children}</MemberGate>;
 
   async function login(e: React.FormEvent) {
     e.preventDefault();

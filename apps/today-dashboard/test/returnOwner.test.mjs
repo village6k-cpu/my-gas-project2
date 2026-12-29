@@ -36,6 +36,25 @@ test("다른 직원은 인계할 수 없고 대표는 인계할 수 있다",()=>
   assert.match(render("chief",true),/인수인계/);
   assert.match(render("one",false,null),/내가 담당/);
 });
+test("직원 화면은 확인 대기·미등록·장애 중 가려지고, 고객용 경로는 열려 있다",()=>{
+  function renderGate(path, state) {
+    const {AuthGate}=load("components/AuthGate.tsx",{
+      react:{...React,useState:initial=>[
+        initial===null?{user:{id:"fixture"}}:initial===true?false:initial==="loading"?state:initial,
+        ()=>{}
+      ]},
+      "next/navigation":{usePathname:()=>path},
+      "@/lib/supabase/client":{isSupabase:true,supabase:{}},
+    });
+    return renderToStaticMarkup(React.createElement(AuthGate,{},"업무화면"));
+  }
+  for (const state of ["loading","denied","error"]) assert.doesNotMatch(renderGate("/",state),/업무화면/);
+  assert.match(renderGate("/","denied"),/계정 변경/);
+  assert.match(renderGate("/","error"),/다시 확인/);
+  assert.match(renderGate("/","allowed"),/업무화면/);
+  for (const path of ["/my","/guides","/guides/example"]) assert.match(renderGate(path,"denied"),/업무화면/);
+  assert.doesNotMatch(renderGate("/my-staff","denied"),/업무화면/);
+});
 test("공용 기기에서 다른 계정으로 전환하면 캐시를 비우고 미전송 검수는 계정별로 구분한다",()=>{
   const storage=new Map([["count","pending"]]);let reloads=0;
   function tab(id){
