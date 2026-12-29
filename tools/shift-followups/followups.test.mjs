@@ -206,3 +206,45 @@ test('근무 도중 기한이 된 건은 기존 대상에게 신규 DM을 중복
   assert.deepEqual(second.ids,['261201-002']);
   assert.deepEqual(h.kinds(start+2*MIN),[]);
 });
+const paymentCutover=start-60*MIN;
+function afterCutover(t, config={}) {
+  const localCfg={...cfg,settlements:{after:paymentCutover,ownerTrades:{},...config}};
+  const snap=source(t);
+  const state=empty();
+  return {state,server:snap,run:(at)=>plan(state,snap,localCfg,at,{})};
+}
+test('기준 시각까지 정산만 남은 거래는 출근·재알림·대표 보고에서 제외',()=>{
+  for (const due of [paymentCutover-1,paymentCutover]) {
+    const t={...trade(),return_at:new Date(due).toISOString(),return_done:true,deposit_status:'부분입금',payment_warning:true};
+    const h=afterCutover(t);
+    h.server.money.set(t.trade_id,{balance:3500,status:'부분입금'});
+    for (const at of [start,start+30*MIN,end-30*MIN,end]) assert.deepEqual(h.run(at),[]);
+    assert.deepEqual(h.state.cases,{});
+  }
+});
+test('기존 미정산과 반납·파손이 겹치면 실물 확인만 배정하고 원장 잔액 변경으로 재개하지 않음',()=>{
+  const t={...trade(),deposit_status:'미입금',return_counts:{a:{damaged:1}}};
+  const h=afterCutover(t);
+  const [m]=h.run(start);
+  assert.match(m.text,/반출·반납 기록 대조/);
+  assert.match(m.text,/파손 1개/);
+  assert.doesNotMatch(m.text,/입금|미수|정산|수납|배상/);
+  const c=h.state.cases[t.trade_id];assert.equal(c.check,false);
+  h.server.money.set(t.trade_id,{balance:20000});
+  h.run(start+MIN);assert.equal(c.signature,h.state.cases[t.trade_id].signature);
+  t.return_done=true;t.return_counts={};
+  assert.deepEqual(h.run(start+2*MIN),[]);assert.deepEqual(h.state.cases,{});
+});
+test('기준 이후 처음 반납 기한이 지난 미정산은 배정하고 기존 거래 연장분은 제외',()=>{
+  const t={...trade(),return_done:true,deposit_status:'미입금',return_at:new Date(paymentCutover+1).toISOString()};
+  assert.match(afterCutover(t).run(start)[0].text,/정산 대조/);
+  assert.deepEqual(afterCutover(t,{ownerTrades:{[t.trade_id]:true}}).run(start),[]);
+});
+test('첫 검수자가 담당, 없으면 첫 배정자가 맡고 검수 이력이 확인되면 갱신',()=>{
+  const t=trade(),h=harness(t);h.poll(start);
+  assert.equal(h.state.cases[t.trade_id].owner,'jang');
+  h.snap.actors.set(t.trade_id,'lee');h.poll(start+MIN);
+  assert.equal(h.state.cases[t.trade_id].owner,'lee');
+  h.snap.actors.clear();h.poll(start+2*MIN);
+  assert.equal(h.state.cases[t.trade_id].owner,'lee');
+});

@@ -114,6 +114,8 @@ async function main() {
   const [mode,folder,...args]=process.argv.slice(2);
   if (!['preview','tick','status','close','reopen'].includes(mode)||!folder) throw Error('실행 인수 확인 필요');
   const cfg=JSON.parse(readFileSync(join(folder,'settings.json'),'utf8'));
+  if (!Number.isSafeInteger(cfg.settlements?.after) || !cfg.settlements.ownerTrades)
+    throw Error('정산 인계 기준 설정 확인 필요');
   const now=Date.now();
   const shift=shiftAt(now,cfg.roster,15*MIN);
   if (mode==='tick'&&!shift) return;
@@ -127,7 +129,7 @@ async function main() {
     const msgs=plan(state,snap,cfg,when,{});
     const nextPoll=await snapshot(cfg,state,when);
     if (!Object.keys(state.cases).every(id=>nextPoll.trades.some(t=>t.trade_id===id))) throw Error('재조회 거래 불일치');
-    const candidates=snap.trades.map(t=>evaluate(t,snap.money.get(t.trade_id),snap.blocked.has(t.trade_id),snap.reviewed.has(t.trade_id),cfg.approved[t.trade_id],now)).filter(Boolean);
+    const candidates=snap.trades.map(t=>evaluate(t,snap.money.get(t.trade_id),snap.blocked.has(t.trade_id),snap.reviewed.has(t.trade_id),cfg.approved[t.trade_id],now,cfg.settlements)).filter(Boolean);
     console.log(JSON.stringify({...report(state,snap,cfg,when,msgs),asOf:local(now),historical:candidates.filter(c=>c.due<cfg.cutoff).length,
       open:candidates.filter(c=>c.open).length,check:candidates.filter(c=>c.check).length,
       approved:candidates.filter(c=>c.amount).length,

@@ -49,7 +49,7 @@ function issues(row) {
   });
 }
 
-export function evaluate(row, account, blocked, reviewed, approved, now) {
+export function evaluate(row, account, blocked, reviewed, approved, now, settlements) {
   const due = Date.parse(row.return_at);
   if (!(due <= now) || row.contract_status === '취소' || !validId(row.trade_id)) return null;
   const returned = row.return_done || row.contract_status==='반납완료';
@@ -62,14 +62,16 @@ export function evaluate(row, account, blocked, reviewed, approved, now) {
     account.status !== row.deposit_status || !(Date.parse(account.observed_at) >= now - DAY);
   const unpaid = ['미입금','부분입금'].includes(row.deposit_status);
   // Missing/legacy fields and a positive projection are not proof of a debt.
-  const check = (positive || unpaid || row.payment_warning) &&
+  // The handover applies to money only. A later extension cannot transfer an existing debt.
+  const staffSettlement = !settlements || (due > settlements.after && !settlements.ownerTrades[row.trade_id]);
+  const check = staffSettlement && (positive || unpaid || row.payment_warning) &&
     !(account?.status==='입금완료' && balance===0 && !account.review_required && !account.needs_projection) &&
     row.deposit_status !== '환불';
   const amount = check && positive && !conflict && approved === balance && unpaid ? balance : null;
   if (!open && !flags.length && !check) return null;
   const labels = [];
   if (open) labels.push(row.setup_done || row.contract_status==='반출' ? '반납 미마감 · 실물 확인' : '반출·반납 기록 대조');
-  if (flags.length) labels.push(flags.join(' / ')+' · 회수·배상 확인');
+  if (flags.length) labels.push(flags.join(' / ')+(staffSettlement?' · 회수·배상 확인':' · 실물과 검수 기록 확인'));
   if (check) labels.push(amount ? '확인 미수 '+amount.toLocaleString('ko-KR')+'원 · 수납 재확인' : '정산 대조 · 미수 미확정');
   return {id:row.trade_id,due,open,check,flags,amount,labels,
     signature:JSON.stringify([due,open,flags,check,check?balance:null]),
@@ -94,16 +96,18 @@ export function staffText(type, rows, person, cfg, until, now) {
   const title = '🔴 *[필수 업무] '+titles[type]+'* · '+cfg.people[person].name+'님 · '+rows.length+'건';
   const deadline = '*'+local(until).slice(-5)+'까지* 우선 조치하고 그 결과를 남기십시오.';
   const correction=type==='invalid'?'반납 메모의 날짜·시각·사유를 확인하십시오. 다음 31일 이내의 실제 시각을 입력해야 합니다.':'';
+  const hasMoney=rows.some(r=>r.check);
   const normal=rows.filter(r=>!r.old);
   const old=rows.filter(r=>r.old);
   const example = nextShift(now+MIN,cfg.roster);
   return [title,deadline,...(correction?[correction]:[]),
     ...(normal.length ? ['*우선 조치*',...normal.map(c=>rowText(c,cfg,person))] : []),
     ...(old.length ? ['*과거 기록 · 내부 대조만 하십시오. 고객 연락 금지*',...old.map(c=>rowText(c,cfg,person))] : []),
-    ...(normal.length ? ['최근 건은 실물·연장·연락 이력을 먼저 확인하십시오. 실제 미회수만 재연락하고, 정산은 최종 견적과 입금 확인 전 독촉하지 마십시오.'] : []),
+    ...(normal.length ? ['최근 건은 실물·연장·연락 이력을 먼저 확인하십시오. 실제 미회수가 확인된 건만 재연락하십시오.'] : []),
+    ...(hasMoney ? ['정산 표시가 있는 건만 수납을 대조하십시오. 최종 견적과 입금 확인 전에는 독촉하지 마십시오.'] : []),
     '해결 시 원장을 갱신하십시오. 미해결이면 거래번호 → 반납 카드 → *반납 메모* 맨 아래에 다음 확인 시각과 결과를 한 줄 추가하십시오. (DM 답장은 미반영)',
-    '예시  `후속 '+stamp(example.from)+' 통화 부재, 재연락`  또는  `대표확인 배상 기준 결정 필요`',
-    '연락 후 실제 회수와 입금까지 추적하십시오. 퇴근 시 조치 기록이 없으면 대표에게 보고됩니다.'].join('\n');
+    '예시  `후속 '+stamp(example.from)+' 통화 부재, 재연락`  또는  `대표확인 파손 처리 판단 필요`',
+    '각 항목이 해결될 때까지 추적하십시오. 퇴근 시 조치 기록이 없으면 대표에게 보고됩니다.'].join('\n');
 }
 
 // Run only against a complete snapshot. Keep only the relevant command from the check-in note.
@@ -123,7 +127,7 @@ export function plan(state, snapshot, cfg, now, sent) {
   const openIds = new Set();
   for (const row of snapshot.trades) {
     const id=row.trade_id;
-    const c=evaluate(row,snapshot.money.get(id),snapshot.blocked.has(id),snapshot.reviewed.has(id),cfg.approved?.[id],now);
+    const c=evaluate(row,snapshot.money.get(id),snapshot.blocked.has(id),snapshot.reviewed.has(id),cfg.approved?.[id],now,cfg.settlements);
     if (!c) {delete state.cases[id]; continue;}
     openIds.add(id);
     const prev=state.cases[id];
