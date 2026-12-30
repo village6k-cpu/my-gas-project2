@@ -5,6 +5,7 @@ alter table village.trades add customer_name text,add return_done boolean defaul
  add return_done_at timestamptz,add payment_warning boolean default false,add amount numeric,
  add payment_method text,add created_at timestamptz,add checkout_at timestamptz,add deposit_status text;
 \ir ../../../supabase/migrations/20261230062741_service_bank_matching.sql
+\ir ../../../supabase/migrations/20261230063122_service_bank_queue.sql
 create function pg_temp.rent(tid text, person text, fee int) returns void language plpgsql as $$
 begin
  insert into village.trades(trade_id,customer_name,amount,checkout_at,return_at,created_at,contract_status,deposit_status)
