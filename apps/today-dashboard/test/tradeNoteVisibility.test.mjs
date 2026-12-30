@@ -106,6 +106,7 @@ test('completed and collapsed cards keep contract and payment access when the to
   assert(html.includes('data-testid="payment-controls"'));
 });
 const {PaymentControls}=component('PaymentControls.tsx',{
+  './BankCheck':{BankCheck:({tradeId,onsite})=>React.createElement('button',{'data-id':tradeId},onsite?'입금 문자':'입금 확인')},
   '@/lib/data/store':{}, '@/lib/data/writeback':{gasRead:async()=>({})}, '@/lib/domain/status':{won:v=>String(v)+'원'},
   './MyReservationLinkButton':{MyReservationLinkButton:Empty}, './icons':{ChevronRight:Empty,Doc:Empty,Refresh:Empty,Send:Empty},
 });
@@ -113,6 +114,13 @@ test('unknown payment total is labeled pending, never silently omitted or shown 
   const html=render(PaymentControls,{trade:{...trade,amount:undefined}});
   assert(html.includes('금액 미확정'));assert(!html.includes('0원'));
   assert(render(PaymentControls,{trade:{...trade,amount:0}}).includes('0원'));
+});
+test('접힌 카드에서 입금 문자를 현재 거래로 바로 열고, 완납 또는 반납한 건은 숨긴다',()=>{
+  const row=props=>render(PaymentControls,{trade:{...trade,...props}});
+  assert(row({depositStatus:'미입금'}).includes('data-id="'+trade.tradeId+'">입금 문자'));
+  assert(row({depositStatus:'부분입금'}).includes('입금 문자'));
+  assert(!row({depositStatus:'입금완료'}).includes('입금 문자'));
+  assert(!row({returnDone:true}).includes('입금 문자'));
 });
 
 for (const phase of ['checkout', 'checkin']) {
