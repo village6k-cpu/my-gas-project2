@@ -32,7 +32,7 @@ export async function allPaymentRows(table: string, db = paymentDb()): Promise<R
   }
   throw new Error("수납 조회 범위를 초과했습니다. 관리자 확인이 필요합니다.");
 }
-export async function refreshPaymentAccounts(tids?: string[], supplied?: Row[], db = paymentDb(), options: { allowMissing?: boolean } = {}) {
+export async function refreshPaymentAccounts(tids?: string[], supplied?: Row[], db = paymentDb(), options: { terminalLookup?: boolean } = {}) {
   let accounts = supplied;
   if (!accounts) {
     const result = await gasPost({ action: "paymentLedgerSnapshot", ...(tids ? { tids } : {}) }) as Row;
@@ -42,12 +42,14 @@ export async function refreshPaymentAccounts(tids?: string[], supplied?: Row[], 
   if (!Array.isArray(accounts)) throw new Error("청구액 목록 오류");
   if (tids) {
     const observed = new Set(accounts.map(a => String(a.trade_id)));
-    if (!options.allowMissing && tids.some(id => !observed.has(id))) throw new Error("장부에서 예약을 찾지 못했습니다. 수납 관리에서 확인해주세요.");
+    if (!options.terminalLookup && tids.some(id => !observed.has(id))) throw new Error("장부에서 예약을 찾지 못했습니다. 수납 관리에서 확인해주세요.");
     accounts = accounts.filter(a => tids.includes(String(a.trade_id)));
   }
   if (!accounts.length) return [];
   checked(await db.rpc("payment_refresh_accounts", { p_accounts: accounts }));
-  return accounts.map(a => String(a.trade_id));
+  // 조회 중 갱신 경합으로 잔액 뷰가 다른 스냅샷을 가리켜도 이번 시트의 완료 표시를 존중한다.
+  return accounts.filter(a => !options.terminalLookup || unmarkedOrUnpaid(a.deposit_status))
+    .map(a => String(a.trade_id));
 }
 export async function paymentBalances(tids?: string[], db = paymentDb()) {
   if (!tids) return allPaymentRows("payment_account_balances", db);
@@ -217,18 +219,31 @@ export async function recordFrontPayment(input: Row) {
     allocatedAmount: receipt.allocated_amount, unallocatedAmount: receipt.remaining_amount, syncWarnings };
 }
 
+function unmarkedOrUnpaid(status: unknown) {
+  return ["", "미입금"].includes(String(status ?? "").trim());
+}
+
 export async function getPayablePaymentBalances(tids: string[]) {
   const db = paymentDb();
-  // 전화번호 이력에는 현재 장부에 없는 과거 거래도 섞인다. 누락된 거래만 제외하고,
-  // 이번 정본에서 확인된 ID의 잔액만 읽는다. 쓰기 경로의 전체 거래 검증은 유지한다.
-  const currentIds = await refreshPaymentAccounts(tids, undefined, db, { allowMissing: true });
+  // 과거 누락 행은 제외하고, 이번 시트에서 미수납으로 확인된 예약만 대상으로 삼는다.
+  const currentIds = await refreshPaymentAccounts(tids, undefined, db, { terminalLookup: true });
   if (!currentIds.length) return [];
   const accounts = await paymentBalances(currentIds, db);
-  // 승인 저장 후 배분이 실패/대기한 예약은 다시 청구하지 않는다.
-  const unresolved = checked(await db.from("payment_receipt_balances").select("explicit_trade_id,remaining_amount,status")
-    .eq("status", "active").gt("remaining_amount", 0)) ?? [];
-  const blocked = new Set(unresolved.map(r => r.explicit_trade_id).filter(Boolean));
-  return accounts.filter(a => !blocked.has(a.trade_id) && !a.review_required && !["취소", "계약누락"].includes(a.contract_status) && Number.isSafeInteger(a.balance) && a.balance > 0);
+  // 현장 추가분이나 부분 수납 잔액은 직원 정산 대상이다. 단말에서는 최초 결제만 받는다.
+  const unpaid = accounts.filter(a =>
+    a.status === "미입금" && unmarkedOrUnpaid(a.deposit_status) && !a.review_required &&
+    !["취소", "계약누락"].includes(a.contract_status) &&
+    a.paid_amount === 0 && a.credit === 0 && Number.isSafeInteger(a.balance) &&
+    a.balance > 0 && a.balance === a.billed_amount
+  );
+  if (!unpaid.length) return [];
+  // 배분 대기 중이거나 이미 배분된 승인 모두 차단한다. 다른 예약의 승인은 조회하지 않는다.
+  const result = await db.from("payment_receipt_balances").select("explicit_trade_id", { count: "exact" })
+    .eq("status", "active").in("explicit_trade_id", unpaid.map(a => a.trade_id));
+  const approvals = checked(result);
+  if (!approvals || approvals.length !== result.count) throw new Error("예약 승인 이력을 확인하지 못했습니다.");
+  const blocked = new Set(approvals.map(r => r.explicit_trade_id));
+  return unpaid.filter(a => !blocked.has(a.trade_id));
 }
 export async function ingestPayment(input: Row, actor: string, options: { refresh?: boolean; project?: boolean; auto?: boolean } = {}, db = paymentDb()) {
   if (!["bank", "toss", "front"].includes(input.source) || !String(input.sourceId ?? "").trim()) throw new Error("수납 원본 ID가 필요합니다.");
