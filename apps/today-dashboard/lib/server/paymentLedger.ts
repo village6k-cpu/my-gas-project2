@@ -276,7 +276,7 @@ export async function getPaymentWorkspace(search = "", refresh = true) {
   const [accounts, receipts] = await Promise.all([paymentBalances(undefined, db), allPaymentRows("payment_receipt_balances", db)]);
   const needle = normalizedName(search);
   const trades = accounts.map(a => ({ tradeId: a.trade_id, customerName: a.customer_name || "", billedAmount: a.billed_amount,
-    paidAmount: a.paid_amount, openingPaid: a.opening_paid, reviewRequired: a.review_required,
+    paidAmount: a.paid_amount, supplyAdjustment: a.supply_adjustment ?? 0, openingPaid: a.opening_paid, reviewRequired: a.review_required,
     balance: a.balance, credit: a.credit, status: a.status, revision: a.revision }));
   const filtered = receipts.filter(r => !needle || normalizedName([r.payer_name, r.source_id, ...(r.allocations ?? []).map((a: Row) => a.trade_id)].join(" ")).includes(needle) || receiptCandidates(r, accounts).some(a => normalizedName(a.trade_id + a.customer_name).includes(needle)));
   return {

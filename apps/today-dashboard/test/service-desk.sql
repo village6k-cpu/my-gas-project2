@@ -137,4 +137,5 @@ begin
 end $$;
 \ir service-bank.sql
 \ir service-sms.sql
+\ir service-supply.sql
 rollback;

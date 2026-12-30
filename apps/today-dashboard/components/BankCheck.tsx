@@ -45,13 +45,13 @@ export function BankCheck({tradeId="",onSaved,onsite=false}:{tradeId?:string;onS
         <input className={input} aria-label="고객이 알려 준 입금자명" disabled={busy} value={sender} maxLength={64}
           placeholder="다른 이름으로 입금했다면 입금자명" onChange={e=>{reset();setSender(e.target.value);}}/>
         {!onsite&&<button type="button" className={button} disabled={busy||!valid} onClick={()=>void check()}>은행 원장 조회</button>}
-        {result&&<><p className="font-bold">{result.name} · {result.trade} · {result.paid?"완납 확인":"잔액 "+won(result.balance)}</p>
+        {result&&<><p className="font-bold">{result.name} · {result.trade} · {result.paid?"정산 완료":"잔액 "+won(result.balance)}</p>
           {!result.paid&&(!result.ready?<p>장부 반영 대기 또는 금액 불일치입니다. 고객에게 결제를 요청하지 마세요.</p>:
            !result.rows.length?<p>연결할 입금이 아직 없습니다. 입금 시각과 이름을 확인하고 다시 조회하세요. 조회되지 않아도 미수로 단정하지 마세요.</p>:
             result.rows.map(r=><label key={r.id} className="flex items-center gap-2 rounded-xl bg-paper p-3">
              <input type="radio" checked={r.id===pick?.id} disabled={busy} onChange={()=>{select(r);setNote("");}}/>
              <span>{r.sender} · <b>{won(r.amount)}</b><br/>{new Date(r.at).toLocaleString("ko-KR",{timeZone:"Asia/Seoul"})}
-             {!r.named&&" · 다른 입금자"}{r.amount<result.balance&&" · 부분입금"}</span></label>))}
+             {!r.named&&" · 다른 입금자"}{r.amount*11===result.balance*10?" · 공급가액 일치 · 증빙·후불·분할 확인":r.amount<result.balance&&" · 부분입금"}</span></label>))}
           {pick&&<><p>카톡 원문에서 거래번호, 입금자, 입금 시각과 금액을 모두 대조하세요. 합산·중복·불일치 건은 연결하지 마세요.</p>
           <textarea className={input} maxLength={300} disabled={busy} value={note} placeholder="확인한 근거를 8자 이상 적어 주세요"
             onChange={e=>setNote(e.target.value)}/>
