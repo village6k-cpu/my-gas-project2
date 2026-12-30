@@ -273,10 +273,20 @@ def classify(service, job, case, sales, index):
         if item and item.get('mgtKey')=='알림톡발송완료':
             buyer=load(service.log/(tid+'.json'))['buyer']
             ledger=item.get('buyer') or {}
+            # The recipient on a particular sale may differ from the master contact.
+            # Accept only an independently reviewed pair for this exact issued document.
+            contact=(case or {}).get('confirmedContact') or {}
+            original=contact.get('issuedEmail')
+            reviewed=bool(original and contact.get('ledgerEmail') and contact.get('key')==expected
+                    and contact.get('verifiedAt') and contact.get('tradeId')==tid
+                    and contact.get('corpNum')==buyer.get('corpNum')
+                    and simple(original)==simple(buyer['email'])
+                    and simple(contact['ledgerEmail'])==simple(ledger.get('email'))
+                    and ledger.get('corpName')==buyer.get('corpName'))
             require(item.get('tradeId')==tid and item.get('amount')==job['amount']
                     and item.get('proofType')=='세금계산서' and item.get('issueStatus')=='발행완료'
                     and item.get('status')=='issued' and ledger.get('corpNum')==buyer['corpNum']
-                    and simple(ledger.get('email'))==simple(buyer['email'])
+                    and (simple(ledger.get('email'))==simple(buyer['email']) or reviewed)
                     and [x.get('invoicerMgtKey') for x in index.get(tid,[])]==[expected],
                     "알림톡 발송 후 원장·팝빌 대조 필요")
         else:

@@ -77,6 +77,14 @@ class Evidence(unittest.TestCase):
             row=dict(invoicerMgtKey=key)
             index={self.tid:[row]}
             self.assertEqual(classify(svc,job,None,{},index),result)
+            alt=dict(job,item=dict(item,buyer=dict(self.buyer,email='office@example.org')))
+            contact=dict(key=key,verifiedAt='2026-12-23',tradeId=self.tid,corpNum=self.buyer['corpNum'],
+                         issuedEmail=self.buyer['email'],ledgerEmail='office@example.org')
+            self.assertEqual(classify(svc,alt,dict(confirmedContact=contact),{},index),result)
+            for change in [dict(key='other'),dict(tradeId='other'),dict(issuedEmail='new'),
+                           dict(ledgerEmail='new'),dict(corpNum='other'),dict(verifiedAt='')]:
+                with self.subTest(change=change), self.assertRaises(Hold):
+                    classify(svc,alt,dict(confirmedContact=dict(contact,**change)),{},index)
             for change in [dict(mgtKey='other'),dict(status='needs_info'),dict(proofType='현금영수증'),
                            dict(amount=1),dict(issueStatus='발행요청'),dict(tradeId='261222-002'),
                            dict(buyer=dict(self.buyer,corpNum='other')),dict(buyer=dict(self.buyer,email=''))]:
