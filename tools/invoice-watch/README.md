@@ -17,6 +17,12 @@
 
 ## 은행 알림 대조
 
+매시간 이 Mac의 Codex 작업에서 `~/village-tax/.venv/bin/python ~/my-gas-project2-worktrees/invoice-watch/tools/invoice-watch/recover_alerts.py --start 2026-07-10 --restore`를 실행한다. 이 시작일은 대조가 끝난 연속 구간의 첫날이다. 실행 계정에서 메시지 원본을 읽을 수 있어야 한다. `--restore`를 빼면 읽기 전용이다. 과거 복구는 비공개 백업 후 `--through YYYYMMDDHHMM --expect 건수`로 범위를 고정하고 같은 범위에서 0건을 재확인한다. 설치 경로, 설정, 비공개 파일은 다른 Mac에 복사하지 않는다.
+
+기존 수신 내역으로 발신처를 검증하고 은행 시각, 입출금 방향과 금액, 거래 후 잔액, 거래 상대를 비교한다. 15분 이내 수신분은 직송을 기다린다. 잔액 단절, 발신처 변경, 중복, 연결 누락, 동시 변경을 감지하면 저장을 중단한다. 세무 수신함과 SMS속보만 한 트랜잭션에서 추가하고 커밋 후 재조회한다. 출금취소는 양수로 기록하고 별도 표식을 남긴다. 세무 분류는 검토 상태로 두며 수납·배정·증빙·알림은 실행하지 않는다.
+
+`bank-alerts/sync-health.json`의 lastDirect는 보완분을 뺀 직송 시각이다. lastServer가 최신이어도 directBehind가 참이면 직송을 점검한다. 실패 시 권한, 문자 동기화와 수납 대조 결과를 확인한다. 계좌 식별값, 잔액, 원문은 로그에 남기지 않는다.
+
 오전 9시 점검에서 `~/village-tax/.venv/bin/python ~/my-gas-project2-worktrees/invoice-watch/tools/invoice-watch/bank_alerts.py --save`를 실행한다. 기본 범위는 최근 14일과 오늘이다. 미해결 대여일을 포함하려면 `--start YYYY-MM-DD --end YYYY-MM-DD`로 넓힌다. 설정된 우리은행 사업장 계좌만 읽는다. Mac 메시지의 본문과 서식 본문을 모두 읽고 세무 서버의 원문과 합쳐 대조한다. 비공개 운영 폴더의 `bank-alerts/시작일-종료일.json`은 구간별 대조 자료다. 파일 간에 날짜가 겹칠 수 있어 서로 합산하지 않는다.
 
 - 최근 수신 시각과 localOnly, serverOnly를 비교한다. 문자 전송 중단과 은행 수납 미반영을 따로 보고한다. 한쪽만 남아도 입금자와 금액을 거래별로 대조한다. 실행이 실패하거나 두 경로가 모두 비면 자료 미확인으로 남긴다.
