@@ -15,8 +15,11 @@ function load(file, mocks) {
   vm.runInNewContext(code, { module, exports: module.exports, require: id => mocks[id] ?? require(id) });
   return module.exports;
 }
-const { groupCards, DeskList } = load("components/ServiceDesk.tsx", {
-  "./ViewHeader": {}, "./FieldQuality": {}, "./BankCheck": {BankCheck:()=>null}, "./icons": { ChevronRight: () => null }, "@/lib/data/authFetch": {},
+const incident = load("components/IncidentView.tsx", {
+  "@/components/ViewHeader":{}, "@/components/icons":{}, "@/lib/data/authFetch":{},
+});
+const { groupCards, DeskList, deskRows } = load("components/ServiceDesk.tsx", {
+  "./IncidentView":incident, "./ViewHeader": {}, "./FieldQuality": {FieldQuality:()=>React.createElement("button",null,"고장 기록")}, "./BankCheck": {BankCheck:()=>null}, "./icons": { ChevronRight: () => null }, "@/lib/data/authFetch": {},
 });
 
 function job(id, props = {}) {
@@ -67,14 +70,75 @@ test("고객 업무가 두 번째 페이지에 있어도 첫 화면에 포함하
   };
   const {GET} = load("app/api/follow-ups/desk/route.ts", {
     "next/server":{NextResponse:Response},
+    "@/lib/server/inventoryAuditAuth":{isInventoryOwner:()=>false},
     "@/lib/server/authCache":{getAuthedUser:async()=>({id:"staffKey"})},
     "@/lib/server/inventoryAuditDb":{getInventoryAuditServiceClient:()=>({rpc})},
   });
   const read = () => GET({nextUrl:new URL("https://unit.test/?view=home&group=shift")});
   const data = await (await read()).json();
   assert.deepEqual(pages,[0,1]);
+  assert.equal(data.canReview,false);
   assert.equal(data.cards.length,19);
   assert.equal(groupCards(data.cards,true).main[0].steps[0].id,99);
   duplicate = true;
   assert.equal((await read()).status,409);
+});
+
+const now="2026-12-30T12:00:00+09:00";
+const tid="261230-001";
+const sample={case_key:tid,trade_id:tid,evidence_hash:"v1",occurred_at:now,
+  next_at:"2026-12-31T12:00:00+09:00",next_item:"렌즈",evidence:[{source:"반납 검수",item:"렌즈",body:"파손 1"}]};
+const inbox={view:"staff",now,canReview:true,cards:[...list,{room:"chat:123456",steps:[job(8,{tid}),job(9,{tid})]}],
+  repairs:[1,2].map(issue_id=>({trade_id:tid,stage:"교체 장비 준비",issue_id,due_date:"2026-12-31"}))};
+const cases=incident.indexIncidents({cases:[sample],reviews:[]});
+test("동일 거래의 검수·고장·고객 업무를 한 카드로 보여도 별도 처리 이력을 유지한다",()=>{
+  const {visible}=deskRows(inbox,"",cases);
+  assert.equal(visible[0].card.room,"chat:123456");
+  assert.equal(visible[0].alerts.length,1);
+  assert.equal(visible[0].alerts[0].repairs.length,2);
+  assert.equal(visible[0].card.steps.length,2);
+  const render=d=>renderToStaticMarkup(React.createElement(DeskList,{d,incidents:cases,search:"",open:()=>{}}));
+  const html=render(inbox);
+  assert.equal(html.match(/고장 기록/g).length,1);
+  assert.match(html.split("<\/article>")[0],/같은 품목 다음 반출.*렌즈 · 파손 1.*업무 8/);
+  assert.doesNotMatch(render({...inbox,canReview:false,manager:true}),/파손 1|같은 품목/);
+  assert.doesNotMatch(render({...inbox,view:"closed"}),/파손 1|고장 기록/);
+  assert.equal(deskRows({...inbox,cards:[]},"",cases).visible.length,1);
+});
+test("새 근거가 들어오면 다시 표시하고 사건만 해결해도 고장·고객 업무는 남는다",()=>{
+  for(const state of ["해결","제외"]) {
+    const reviews=[{case_key:tid,revision:1,state,evidence_hash:"v1"}];
+    const old=incident.indexIncidents({cases:[sample],reviews});
+    const updated=incident.indexIncidents({cases:[{...sample,evidence_hash:"v2"}],reviews});
+    const row=deskRows(inbox,"",old).visible[0];
+    assert.equal(row.alerts[0].incident,undefined);
+    assert.equal(row.alerts[0].repairs.length,2);
+    assert.equal(row.card.steps.length,2);
+    assert.equal(deskRows(inbox,"",updated).visible[0].alerts[0].incident.status,"새 근거 확인");
+  }
+});
+test("미연결 스레드와 과거 동명 품목은 접고 검색하거나 이력을 펼칠 때 각각 표시한다",()=>{
+  const d={...inbox,cards:[],repairs:[]};
+  const items=incident.indexIncidents({cases:[
+    ...["a","b"].map(k=>({...sample,case_key:"slack:"+k,trade_id:null,next_at:null})),
+    {...sample,occurred_at:"2026-01-02"},
+  ],reviews:[]});
+  assert.equal(deskRows(d,"",items).unlinked.length,2);
+  assert.equal(deskRows(d,"",items).older.length,1);
+  assert.equal(deskRows(d,"",items).visible.length,0);
+  assert.equal(deskRows(d,"렌즈",items).visible.length,3);
+  assert.equal(deskRows(d,"마이크",items).visible.length,0);
+  assert.equal(deskRows(d,"",items,1).unlinked.length,0);
+});
+test("사건 조회·처리 권한이 없으면 원본 DB에 접근하지 않는다",async()=>{
+  const api=load("app/api/incidents/route.ts",{
+    "next/server":{NextResponse:Response},
+    "@/lib/server/inventoryAuditAuth":{requireInventoryOwner:async()=>null},
+    "@/lib/server/inventoryAuditDb":{getInventoryAuditServiceClient:()=>assert.fail("권한 없음")},
+  });
+  const req={nextUrl:new URL("https://unit.test/api/incidents")};
+  assert.equal((await api.GET(req)).status,403);
+  assert.equal((await api.POST(req)).status,403);
+  req.nextUrl.searchParams.set("access","only");
+  assert.deepEqual(await (await api.GET(req)).json(),{canReview:false});
 });

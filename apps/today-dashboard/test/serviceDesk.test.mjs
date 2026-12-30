@@ -8,6 +8,7 @@ function route(name,{user=staff,manager=false,onDuty=true,available=true,reply={
   const record=[];
   const modules={
     'next/server':{NextResponse:{json:(body,{status})=>({body,status})}},
+    '@/lib/server/inventoryAuditAuth':{isInventoryOwner:()=>false},
     '@/lib/server/authCache':{getAuthedUser:async()=>user},
     '@/lib/server/serviceAccess':{serviceAccess:async()=>({onDuty,manager}),invoiceAvailable:async()=>available},
     '@/lib/server/inventoryAuditDb':{getInventoryAuditServiceClient:()=>({rpc:async(...args)=>{record.push(args);return reply;}})},

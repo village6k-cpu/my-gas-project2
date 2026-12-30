@@ -27,10 +27,8 @@ const ScheduleView = dynamic(() => import("@/components/ScheduleView").then((mod
 
 const FollowUpView = dynamic(() => import("@/components/FollowUpView").then((mod) => mod.FollowUpView), {
   ssr: false,
-  loading: () => <PaneLoading label="후속조치" />,
+  loading: () => <PaneLoading label="후속업무" />,
 });
-
-const IncidentView = dynamic(() => import("@/components/IncidentView").then(mod => mod.IncidentView), {ssr:false,loading:()=> <PaneLoading label="사건·주의" />});
 
 const OperationsView = dynamic(() => import("@/components/OperationsView").then((mod) => mod.OperationsView), {
   ssr: false,
@@ -59,7 +57,7 @@ const DojangView = dynamic(() => import("@/components/DojangView").then((mod) =>
 
 // keep-mounted pane 래퍼 — React.memo로 active가 안 바뀐 숨김 pane의 재조정(reconcile)을 건너뛴다.
 // 언마운트는 하지 않는다: 뷰 내부 상태 보존·전환 즉시성이 keep-mount의 의도.
-// passActive면 뷰에 active prop을 내려 숨김 상태에서 폴링을 멈추게 한다(후속조치·운영판).
+// passActive면 뷰에 active prop을 내려 숨김 상태에서 폴링을 멈추게 한다(후속업무·운영판).
 const Pane = memo(function Pane({
   active,
   view: View,
@@ -124,7 +122,6 @@ export function AppShell({ initial = "today" }: { initial?: NavKey }) {
         {!isLg && pane("today", TodayView)}
         {pane("schedule", ScheduleView)}
         {pane("follow", FollowUpView, true)}
-        {pane("incidents", IncidentView, true)}
         {pane("operations", OperationsView, true)}
         {pane("payments", PaymentsView, true)}
         {pane("confirm", ConfirmView)}

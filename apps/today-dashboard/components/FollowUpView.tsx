@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { authFetch } from "@/lib/data/authFetch";
+import { IncidentView } from "./IncidentView";
 import { ServiceDesk } from "./ServiceDesk";
 import { ViewHeader } from "@/components/ViewHeader";
 import { Refresh } from "@/components/icons";
@@ -135,12 +136,13 @@ export function FollowUpView({ active: paneActive = true }: { active?: boolean }
   const [sectionKey,setKey]=useState<string|null>(null);
   useEffect(()=>{if(paneActive)setKey(new URLSearchParams(window.location.search).get("section")||"desk");},[paneActive]);
   if(sectionKey===null) return null;
+  if(sectionKey==="history" || sectionKey==="repeats") return <IncidentView active={paneActive} repeatsOnly={sectionKey==="repeats"} />;
   if(sectionKey==="invoices") return <div className="safe-top min-h-screen bg-paper pb-24">
     <ViewHeader title="계산서 요청"><a href="/follow-ups" className="font-bold text-brand-700">← 근무 후속업무</a></ViewHeader>
     <InvoiceRequestsView active={paneActive} refreshVersion={0} onCount={updateInvoiceCount} />
   </div>;
   return ["owner","original","automation"].includes(sectionKey)
-    ? <SourceView active={paneActive}/> : <ServiceDesk active={paneActive}/>;
+    ? <SourceView active={paneActive}/> : <ServiceDesk active={paneActive} initial={sectionKey==="decision" ? "decision" : "staff"}/>;
 }
 
 function SourceView({active:paneActive}:{active:boolean}) {
@@ -212,7 +214,7 @@ function SourceView({active:paneActive}:{active:boolean}) {
     } catch {
       if (requestId !== requestIdRef.current) return;
       setUnavailable(true);
-      setNotice("후속조치 정보를 불러오지 못했습니다. 마지막으로 확인한 내용을 표시합니다.");
+      setNotice("후속업무 정보를 불러오지 못했습니다. 마지막으로 확인한 내용을 표시합니다.");
     } finally {
       if (requestId === requestIdRef.current) setLoading(false);
     }
@@ -317,7 +319,7 @@ function SourceView({active:paneActive}:{active:boolean}) {
   return (
     <div className="flex min-h-screen flex-col bg-paper">
       <header className="safe-top sticky top-0 z-40 border-b border-line/70 bg-paper/95 backdrop-blur-md">
-        <ViewHeader title="후속조치">
+        <ViewHeader title="후속업무">
           <a href="/follow-ups" className="text-sm font-bold text-brand-700">← 근무 후속업무</a>
           <button type="button" onClick={() => (section === "automation" || section === "owner") ? setAuditRefreshVersion((value) => value + 1) : section === "invoices" ? setInvoiceRefreshVersion(value => value + 1) : load(status, after)} aria-label="새로고침" className={`tap flex h-9 w-9 items-center justify-center rounded-full bg-white text-ink-soft ring-1 ring-line/70 ${loading ? "animate-spin" : ""}`}>
             <Refresh className="h-4 w-4" />
@@ -393,7 +395,7 @@ function SourceView({active:paneActive}:{active:boolean}) {
           <div className="rounded-xl2 bg-white py-20 text-center text-[14px] font-bold text-ink-mute ring-1 ring-line/70">문의별 업무를 정리하고 있습니다…</div>
         ) : (
           <div className="rounded-xl2 border border-dashed border-line bg-white py-20 text-center">
-            <div className="text-[15px] font-extrabold text-ink-soft">{model?.emptyLabel || "후속조치 정보를 불러오지 못했습니다"}</div>
+            <div className="text-[15px] font-extrabold text-ink-soft">{model?.emptyLabel || "후속업무 정보를 불러오지 못했습니다"}</div>
             <div className="mt-1.5 text-[13px] text-ink-mute">{model ? "처리할 문의가 생기면 여기에 표시됩니다." : "잠시 후 새로고침해 주세요."}</div>
           </div>
         )}
