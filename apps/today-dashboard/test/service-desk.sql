@@ -138,4 +138,5 @@ end $$;
 \ir service-bank.sql
 \ir service-sms.sql
 \ir service-supply.sql
+\ir service-vat.sql
 rollback;

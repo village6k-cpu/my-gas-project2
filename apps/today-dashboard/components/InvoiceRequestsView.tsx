@@ -12,7 +12,7 @@ type Invoice = { tradeId: string; customerName: string; phone: string; checkoutA
   depositStatus: string; purposeType: string; issueStatus: string; issueNote: string; mgtKey: string; fingerprint: string };
 type RequestRow = { id: string; version: number; title: string; summary: string; requestedAt: string; priority: string;
   customerLabel: string; tradeIds: string[]; workState: string; item: Invoice | null; complexReason: string | null;
-  blockers: string[]; status: 'ready' | 'needs_info' | 'issued'; canIssue: boolean; conversationUrl: string | null };
+  vatPending?: number | null; vatPaid?: number; blockers: string[]; status: 'ready' | 'needs_info' | 'issued'; canIssue: boolean; conversationUrl: string | null };
 type Company = { id: string; name: string };
 type Candidate = { trade_id: string; customer_name: string; checkout_at: string; amount: number | null };
 type Payload = { ok: true; rows: RequestRow[]; buyers: Company[]; observedAt: string };
@@ -160,8 +160,8 @@ function InvoiceCard({ row, buyers, disabled, onUpdate, onBusy }: { row: Request
       <div className="mt-3 rounded-xl bg-paper p-3">
         <div className="flex items-center justify-between gap-2"><strong className="text-xl tabular-nums text-ink">{money(item.amount)}</strong><span className="rounded-md bg-white px-2 py-1 text-xs font-bold text-ink-soft">{item.purposeType} · VAT 포함</span></div>
         <p className="mt-1 text-[12px] text-ink-mute">공급가 {money(item.supplyCost)} + 부가세 {money(item.tax)}</p>
-        <p className="mt-2 text-[12px] text-ink-mute">{item.paymentMethod || '결제수단 미입력'} · {item.depositStatus || '미입금'}</p>
-        {item.depositStatus!=='입금완료' && row.status!=='issued' && <BankCheck key={item.tradeId} tradeId={item.tradeId} onSaved={()=>window.dispatchEvent(new Event('bank-matched'))}/>}
+        <p className="mt-2 text-[12px] text-ink-mute">{item.paymentMethod || '결제수단 미입력'} · {row.vatPending ? '공급가액 입금 · 부가세 '+money(row.vatPending)+' 확인 필요' : row.vatPaid ? '부가세 '+money(row.vatPaid)+' 포함 전액 입금' : item.depositStatus || '미입금'}</p>
+        {(item.depositStatus!=='입금완료' || !!row.vatPending) && row.status!=='issued' && <BankCheck key={item.tradeId} tradeId={item.tradeId} onSaved={()=>window.dispatchEvent(new Event('bank-matched'))}/>}
       </div>
       <dl className="mt-3 grid grid-cols-[64px_minmax(0,1fr)] gap-x-2 gap-y-1.5 text-[13px]">
         <dt className="text-ink-faint">발행처</dt><dd className="font-bold text-ink">{item.buyer.corpName || '선택 필요'}</dd>
@@ -196,7 +196,7 @@ function InvoiceCard({ row, buyers, disabled, onUpdate, onBusy }: { row: Request
     <div className="mt-4 flex flex-wrap gap-2">
       {row.status === 'issued' && !['resolved', 'dismissed'].includes(row.workState) && <a href="/follow-ups" className="tap flex-1 rounded-xl bg-checkin-bg px-3 py-3 text-sm font-bold text-checkin-fg">후속업무에서 기발행·전달 확인 기록</a>}
       {row.status !== 'issued' && <button type="button" disabled={busy || disabled || editing || !row.canIssue} onClick={() => void issue()} className="tap flex-1 rounded-xl bg-brand-600 px-3 py-3 text-sm font-extrabold text-white disabled:bg-line/70 disabled:text-ink-faint">
-        {busy ? '처리 중…' : row.complexReason ? '합산·정정 확인 필요' : editing ? '수정한 정보를 먼저 적용해주세요' : row.canIssue ? '세금계산서 발행' : '발행 정보 확인 필요'}</button>}
+        {busy ? '처리 중…' : row.complexReason ? '합산·정정 확인 필요' : editing ? '수정한 정보를 먼저 적용해주세요' : row.vatPending ? '부가세 입금 확인 필요' : row.canIssue ? '세금계산서 발행' : '발행 정보 확인 필요'}</button>}
       {row.status !== 'issued' && !['resolved', 'dismissed'].includes(row.workState) && <button type="button" disabled={busy || disabled} onClick={() => { if (!editing) editVersion.current = row.version; setEditing(v => !v); }} className="tap rounded-xl border border-line px-3 py-3 text-sm font-bold text-ink-soft">{editing ? '접기' : item ? '정보 수정' : '거래 연결'}</button>}
       {row.conversationUrl && <a href={row.conversationUrl} target="_blank" rel="noreferrer" className="tap rounded-xl border border-line px-3 py-3 text-sm font-bold text-ink-soft">고객 대화</a>}
     </div>

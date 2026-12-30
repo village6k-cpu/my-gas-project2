@@ -23,6 +23,28 @@ async function workspace(tids: string[], options: Row = {}): Promise<Row> {
   if (tids.some(id => !result.items.some((item: Row) => item.tradeId === id))) throw new Error('계산서 원본 조회 결과가 누락되었습니다');
   return result;
 }
+// Never trust the sheet's 입금완료 label alone for a supply-only settlement.
+async function vatStatuses(db: ReturnType<typeof invoiceDb>, ids: string[]) {
+  const byTrade = new Map<string, Row>();
+  const unique = [...new Set(ids)];
+  for (let offset = 0; offset < unique.length; offset += 200) {
+    const statuses = checked(await db.schema('village').rpc('service_vat_status', {
+      p_trades: unique.slice(offset, offset + 200),
+    }));
+    if (!Array.isArray(statuses)) throw new InvoiceRequestError('부가세 입금 정보를 다시 확인해주세요', 503);
+    for (const entry of statuses) byTrade.set(entry.trade_id, entry);
+  }
+  return byTrade;
+}
+function withVat(row: Row, statuses: Map<string, Row>) {
+  const vat = statuses.get(row.item?.tradeId);
+  if (!vat || row.status === 'issued') return row;
+  if (vat.stage === 'confirmed' || vat.stage === 'manual') return { ...row, vatPaid: vat.tax };
+  const pending = vat.stage === 'pending';
+  return { ...row, vatPending: pending ? vat.tax : null, canIssue: false, status: 'needs_info',
+    blockers: [pending ? '부가세 입금 확인 후 발행하세요. 중복 입금을 요청하지 마세요.' :
+      '수납 내역 반영 대기 중입니다. 장부를 새로 확인해 주세요.', ...row.blockers] };
+}
 export async function listInvoiceRequests(countOnly = false, manager = false) {
   const db = invoiceDb();
   if (countOnly && manager) {
@@ -58,7 +80,8 @@ export async function listInvoiceRequests(countOnly = false, manager = false) {
     const snapshot = await workspace([...new Set(batch.map(t => t.tradeId))] as string[], { targets: batch });
     items.push(...snapshot.items); buyers = snapshot.buyers; observedAt = snapshot.observedAt;
   }
-  const rows = work.map(w => invoiceRequestRow(w, items.find(i => i.workspaceKey === w.id) || null))
+  const statuses = await vatStatuses(db, targets.map(t => t.tradeId));
+  const rows = work.map(w => withVat(invoiceRequestRow(w, items.find(i => i.workspaceKey === w.id) || null), statuses))
     .sort((a, b) => (a.priority === 'p0' ? -1 : b.priority === 'p0' ? 1 : 0) || a.requestedAt.localeCompare(b.requestedAt));
   return { ok: true, rows, summary: invoiceRequestSummary(rows), buyers, observedAt };
 }
@@ -86,18 +109,24 @@ export async function processInvoiceRequest(body: Row, actor: string) {
   const options = { ...(body.buyerId ? { buyerId: body.buyerId } : {}), ...(body.buyer ? { buyer: body.buyer } : {}) };
   if (body.action === 'prepare') {
     const snapshot = await workspace([body.tradeId], options);
+    const statuses = await vatStatuses(db, [body.tradeId]);
     const draft = { tradeId: body.tradeId, buyer: snapshot.items[0].buyer, fingerprint: snapshot.items[0].fingerprint };
     const evidence = { ...(work.resolution_evidence || {}), invoiceDraft: draft };
-    if (body.dryRun === true) return { ok: true, dryRun: true, row: invoiceRequestRow(work, snapshot.items[0]), buyers: snapshot.buyers };
+    if (body.dryRun === true) return { ok: true, dryRun: true, row: withVat(invoiceRequestRow(work, snapshot.items[0]), statuses), buyers: snapshot.buyers };
     const saved = checked(await db.from('work_items_v2').update({ resolution_evidence: evidence, version: work.version + 1, updated_at: new Date().toISOString() })
       .eq('id', work.id).eq('version', work.version).select(FIELDS).maybeSingle()) as Row | null;
     if (!saved) throw new InvoiceRequestError('다른 곳에서 변경된 요청입니다. 새로고침해주세요', 409);
-    return { ok: true, row: invoiceRequestRow(saved, snapshot.items[0]), buyers: snapshot.buyers };
+    return { ok: true, row: withVat(invoiceRequestRow(saved, snapshot.items[0]), statuses), buyers: snapshot.buyers };
   }
   if (!/^[a-f0-9]{64}$/.test(body.fingerprint || '')) throw new InvoiceRequestError('발행 정보를 다시 확인해주세요');
   const request = { action: 'issueTaxInvoiceWorkspace', tradeId: body.tradeId, fingerprint: body.fingerprint, buyer: body.buyer };
   const preview = await gasPost({ ...request, dryRun: true }) as Row;
   if (preview?.success !== true || !preview.item || !preview.alreadyIssued && preview.item.canIssue !== true) throw new InvoiceRequestError(preview?.error || '발행 정보를 다시 확인해주세요', 409);
+  if (!preview.alreadyIssued) {
+    const status = (await vatStatuses(db, [body.tradeId])).get(body.tradeId);
+    if (status && !['confirmed','manual'].includes(status.stage))
+      throw new InvoiceRequestError('부가세 입금 확인 후 발행하세요. 원장을 새로 확인해 주세요.', 409);
+  }
   if (body.dryRun === true) return { ok: true, dryRun: true, row: invoiceRequestRow(work, preview.item) };
   await currentWork(body, db); // 원본 조회 중 다른 직원이 종료·수정한 요청은 발행하지 않는다.
   if(!preview.alreadyIssued) {

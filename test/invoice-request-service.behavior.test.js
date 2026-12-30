@@ -18,6 +18,10 @@ async function harness(options = {}) {
     assert.equal(schema, 'village');
     return {
       rpc: async (name, args) => {
+        if(name==='service_vat_status') {
+          assert(args.p_trades.length<=200);
+          return {data:options.vat ? [{trade_id:item.tradeId,stage:options.vat,tax:3990}] : [],error:null};
+        }
         assert.equal(name, 'service_claim_invoice');
         calls.claims.push(clone(args));return {data: !options.denied,error:null};
       },
@@ -50,6 +54,20 @@ async function harness(options = {}) {
   } });
   return { api: module.exports, calls };
 }
+test('supply-only invoice stays blocked until the supplement is verified, even after saving a buyer',async()=>{
+  const h=await harness({vat:'pending',listWork:[work]});
+  const view=await h.api.listInvoiceRequests(false,false);
+  assert.equal(view.rows[0].vatPending,3990);assert.equal(view.rows[0].canIssue,false);
+  const prepared=await h.api.processInvoiceRequest({...body,action:'prepare'},'heybilli:actor');
+  assert.equal(prepared.row.canIssue,false);
+  await assert.rejects(()=>h.api.processInvoiceRequest(body,'heybilli:actor'),/부가세 입금/);
+  assert.equal(h.calls.claims.length,0);assert.ok(!h.calls.gas.some(x=>x.dryRun===false));
+  const paid=await harness({vat:'confirmed',listWork:[work]});
+  const row=(await paid.api.listInvoiceRequests(false,false)).rows[0];
+  assert.equal(row.vatPaid,3990);assert.equal(row.canIssue,true);
+  assert.equal((await paid.api.processInvoiceRequest(body,'heybilli:actor')).issued,true);
+  assert.equal(paid.calls.claims.length,1);
+});
 test('real issuance verifies dry-run first and completes only after persisted provider evidence', async () => {
   const h = await harness(); const result = await h.api.processInvoiceRequest(body, 'heybilli:actor');
   assert.deepEqual(h.calls.claims,[{p_source:work.id,p_version:1,p_trade:item.tradeId,p_actor:'actor',p_path:'staff'}]);

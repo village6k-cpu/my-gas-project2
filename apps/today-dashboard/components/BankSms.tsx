@@ -22,6 +22,8 @@ type Snapshot = {
   paidAmount?: number;
   supplyAdjustment?: number;
   supplyPending?: boolean;
+  vatRequested?: boolean;
+  vatReceived?: boolean;
   rows: Alert[];
 };
 type State = { snapshot?: Snapshot; error?: string };
@@ -98,6 +100,12 @@ export function BankSms({trade, sender}: {trade: string; sender: string}) {
 
 export function SmsEvidence({data}: {data: Snapshot}) {
   const row = data.rows[0];
+  if (data.vatReceived && data.balance === 0 && data.paidAmount) {
+    return <p role="status" className="rounded-xl bg-paper p-3 font-bold">{data.name} · 부가세 포함 {won(data.paidAmount)} 입금 확인</p>;
+  }
+  if (data.vatRequested && data.supplyAdjustment) {
+    return <p role="status" className="rounded-xl bg-paper p-3">{data.name} · 공급가액 입금 완료. 계산서 요청이 있어 부가세 {won(data.supplyAdjustment)}을 원장에서 확인하세요. 중복 입금을 요청하지 마세요.</p>;
+  }
   if (data.supplyAdjustment && data.balance === 0 && data.paidAmount) {
     return <section role="status" className="rounded-xl bg-paper p-3">
       <b>{data.name} · 공급가액 정산 완료</b>
