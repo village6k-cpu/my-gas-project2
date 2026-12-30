@@ -142,14 +142,12 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 
   try {
     // 4) 거래 조회
-    // ⚠️ 미결제 판정의 NULL 의미론 주의 — PostgREST .neq("deposit_status","입금완료") 단독은
-    //    deposit_status=NULL 행을 제외해버림(SQL상 NULL<>'입금완료'=UNKNOWN).
-    //    실데이터 다수가 deposit_status NULL(미기록)이고 이건 "미결제"로 봐야 함.
-    //    → 전화번호 경로는 or(neq,is.null) 조합으로 서버 필터, 거래ID 경로는 아래 JS 필터가 처리.
+    // 수납 기록이 없는 예약만 무인 결제 가능. NULL은 미기록으로 취급한다.
     const baseSelect = sb
       .from("trades")
       .select("trade_id, customer_name, customer_phone, amount, checkout_at, deposit_status, contract_status")
-      .order("checkout_at", { ascending: false });
+      .order("checkout_at", { ascending: false, nullsFirst: false })
+      .order("trade_id", { ascending: false });
 
     type Row = {
       trade_id: string;
@@ -179,12 +177,9 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       const needle = normalizePhoneLast8(rawPhone);
       if (!needle) return lookupJson({ matches: [] });
       const tail = needle.slice(-4);
-      let phoneQuery = baseSelect.ilike("customer_phone", `%${tail}%`);
-      if (!paymentLedgerEnabled()) phoneQuery = phoneQuery
-        // 미결제(입금완료 아님 — NULL 포함) 필터를 서버로 옮겨 limit이 미결제 건에만 적용되게 한다.
-        // ⚠️ .neq 단독은 deposit_status=NULL 행을 제외하므로(or is.null 필수) 금지.
-        .or("deposit_status.neq.입금완료,deposit_status.is.null");
-      const { data, error } = await phoneQuery
+      const { data, error } = await baseSelect
+        .ilike("customer_phone", `%${tail}%`)
+        .or('deposit_status.is.null,deposit_status.eq."",deposit_status.eq.미입금')
         .neq("contract_status", "취소") // contract_status는 not null (schema.sql)
         .limit(LOOKUP_LIMIT);
       if (error) throw error;
@@ -193,10 +188,10 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       );
     }
 
-    // 미결제(입금완료 아님 — NULL 포함) + 미취소
+    // 전화번호 조회와 승인 직전 거래ID 재조회에 동일한 차단 조건을 적용한다.
     const candidates = rows.filter(
-      (t) => (paymentLedgerEnabled() || !["입금완료", "결제완료"].includes(String(t.deposit_status ?? "").trim())) &&
-        String(t.contract_status ?? "").trim() !== "취소"
+      (t) => ["", "미입금"].includes(String(t.deposit_status ?? "").trim()) &&
+        !["취소", "계약누락"].includes(String(t.contract_status ?? "").trim())
     );
     if (candidates.length === 0) return lookupJson({ matches: [] });
 
@@ -209,29 +204,32 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     const trades: Row[] = [];
     if (paymentLedgerEnabled()) {
       const balances = await getPayablePaymentBalances(candidates.map(t => t.trade_id));
-      for (const current of balances) {
-        const candidate = candidates.find(t => t.trade_id === current.trade_id);
-        if (candidate) trades.push({ ...candidate, amount: current.balance, deposit_status: current.status,
+      const byId = new Map(balances.map(a => [a.trade_id, a]));
+      // 잔액 뷰의 반환 순서는 보장되지 않는다. 반출일 내림차순으로 조회한 예약 순서를 유지한다.
+      for (const candidate of candidates) {
+        const current = byId.get(candidate.trade_id);
+        if (!current) continue;
+        trades.push({ ...candidate, amount: current.balance, deposit_status: current.status,
           billedAmount: current.billed_amount, paidAmount: current.paid_amount });
       }
     } else {
-    const state = await gasPost({ action: "terminalPaymentState", tids: candidates.map(t => t.trade_id) }) as
-      { success?: boolean; items?: Record<string, PaymentState>; error?: string } | null;
-    if (!state || state.success !== true || state.error || !state.items) {
-      throw new Error("현재 장부의 결제 상태를 확인하지 못했습니다. 다시 조회해주세요.");
-    }
-    for (const candidate of candidates) {
-      const current = state.items[candidate.trade_id];
-      if (!current || typeof current.found !== "boolean" || typeof current.canPay !== "boolean") {
-        throw new Error("예약의 현재 결제 상태가 누락되었습니다. 다시 조회해주세요.");
+      const state = await gasPost({ action: "terminalPaymentState", tids: candidates.map(t => t.trade_id) }) as
+        { success?: boolean; items?: Record<string, PaymentState>; error?: string } | null;
+      if (!state || state.success !== true || state.error || !state.items) {
+        throw new Error("현재 장부의 결제 상태를 확인하지 못했습니다. 다시 조회해주세요.");
       }
-      if (!current.found || !current.canPay) continue;
-      if (!Number.isSafeInteger(current.amount) || Number(current.amount) <= 0 ||
-          !["", "미입금"].includes(current.depositStatus)) {
-        throw new Error("예약의 현재 청구 금액 또는 입금 상태를 확인하지 못했습니다.");
+      for (const candidate of candidates) {
+        const current = state.items[candidate.trade_id];
+        if (!current || typeof current.found !== "boolean" || typeof current.canPay !== "boolean") {
+          throw new Error("예약의 현재 결제 상태가 누락되었습니다. 다시 조회해주세요.");
+        }
+        if (!current.found || !current.canPay) continue;
+        if (!Number.isSafeInteger(current.amount) || Number(current.amount) <= 0 ||
+            !["", "미입금"].includes(current.depositStatus)) {
+          throw new Error("예약의 현재 청구 금액 또는 입금 상태를 확인하지 못했습니다.");
+        }
+        trades.push({ ...candidate, amount: current.amount, deposit_status: current.depositStatus });
       }
-      trades.push({ ...candidate, amount: current.amount, deposit_status: current.depositStatus });
-    }
     }
 
     if (trades.length === 0) {

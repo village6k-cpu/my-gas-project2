@@ -10,7 +10,7 @@ const ts = localRequire('typescript');
 const source = fs.readFileSync(path.join(appRoot, 'lib/server/paymentLedger.ts'), 'utf8');
 const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
 const copy = value => JSON.parse(JSON.stringify(value));
-const account = (changes = {}) => ({ trade_id: '261020-001', customer_name: '김수납', payer_name: '김수납', billed_amount: 100000, paid_amount: 0, opening_paid: 0, balance: 100000, credit: 0, review_required: false, contract_status: '예약', checkout_at: '2026-10-20T09:00:00+09:00', revision: 1, needs_projection: false, baseline_at: '2026-10-19T00:00:00Z', ...changes });
+const account = (changes = {}) => ({ status: '미입금', deposit_status: '', trade_id: '261020-001', customer_name: '김수납', payer_name: '김수납', billed_amount: 100000, paid_amount: 0, opening_paid: 0, balance: 100000, credit: 0, review_required: false, contract_status: '예약', checkout_at: '2026-10-20T09:00:00+09:00', revision: 1, needs_projection: false, baseline_at: '2026-10-19T00:00:00Z', ...changes });
 const receipt = (changes = {}) => ({ id: 'receipt-1', source: 'bank', source_id: 'bank-1', amount: 100000, allocated_amount: 0, remaining_amount: 100000, occurred_at: '2026-10-20T00:00:00Z', payer_name: '김수납', status: 'active', revision: 1, review_reason: null, allocations: [], ...changes });
 function harness(options = {}) {
   const events = [];
@@ -39,7 +39,7 @@ function harness(options = {}) {
       else throw Error('Unexpected table: ' + table);
       rows = rows.filter(row => filters.every(f => f.method === 'eq' ? row[f.key] === f.value : f.method === 'in' ? f.value.includes(row[f.key]) : row[f.key] > f.value));
       if (range) rows = rows.slice(range[0], range[1] + 1);
-      return Promise.resolve({ data: copy(single ? rows[0] || null : rows), error: null }).then(resolve, reject);
+      return Promise.resolve({ count: options.receiptCount ?? rows.length, data: copy(single ? rows[0] || null : rows), error: null }).then(resolve, reject);
     };
     return chain;
   }
@@ -222,7 +222,7 @@ test('missing requested GAS account snapshot rejects strict refresh and never ex
   assert.equal(h.calls.queries.some(call => call.table === 'payment_account_balances'), false, 'stale account must not be used after authoritative source omits the reservation');
 });
 test('phone lookup isolates a missing historical ledger row and still returns the currently verified balance', async () => {
-  const current = account({ trade_id: 'CURRENT', balance: 26400 });
+  const current = account({ trade_id: 'CURRENT', billed_amount: 26400, balance: 26400 });
   const h = harness({ accounts: [account({ trade_id: 'HISTORICAL', balance: 99000 }), current], snapshotAccounts: [current] });
   const payable = await h.api.getPayablePaymentBalances(['HISTORICAL', 'CURRENT']);
   assert.deepEqual(copy(payable).map(a => [a.trade_id, a.balance]), [['CURRENT', 26400]]);
@@ -234,4 +234,28 @@ test('a failed authoritative phone snapshot still blocks all payment candidates'
   const h = harness({ gasError: 'upstream unavailable' });
   await assert.rejects(h.api.getPayablePaymentBalances(['261020-001']), /upstream unavailable/);
   assert.equal(h.calls.queries.length, 0);
+});
+
+test('self-service requires zero receipts and unpaid status across snapshot and ledger', async () => {
+  for (const changes of [
+    {paid_amount:10000, balance:90000, status:'부분입금'}, {paid_amount:10000},
+    {deposit_status:'입금완료'}, {deposit_status:'결제완료'}, {deposit_status:'일부입금'},
+    {status:'입금완료'}, {review_required:true}, {balance:80000}, {credit:500},
+  ]) {
+    const h = harness({accounts:[account(changes)]});
+    assert.deepEqual(copy(await h.api.getPayablePaymentBalances(['261020-001'])), [], JSON.stringify(changes));
+  }
+  const stale = harness({accounts:[account()], snapshotAccounts:[account({deposit_status:'입금완료'})]});
+  assert.deepEqual(copy(await stale.api.getPayablePaymentBalances(['261020-001'])), []);
+});
+test('explicit approval blocks a second charge even after allocation, cancelled approval alone does not', async () => {
+  for (const status of ['active','cancelled']) {
+    const h = harness({receipts:[receipt({status, source:'front',explicit_trade_id:'261020-001',remaining_amount:0})]});
+    assert.equal((await h.api.getPayablePaymentBalances(['261020-001'])).length, status==='active'?0:1);
+  }
+});
+
+test('do not offer another payment if the active approval result is truncated', async () => {
+  const h = harness({ receiptCount: 2 });
+  await assert.rejects(h.api.getPayablePaymentBalances(['261020-001']), /승인 이력/);
 });
