@@ -37,7 +37,7 @@ export function mobile(raw) {
   return value;
 }
 
-export async function processNotice(job, {db, provider, domain, mapper, code, now}) {
+export async function processNotice(job, {db, provider, domain, mapper, code, paymentCode=null, now}) {
   const {trade_id:trade,revision,state} = job;
   if (!/^\d{6}-\d{3}$/.test(trade) || !Number.isSafeInteger(revision)) throw Error('queue');
   async function update(next, reason = null, fields = {}) {
@@ -54,12 +54,12 @@ export async function processNotice(job, {db, provider, domain, mapper, code, no
   const seen = await db('rpc/return_notice_snapshot',{p_id:trade});
   const row = seen?.trade;
   const phone = mobile(row?.customer_phone);
-  const payload = {trade, phone, code:job.code, request:job.request_num};
+  const payload = {trade, phone, code:job.code, request:job.request_num, balance:job.notice_balance??null};
   if (check) {
     // From the moment a request is claimed, even a crash may only lead to a receipt lookup.
     let answer;
     try { answer=await provider({...payload, op:'status', receipt:job.receipt}); } catch {}
-    if (answer?.result==='delivered') return update('delivered',null,{delivered_at:stamp(now)});
+    if (answer?.result==='delivered') return update('delivered',payload.balance ? '결제 안내 포함' : null,{delivered_at:stamp(now)});
     if (answer?.result==='failed') return update('failed','팝빌 전송 실패');
     if (answer?.result==='unknown') return update('unknown','수신 정보 대조 필요');
     const late=now-Date.parse(job.attempted_at)>15*minute;
@@ -73,11 +73,16 @@ export async function processNotice(job, {db, provider, domain, mapper, code, no
   const t=mapper.tradeFromRow(row,mapper.dedupeOnsiteItems(seen.items.map(mapper.itemFromRow)));
   const reason=domain.returnNoticeBlock(t,seen.incident);
   if (reason) return update('held',reason);
-  const request=await db('rpc/claim_return_notice',{p_id:trade,p_revision:revision,p_code:code,p_seen:seen});
-  if (!request) return update('held','최신 반납 기록 재확인');
-  if (request!=='VR1-'+trade) throw Error('claim');
+  const choice=await db('rpc/claim_return_notice_variant',{
+    p_id:trade,p_revision:revision,p_code:code,p_seen:seen,p_payment_code:paymentCode
+  });
+  if (!choice) return update('held','최신 반납 기록 재확인');
+  const {request,balance,code:selected}=choice;
+  if (request!=='VR1-'+trade || (balance===null ? selected!==code :
+      !Number.isSafeInteger(balance)||balance<=0||!paymentCode||selected!==paymentCode||selected===code))
+    throw Error('claim');
   // No transport retry: a timeout or lost response can mean the provider accepted the message.
-  const result=await provider({...payload,op:'send',request});
+  const result=await provider({...payload,op:'send',request,balance,code:selected});
   if (!result?.receipt) return 'sending';
   const rows=await db('return_notices?trade_id=eq.'+trade+'&request_num=eq.'+request+'&state=eq.sending',
     {state:'accepted',receipt:result.receipt},'PATCH');
@@ -96,26 +101,27 @@ async function main() {
   let last;
   try { last=JSON.parse(readFileSync(statusPath,'utf8')); } catch {}
   const pending=due.some(j=>['queued','held'].includes(j.state));
-  let checked=last?.checked||0, code=last?.code||null, errors=0;
+  let checked=last?.checked||0, code=last?.code||null, paymentCode=last?.paymentCode||null, errors=0;
   if (mode==='preview' || pending || !checked || now-checked>=10*minute) {
-    code=null;
+    code=null; paymentCode=null;
     try {
       const status=popbill({op:'approved'});
       code=status.code;
+      paymentCode=status.paymentCode||null;
       if (code && mode==='tick') await db('rpc/return_notice_ready',{p_code:code});
       checked=now;
-    } catch { errors++;code=null;checked=0; }
+    } catch { errors++;code=null;paymentCode=null;checked=0; }
   }
   const states={};
   if (mode==='tick') {
     for (const job of due) {
       try {
-        const state=await processNotice(job,{db,provider:popbill,domain,mapper,code,now:Date.now()});
+        const state=await processNotice(job,{db,provider:popbill,domain,mapper,code,paymentCode,now:Date.now()});
         states[state]=(states[state]||0)+1;
       } catch { errors++; }
     }
   }
-  const report={at:stamp(now),mode,checked,code,waitingForApproval:!code && !errors,due:due.length,states,errors};
+  const report={at:stamp(now),mode,checked,code,paymentCode,waitingForApproval:!code && !errors,due:due.length,states,errors};
   if (mode==='tick') {
     writeFileSync(statusPath+'.tmp',JSON.stringify(report),{mode:0o600});
     renameSync(statusPath+'.tmp',statusPath);

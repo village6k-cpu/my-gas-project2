@@ -63,4 +63,76 @@ begin
   assert (village.return_owner_cards(array[tid])->'notices'->tid->>'state')='sending';
   assert (select count(*) from village.return_ownership where trade_id=tid)=3;
 end $$;
+-- Verify the combined message makes exactly one durable claim and never posts a payment.
+alter table village.trades add column payment_warning boolean default false, add column contract_regen_pending boolean default false,
+ add column contract_url text default 'https://example.invalid/contract', add column amount bigint default 10000,
+ add column deposit_status text default '미입금', add column note_checkout text, add column note_checkin text, add column created_at timestamptz default now();
+alter table village.schedule_items add column memo_checkout text, add column memo_checkin text;
+create table village.payment_accounts(trade_id text primary key,billed_amount bigint,balance bigint,paid_amount bigint,
+  credit bigint,status text, deposit_status text,contract_status text,customer_name text,payer_name text,
+  revision int,projected_revision int,review_required boolean,needs_projection boolean,projection_error text,observed_at timestamptz);
+create view village.payment_account_balances as select * from village.payment_accounts;
+create table village.payment_receipt_balances(id uuid,explicit_trade_id text,status text,remaining_amount bigint,
+  payer_name text,occurred_at timestamptz,review_reason text,source text);
+create table village.payment_allocations(trade_id text,receipt_id uuid);
+create table village.service_tasks(trade_id text,kind text,title text,detail text,reason text,lane text,phase text);
+create table village.rental_preferences(customer_key bytea,request_note text);
+create table village.service_legacy_settlements(trade_id text);
+create function village.rental_mobile(raw text) returns text language sql as $$select raw$$;
+\ir ../../supabase/migrations/20261230034433_return_payment_variant.sql
+grant usage on schema village to service_role;
+insert into village.trades(trade_id,customer_name,customer_phone,contract_status,checkout_at,return_at)
+ select '261230-00'||n,'고객 '||n,'0102222111'||n,'반출',now()-interval '1 day',now() from generate_series(5,8)n;
+insert into village.payment_accounts
+ select trade_id,10000,10000,0,0,'미입금','미입금','반출',customer_name,customer_name,2,2,false,false,null,now()
+ from village.trades where trade_id>='261230-005';
+do $$
+declare tid text='261230-005'; ch text='026120000001'; pay text='026120000002'; decision jsonb;
+begin
+  assert not has_function_privilege('authenticated','village.claim_return_notice_variant(text,bigint,text,jsonb,text)','EXECUTE');
+  for i in 5..8 loop
+    perform village.apply_staff_return_completion('261230-00'||i,'return',true,clock_timestamp(),'반납완료',1,auth.uid());
+  end loop;
+  update village.return_notices set next_at=now()-interval '1 minute';
+  assert village.return_notice_balance(tid)=10000;
+  update village.trades set note_checkin='월말 합산' where trade_id=tid;
+  assert village.return_notice_balance(tid) is null;
+  update village.trades set note_checkin=null where trade_id=tid;
+  update village.payment_accounts set review_required=true where trade_id=tid;
+  assert village.return_notice_balance(tid) is null;
+  update village.payment_accounts set review_required=false, observed_at=now()-interval '2 hours' where trade_id=tid;
+  assert village.return_notice_balance(tid) is null;
+  update village.payment_accounts set observed_at=now(),status='입금완료',balance=0,paid_amount=10000 where trade_id=tid;
+  assert village.return_notice_balance(tid) is null;
+  update village.payment_accounts set status='부분입금',deposit_status='부분입금',balance=3500,paid_amount=6500 where trade_id=tid;
+  assert village.return_notice_balance(tid) is null;
+  update village.trades set deposit_status='부분입금' where trade_id=tid;
+  assert village.return_notice_balance(tid)=3500;
+  insert into village.payment_receipt_balances(status,source,occurred_at,remaining_amount) values('active','front',now(),3500);
+  assert village.return_notice_balance(tid) is null;
+  update village.payment_receipt_balances set remaining_amount=900, source='bank', payer_name='고객5';
+  assert village.return_notice_balance(tid) is null;
+  delete from village.payment_receipt_balances;
+  insert into village.service_legacy_settlements values(tid);
+  assert village.return_notice_balance(tid) is null;
+  delete from village.service_legacy_settlements;
+  insert into village.service_tasks(trade_id,kind,phase) values(tid,'payment_check','ready');
+  assert village.return_notice_balance(tid) is null;
+  delete from village.service_tasks;
+  decision:=village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),pay);
+  assert decision->>'code'=pay and decision->>'balance'='3500';
+  assert (select notice_balance=3500 and code=pay from village.return_notices where trade_id=tid);
+  assert village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),pay) is null;
+  tid:='261230-006';
+  decision:=village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),null);
+  assert decision->>'code'=ch and decision->>'balance' is null;
+  tid:='261230-007';
+  update village.payment_accounts set needs_projection=true where trade_id=tid;
+  decision:=village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),pay);
+  assert decision->>'code'=ch and decision->>'balance' is null;
+  tid:='261230-008';
+  update village.trades set amount=12000 where trade_id=tid;
+  decision:=village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),pay);
+  assert decision->>'code'=ch and decision->>'balance' is null;
+end $$;
 rollback;

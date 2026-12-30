@@ -21,11 +21,14 @@ function setup() {
   const env={now,domain,mapper,code,
     async db(path,body,method) {
       if (path==='rpc/return_notice_snapshot') return seen;
-      if (path==='rpc/claim_return_notice') {
+      if (path==='rpc/claim_return_notice_variant') {
         assert.deepEqual(body.p_seen,seen);
         if(job.request_num) return null;
         Object.assign(job,{state:'sending',attempted_at:stamp(0),request_num:'VR1-'+trade});
-        return job.request_num;
+        const balance=body.p_payment_code ? env.confirmedBalance??null : null;
+        job.notice_balance=balance;
+        if(balance!==null) job.code=body.p_payment_code;
+        return {request:job.request_num,code:job.code,balance};
       }
       assert.equal(method,'PATCH');assert.match(path,/^return_notices\?/);
       Object.assign(job,body);
@@ -67,4 +70,34 @@ test('응답 유실 시 같은 요청번호로 조회만 하고 재전송하지 
   assert.deepEqual(f.calls.map(x=>x.op),['send','status']);
   f.env.now+=25*3600000;
   assert.equal(await f.run(),'unknown');
+});
+
+test('잔액이 확인되면 반납·결제 안내 단 한 건을 보내고 선택한 양식과 금액으로만 대조한다',async()=>{
+  for(const balance of [10000,3500,null]) {
+    const f=setup();
+    f.env.paymentCode='026120000002';
+    f.env.confirmedBalance=balance;
+    assert.equal(await f.run(),'accepted');
+    assert.equal(await f.run(),'delivered');
+    assert.deepEqual(f.calls.map(x=>x.op),['send','status']);
+    assert.equal(f.job.reason,balance?'결제 안내 포함':null);
+    for(const op of f.calls) {
+      assert.equal(op.balance,balance);
+      assert.equal(op.code,balance?f.env.paymentCode:code);
+    }
+  }
+});
+test('결제 양식 심사 중에는 반납만, 잘못된 잔액에는 결제 요청 금지',async()=>{
+  const f=setup();
+  f.env.confirmedBalance=10000;
+  await f.run();
+  assert.equal(f.calls[0].code,code);
+  assert.equal(f.calls[0].balance,null);
+  for(const amount of [0,-1,0.1,'2000']) {
+    const broken=setup();
+    broken.env.paymentCode='026120000002';
+    broken.env.confirmedBalance=amount;
+    await assert.rejects(broken.run(),/claim/);
+    assert.equal(broken.calls.length,0);
+  }
 });

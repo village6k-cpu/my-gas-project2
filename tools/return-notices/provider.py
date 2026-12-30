@@ -26,23 +26,54 @@ def service():
     return api, re.sub(r"\D", "", cfg["POPBILL_CORP_NUM"])
 
 
-def matches(t):
+def payment_template():
+    # Private, pinned Popbill submission. No account number or end-customer data in git.
+    path = Path.home() / "Library/Application Support/Village/return-notices/payment-template.json"
+    try:
+        data = json.loads(path.read_text())
+        text = data["body"]
+        if (re.fullmatch(r"[0-9]{12}", data["code"]) and text.count("#{거래번호}") == 1
+                and text.count("#{잔액}") == 1
+                and "#{" not in text.replace("#{거래번호}", "").replace("#{잔액}", "")
+                and "장비의 반납이 완료" in text and "결제" in text):
+            return data
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def matches(t, expected=TEMPLATE):
     return (t.plusFriendID == CHANNEL and str(t.state) == "3"
             and re.fullmatch(r"[0-9]{12}", t.templateCode)
-            and t.template.replace("\r\n", "\n").strip() == TEMPLATE
+            and t.template.replace("\r\n", "\n").strip() == expected
             and not getattr(t, "btns", None) and not getattr(t, "emphasizeTitle", None)
             and not getattr(t, "emphasizeSubtitle", None))
 
 
 def invoke(api, corp, req):
     if req["op"] == "approved":
-        candidates = [t.templateCode for t in api.listATSTemplate(corp) if matches(t)]
-        return {"code": candidates[0] if len(candidates) == 1 else None}
+        templates = api.listATSTemplate(corp)
+        candidates = [t.templateCode for t in templates if matches(t)]
+        pin = payment_template()
+        payment = [t.templateCode for t in templates if pin and t.templateCode == pin["code"]
+                   and matches(t, pin["body"])]
+        return {"code": candidates[0] if len(candidates) == 1 else None,
+                "paymentCode": payment[0] if len(payment) == 1 else None}
     trade = req["trade"]
     if not re.fullmatch(r"[0-9]{6}-[0-9]{3}", trade) or req["request"] != "VR1-" + trade:
         raise ValueError("binding")
     code = req["code"]
-    body = TEMPLATE.replace("#{거래번호}", trade)
+    balance = req.get("balance")
+    pin = payment_template()
+    if balance is None:
+        if pin and pin["code"] == code:
+            raise ValueError("missing balance")
+        template = TEMPLATE
+    else:
+        if not pin or pin["code"] != code or type(balance) is not int or not 0 < balance <= 9007199254740991:
+            raise ValueError("payment binding")
+        template = pin["body"].replace("#{잔액}", format(balance, ","))
+    body = template.replace("#{거래번호}", trade)
     if req["op"] == "send":
         if not re.fullmatch(r"010[0-9]{8}", req["phone"]):
             raise ValueError("phone")

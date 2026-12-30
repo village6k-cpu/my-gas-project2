@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace as Obj
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from provider import CHANNEL, TEMPLATE, invoke
 
 
@@ -33,6 +33,36 @@ class AdapterTest(unittest.TestCase):
         self.assertIn(self.req["trade"], args[3])
         self.assertEqual(args[4:7], (None, None, None))
         self.assertEqual(kw["RequestNum"], self.req["request"])
+
+    @patch("provider.payment_template")
+    def test_combined_receipt(self, local):
+        code = "026120000456"
+        body = TEMPLATE + "\n결제 안내 #{잔액}원"
+        local.return_value = {"code": code, "body": body}
+        pay = Obj(templateCode=code, template=body, plusFriendID=CHANNEL, state="2")
+        self.api.listATSTemplate.return_value = [self.tpl, pay]
+        self.assertIsNone(self.op("approved")["paymentCode"])
+        pay.state = "3"
+        self.assertEqual(self.op("approved")["paymentCode"], code)
+        pay.template += "다른 계좌"
+        self.assertIsNone(self.op("approved")["paymentCode"])
+        for value in [None, 0, -1, 0.01, True, "3200"]:
+            with self.assertRaises(ValueError):
+                self.op("send", code=code, balance=value)
+        with self.assertRaises(ValueError):
+            self.op("send", balance=3200)
+        self.api.sendATS.assert_not_called()
+        pay.template = body
+        self.op("send", code=code, balance=3200)
+        self.api.sendATS.assert_called_once()
+        sent = self.api.sendATS.call_args.args
+        self.assertEqual(sent[1], code)
+        self.assertIn("3,200원", sent[3])
+        self.assertNotIn("#{", sent[3])
+        msg = Obj(state=3, result=100, receiveNum=self.req["phone"], content=sent[3])
+        self.api.getMessagesRN.return_value = Obj(msgs=[msg], templateCode=code)
+        self.assertEqual(self.op("status", code=code, balance=3200)["result"], "delivered")
+        self.assertEqual(self.op("status", code=code, balance=4200)["result"], "unknown")
 
     def test_verified_receipt(self):
         msg = Obj(state=2, result=100, receiveNum=self.req["phone"], content=TEMPLATE.replace("#{거래번호}", self.req["trade"]))
