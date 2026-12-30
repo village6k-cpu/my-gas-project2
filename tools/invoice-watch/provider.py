@@ -261,7 +261,27 @@ class Service:
 def mgt_key(tid):
     return 'VIL-AUTO-'+tid.replace('-','')
 
-def classify(service, job, case, sales, index):
+def direct_amount(h, tid, jobs, index):
+    if 'tradeAmounts' not in h:
+        return h['total']
+    # One approval can cover several separately monitored ledger rows.
+    # Recheck the whole group before treating even one of its rows as matched.
+    parts=h['tradeAmounts']
+    reason="홈택스 합산 거래·총액·발행처 재확인"
+    require(isinstance(parts,dict) and tid in parts and len(parts)>1 and
+            all(re.fullmatch(r'\d{6}-\d{3}',t) and type(n) is int and n>0 for t,n in parts.items())
+            and sum(parts.values())==h['total'],reason)
+    for t,n in parts.items():
+        siblings=[j for j in jobs if j.get('ids')==[t]]
+        require(len(siblings)==1 and not index.get(t),reason)
+        row=siblings[0].get('item') or {}
+        require(row.get('tradeId')==t and row.get('amount')==n==siblings[0].get('amount')
+                and row.get('proofType')=='세금계산서' and row.get('issueStatus')=='발행완료'
+                and row.get('mgtKey') in EMPTY
+                and (row.get('buyer') or {}).get('corpNum') in (*EMPTY,h['buyer']),reason)
+    return parts[tid]
+
+def classify(service, job, case, sales, index, jobs=()):
     ids=job["ids"]
     tid=ids[0] if len(ids)==1 and re.fullmatch(r"\d{6}-\d{3}",ids[0]) else None
     item=job.get('item')
@@ -302,16 +322,19 @@ def classify(service, job, case, sales, index):
         if 'directHometax' in case:
             h=case['directHometax']
             approval=h.get('approval','')
+            portion=direct_amount(h,tid,jobs,index)
             require(tid and h.get('tradeId')==tid and not index.get(tid)
                     and h.get('seller')==service.seller and valid_number(h.get('buyer',''))
-                    and h.get('total')==job.get('amount') and h['total']>0
+                    and portion==job.get('amount') and portion>0
                     and h.get('verifiedAt') and re.fullmatch(r'\d{8}-\d{8}-\d{8}',approval)
                     and approval[:8]==h.get('writeDate'), "홈택스 직접 발급 증빙 변경 확인")
-            require(item and item.get('tradeId')==tid and item.get('amount')==h['total']
+            require(item and item.get('tradeId')==tid and item.get('amount')==portion
                     and (item.get('buyer') or {}).get('corpNum') in (*EMPTY,h['buyer']),
                     "홈택스 직접 발급 거래·금액·사업자 확인")
             proof=dict(source='hometax',key='hometax:'+approval,date=h['writeDate'],
-                       amount=h['total'],verifiedAt=h['verifiedAt'],state='verified')
+                       amount=portion,verifiedAt=h['verifiedAt'],state='verified')
+            if 'tradeAmounts' in h:
+                proof.update(invoiceTotal=h['total'],tradeAmounts=h['tradeAmounts'])
             return dict(proofs=[proof],external=True,resolve=False)
         if case.get("exclude"):
             return dict(exclude=case['exclude'])
@@ -411,7 +434,7 @@ def main():
     result={}
     for job in jobs:
         try:
-            result[job['key']]=classify(service,job,cases.get(job['key']),sales,index)
+            result[job['key']]=classify(service,job,cases.get(job['key']),sales,index,jobs)
         except Hold as ex:
             result[job['key']]=dict(reason=str(ex))
         except Exception as ex:

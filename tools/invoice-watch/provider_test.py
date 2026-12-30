@@ -173,6 +173,28 @@ class ExternalSale(unittest.TestCase):
                 classify(service,job,case,{}, {tid:[{'stateCode':304}]})
             service.issue.assert_not_called()
 
+    def test_direct_group_is_one_approval_with_verified_portions(self):
+        with TemporaryDirectory() as folder:
+            service=Mock(log=Path(folder),seller="seller")
+            parts={'261001-001':11000,'261002-002':22000}
+            jobs=[dict(ids=[t],room=t,title=t,signals=[],first='x',amount=n,
+                       item=dict(tradeId=t,amount=n,buyer={},proofType='세금계산서',issueStatus='발행완료'))
+                  for t,n in parts.items()]
+            sale=dict(approval='20261230-10261230-12345678',seller='seller',buyer='1234567891',
+                      writeDate='20261230',total=33000,tradeAmounts=parts,verifiedAt='2026-12-30')
+            def match(job,group,index=None,**overrides):
+                case=dict(job,directHometax=dict(sale,tradeId=job['ids'][0],**overrides))
+                return classify(service,job,case,{},index or {},group)['proofs'][0]
+            receipts=[match(job,jobs) for job in jobs]
+            self.assertEqual(len({p['key'] for p in receipts}),1)
+            self.assertEqual(sum(p['amount'] for p in receipts),sale['total'])
+            for altered in [jobs[:1],jobs+jobs[1:],[jobs[0],dict(jobs[1],amount=1)],
+                            [jobs[0],dict(jobs[1],item=dict(jobs[1]['item'],mgtKey='other'))]]:
+                with self.assertRaises(Hold):match(jobs[0],altered)
+            with self.assertRaises(Hold):match(jobs[0],jobs,total=11000)
+            with self.assertRaises(Hold):match(jobs[0],jobs,{'261002-002':[{'stateCode':304}]})
+            service.issue.assert_not_called()
+
     def test_snapshot_needs_cancelled_original_and_no_newer_sale(self):
         with TemporaryDirectory() as folder:
             service=Mock(log=Path(folder),seller="seller")

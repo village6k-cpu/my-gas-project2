@@ -108,6 +108,24 @@ test('삭제된 업무와 바뀐 원장은 이전 대조 결과로 숨기지 않
   assert.equal(missing.pending[0].verified,false);
   assert.match(missing.pending[0].reason,/조회 누락/);
 });
+test('잘못 연결된 기존 업무는 실제 거래 전체가 같은 홈택스 합산 승인으로 확인돼야 분리한다',async()=>{
+  const {bindReceipts}=await import('./run.mjs');
+  const {digest}=await import('./capture.mjs');
+  const r={...row,reason:'거래 확인',waiting:false};
+  const covered=['260101-001','260101-002'];
+  const check={identity:digest([room,at,row.title,row.signals,row.ids]),covered,
+    evidence:digest([row.amount,r.reason,false]),note:'기존 연결 오류'};
+  const doc={source:'hometax',state:'verified',key:'hometax:group',invoiceTotal:33000,
+    tradeAmounts:{[covered[0]]:11000,[covered[1]]:22000}};
+  const rows=covered.map(t=>({key:'ledger:'+t,external:true,amount:doc.tradeAmounts[t],
+    proofs:[{...doc,amount:doc.tradeAmounts[t]}]}));
+  const run=(verified,input=r)=>bindReceipts({pending:[input],verified,excluded:[]},[work],{a:check},{});
+  assert.equal(run(rows).excluded.length,1);
+  assert.equal(run(rows,{...r,signals:['s','new']}).pending.length,1);
+  for(const partial of [rows.slice(0,1),[rows[0],{...rows[1],amount:33000}],
+    [rows[0],{...rows[1],proofs:[{...rows[1].proofs[0],key:'other'}]}]])
+    assert.equal(run(partial).pending.length,1);
+});
 test('홈택스 거래와 동일한 방의 확인한 안내만 분리하고 재요청은 유지한다', async()=>{
   const {bindReceipts}=await import('./run.mjs');
   const {digest}=await import('./capture.mjs');

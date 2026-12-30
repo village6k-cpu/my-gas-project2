@@ -15,6 +15,8 @@
 
 설치된 LaunchAgent의 ProgramArguments에서 실행 파일과 원래 인수를 읽는다. 테스트는 마지막 `--publish`를 제외한 동일 인수로 실행한다. 결과는 preview에 저장한다. 운영 폴더에 공급자 사업자번호가 일치하는 policy.json이 있고 issue가 true이며 `--publish`가 명시돼야 실발행할 수 있다. 정책을 임의로 재작성하거나 설정값을 출력하지 않는다. 정책에서 issue를 false로 바꾸면 팝빌 조회와 감시만 계속된다. 실행 중인 발행기를 강제 종료하지 않는다.
 
+홈택스 한 장에 여러 거래가 있으면 같은 승인번호와 전체 합계로 기록하고, 각 거래의 `directHometax.tradeAmounts`에 동일한 거래번호별 금액표를 넣는다. 감시 대상 전체에서 각 거래가 하나씩 조회되고 증빙 유형, 발급 상태, 금액 합계, 거래처와 팝빌 중복 검사를 통과해야 한다. 발급 장수는 승인번호 기준으로 세고 거래별 확인 금액은 해당 거래분만 더한다.
+
 ## 은행 알림 대조
 
 매시간 이 Mac의 Codex 작업에서 `~/village-tax/.venv/bin/python ~/my-gas-project2-worktrees/invoice-watch/tools/invoice-watch/recover_alerts.py --start 2026-07-10 --restore`를 실행한다. 이 시작일은 대조가 끝난 연속 구간의 첫날이다. 실행 계정에서 메시지 원본을 읽을 수 있어야 한다. `--restore`를 빼면 읽기 전용이다. 과거 복구는 비공개 백업 후 `--through YYYYMMDDHHMM --expect 건수`로 범위를 고정하고 같은 범위에서 0건을 재확인한다. 설치 경로, 설정, 비공개 파일은 다른 Mac에 복사하지 않는다.

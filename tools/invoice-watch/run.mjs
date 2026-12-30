@@ -72,6 +72,18 @@ export function bindReceipts(report,rows,checks,results) {
     if(check.covered?.length && check.covered.every(id=>report.pending.some(a=>a.key==='ledger:'+id))){
       report.excluded.push({...r,reason:'기존 업무의 잘못된 연결 · 실제 거래별 점검 중'});continue;
     }
+    // A reviewed mislink can remain in the inbox after the real rows clear.
+    // Retire only that alias, never a missing row or a partially matched group.
+    if(check.covered?.length>1 && new Set(check.covered).size===check.covered.length){
+      const parts=check.covered.map(id=>report.verified.find(a=>a.key==='ledger:'+id && a.external));
+      const doc=parts[0]?.proofs?.[0];
+      if(doc?.source==='hometax' && doc.key && Object.keys(doc.tradeAmounts||{}).length===parts.length &&
+         parts.every((a,i)=>a?.proofs?.length===1 && a.proofs[0].key===doc.key &&
+           a.proofs[0].state==='verified' && a.amount===doc.tradeAmounts[check.covered[i]] &&
+           a.amount===a.proofs[0].amount) && parts.reduce((n,a)=>n+a.amount,0)===doc.invoiceTotal){
+        report.excluded.push({...r,reason:'기존 업무의 잘못된 연결 · 실제 거래 합산 발급 확인'});continue;
+      }
+    }
     keep.push({...r,reviewed:true,reason:check.note,
       waiting:check.paymentFound?false:r.waiting,paidReview:!!check.paid||r.paidReview});
   }
