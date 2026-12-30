@@ -87,3 +87,16 @@ test('직원 대조는 근무 시간, 본인 계정, 거래번호, 금액과 근
   assert.equal(r.record[0][1].p_receipt,null);assert.equal(r.record[1][1].p_actor,staff.id);
   assert.equal(r.record[1][1].p_amount,30000);assert.equal(r.record[1][1].p_allow_overpay,undefined);
 });
+
+test('입금 문자만 조회할 때 근무 권한과 예약번호를 검증하고 수납 변경은 무시한다',async()=>{
+  const input={action:'sms',trade:'270105-001',sender:' 입금고객 ',p_actor:'owner',receipt:staff.id,amount:100};
+  for(const [options,status] of [[{user:null},401],[{onDuty:false},403]]){
+    const r=route('follow-ups/bank',options);
+    assert.equal((await r.post(input)).status,status);
+    assert.equal(r.record.length,0);
+  }
+  const r=route('follow-ups/bank');
+  assert.equal((await r.post({...input,trade:''})).status,400);
+  assert.equal((await r.post(input)).status,200);
+  assert.deepEqual(r.record,[['service_bank_sms',{p_trade:input.trade,p_actor:staff.id,p_sender:'입금고객'}]]);
+});

@@ -17,6 +17,7 @@ import {
 import { gasRead } from "@/lib/data/writeback";
 import { won } from "@/lib/domain/status";
 import { MyReservationLinkButton } from "./MyReservationLinkButton";
+import { BankCheck } from "./BankCheck";
 import { ChevronRight, Doc, Refresh, Send } from "./icons";
 
 const FALLBACK_PAYMENT_OPTIONS = ["미정", "계좌", "카드", "현금", "기타"];
@@ -165,7 +166,8 @@ export function PaymentControls({ trade }: { trade: Trade }) {
   return (
     <div className="mt-3 border-t border-line/60 pt-3">
       {/* 접힌 요약 — 탭하면 편집 */}
-      <button onClick={() => setOpen((v) => !v)} className="tap flex w-full items-center gap-2 text-left">
+      <div className="flex items-center gap-2">
+      <button onClick={() => setOpen((v) => !v)} className="tap flex min-w-0 flex-1 items-center gap-2 text-left">
         <span className="shrink-0 text-[12px] font-bold text-ink-soft">결제 · 정산</span>
         <span className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
           {tokens.length === 0 ? (
@@ -182,6 +184,9 @@ export function PaymentControls({ trade }: { trade: Trade }) {
         <span className="shrink-0 text-[14px] font-extrabold tabular-nums text-ink">{trade.amount != null ? won(trade.amount) : "금액 미확정"}</span>
         <ChevronRight className={`h-4 w-4 shrink-0 text-ink-faint transition-transform ${open ? "-rotate-90" : "rotate-90"}`} />
       </button>
+      {!trade.returnDone && trade.depositStatus !== "입금완료" && trade.depositStatus !== "환불" &&
+        <BankCheck key={trade.tradeId} tradeId={trade.tradeId} onsite />}
+      </div>
 
       {open && (
         <div className="mt-2.5 space-y-2">

@@ -1,13 +1,15 @@
 "use client";
 import {useRef,useState} from "react";
+import {createPortal} from "react-dom";
 import {authFetch} from "@/lib/data/authFetch";
+import {BankSms} from "./BankSms";
 
 type Deposit={id:string;at:string;amount:number;sender:string;named:boolean};
 type Result={trade:string;name:string;balance:number;revision:number;ready:boolean;paid:boolean;rows:Deposit[]};
 const won=(n:number)=>n.toLocaleString("ko-KR")+"원";
 const input="w-full rounded-xl border border-line bg-white p-2 text-base font-normal text-ink";
 const button="tap rounded-xl bg-ink px-3 py-2 text-sm font-bold text-white disabled:opacity-40";
-export function BankCheck({tradeId="",onSaved}:{tradeId?:string;onSaved?:()=>void}){
+export function BankCheck({tradeId="",onSaved,onsite=false}:{tradeId?:string;onSaved?:()=>void;onsite?:boolean}){
   const [visible,show]=useState(false),[trade,setTrade]=useState(tradeId),[sender,setSender]=useState("");
   const [result,setResult]=useState<Result>(),[pick,select]=useState<Deposit>(),[note,setNote]=useState("");
   const [info,setInfo]=useState(""),[busy,setBusy]=useState(false),lock=useRef(false);
@@ -31,17 +33,18 @@ export function BankCheck({tradeId="",onSaved}:{tradeId?:string;onSaved?:()=>voi
   }
   const valid=/^\d{6}-\d{3}$/.test(trade.trim());
   return <>
-    <button type="button" className="tap text-sm font-bold text-brand-700" onClick={()=>{reset();show(true);}}>입금 확인</button>
-    {visible&&<div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/40 p-3">
+    <button type="button" className="tap shrink-0 text-sm font-bold text-brand-700" onClick={()=>{reset();show(true);}}>{onsite?"입금 문자":"입금 확인"}</button>
+    {visible&&createPortal(<div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/40 p-3" onClick={e=>e.stopPropagation()}>
       <section role="dialog" aria-modal="true" aria-label="거래별 입금 확인"
         className="max-h-[88dvh] w-full max-w-md space-y-3 overflow-auto rounded-2xl bg-white p-5 text-left text-sm font-normal text-ink shadow-xl">
-        <div className="flex items-center justify-between"><h2 className="text-lg font-bold">입금 확인</h2>
+        <div className="flex items-center justify-between"><h2 className="text-lg font-bold">{onsite?"입금 문자 · "+tradeId:"입금 확인"}</h2>
           <button type="button" className="tap px-2" disabled={busy} onClick={()=>{show(false);reset();setSender("");}}>닫기</button></div>
-        <input className={input} aria-label="거래번호" disabled={busy||!!tradeId} value={trade} placeholder="거래번호 261230-001"
-         onChange={e=>{reset();setTrade(e.target.value);}}/>
+        {!onsite&&<input className={input} aria-label="거래번호" disabled={busy||!!tradeId} value={trade} placeholder="거래번호 261230-001"
+         onChange={e=>{reset();setTrade(e.target.value);}}/>}
+        {valid&&<BankSms key={trade.trim()+":"+sender.trim()} trade={trade.trim()} sender={sender.trim()}/>}
         <input className={input} aria-label="고객이 알려 준 입금자명" disabled={busy} value={sender} maxLength={64}
           placeholder="다른 이름으로 입금했다면 입금자명" onChange={e=>{reset();setSender(e.target.value);}}/>
-        <button type="button" className={button} disabled={busy||!valid} onClick={()=>void check()}>은행 원장 조회</button>
+        {!onsite&&<button type="button" className={button} disabled={busy||!valid} onClick={()=>void check()}>은행 원장 조회</button>}
         {result&&<><p className="font-bold">{result.name} · {result.trade} · {result.paid?"완납 확인":"잔액 "+won(result.balance)}</p>
           {!result.paid&&(!result.ready?<p>장부 반영 대기 또는 금액 불일치입니다. 고객에게 결제를 요청하지 마세요.</p>:
            !result.rows.length?<p>연결할 입금이 아직 없습니다. 입금 시각과 이름을 확인하고 다시 조회하세요. 조회되지 않아도 미수로 단정하지 마세요.</p>:
@@ -57,6 +60,6 @@ export function BankCheck({tradeId="",onSaved}:{tradeId?:string;onSaved?:()=>voi
         </>}
         {info&&<p role="status" className="rounded-xl bg-paper p-3">{info}</p>}
       </section>
-    </div>}
+    </div>,document.body)}
   </>;
 }
