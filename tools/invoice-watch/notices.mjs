@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {day} from './capture.mjs';
+import {needsOwner} from './model.mjs';
 
 const hash=data=>createHash('sha256').update(JSON.stringify(data)).digest('hex');
 const uuid=h=>h.slice(0,8)+'-'+h.slice(8,12)+'-4'+h.slice(13,16)+'-a'+h.slice(17,20)+'-'+h.slice(20,32);
@@ -32,13 +33,12 @@ export function noticePlan(previous,report,signals,now,error) {
   const needsReview=report.pending.filter(r=>!r.waiting);
   if (report.providerChecked) {
     // Send one receipt per issue and one alert per unresolved exception.
-    const overdueNts=(report.verified||[]).filter(r=>r.proofs?.some(p=>{
+    const overdueNts=(report.verified||[]).filter(r=>!r.group&&r.proofs?.some(p=>{
       if(p.state===304||p.source==='hometax'||!/^\d{14}$/.test(p.issuedAt||''))return false;
       const z=p.issuedAt, next=new Date(Date.parse(z.slice(0,4)+'-'+z.slice(4,6)+'-'+z.slice(6,8)+'T17:00:00+09:00')+86400000);
       return Date.parse(now)>=next.getTime();
     })).map(r=>({...r,reason:'국세청 전송 지연 확인'}));
-    const conflicts=[...overdueNts,...needsReview.filter(r=>!r.reviewed&&(/오류|불일치|반려|충돌|팝빌 증빙 변경|후속 문서 확인|조회 누락/.test(r.reason)
-      || (r.overdue||r.urgent||r.repeat)&&(r.closed||r.gap||r.paidReview||r.repeat||r.urgent)))];
+    const conflicts=[...overdueNts,...needsReview.filter(needsOwner)];
     const keys=new Set(previous.conflicts||[]);
     const keyFor=r=>hash([r.key,r.reason,r.ids,r.amount,r.signals]);
     const fresh=conflicts.filter(r=>!keys.has(keyFor(r)) && (previous.conflicts ||
@@ -54,7 +54,8 @@ export function noticePlan(previous,report,signals,now,error) {
     }
     if(!fresh.length)return {next};
     return {key:hash(fresh.map(keyFor)),text:['계산서 발행 증빙 판단 필요 · '+fresh.length+'건',
-      ...fresh.slice(0,5).map(linesFor),...(overdueNts.length?['국세청 전송 결과 확인 필요']:[]),'팝빌 원본을 확인하기 전에는 재발행을 보류합니다.'].join('\n'),next};
+      ...fresh.slice(0,5).map(linesFor),...(overdueNts.length?['국세청 전송 결과 확인 필요']:[]),
+      fresh.every(r=>r.reason.startsWith('작성일 판단 필요'))?'입금 확인 완료 · 표시된 거래의 작성일과 발급 방법만 결정해 주세요.':'팝빌 원본을 확인하기 전에는 재발행을 보류합니다.'].join('\n'),next};
   }
   if (auto.length) {
     const keys=auto.map(r=>r.proofs[0].key);

@@ -56,7 +56,7 @@ def proof_ok(info, seller):
             and info.get('invoicerCorpNum') == seller and info.get('taxType') == '과세'
             and (info['stateCode'] != 304 or info.get('ntssendErrCode') == 'SUC001'))
 
-def eligibility(item, buyer, trade, account, allocation, payment, payer, today, supplement=None):
+def eligibility(item, buyer, trade, account, allocation, payment, payer, today, supplement=None, group=None):
     tid = item["tradeId"]
     require(re.fullmatch(r'\d{6}-\d{3}',tid) and all(x['trade_id']==tid for x in (trade,account,allocation)),
             "거래 연결 불일치")
@@ -82,6 +82,12 @@ def eligibility(item, buyer, trade, account, allocation, payment, payer, today, 
             and account["paid_amount"]==account["allocated_amount"]==n and not account.get('supply_adjustment'),
             "계좌 입금·전액 배정 대기")
     originals = [(allocation, payment, n)]
+    if group:
+        require(supplement is None and group['amounts'][tid]==n and payment['amount']==sum(group['amounts'].values())
+            and allocation['amount']==n and payment['id']==group['receipt']
+            and payment['raw']['remark1']==payer==group['payer'] and buyer==group['buyer'],
+            "정산 금액·입금자 변경 확인")
+        originals=[(allocation,payment,payment['amount'])]
     if supplement is not None:
         second, vat, proof = supplement
         require(proof.get('stage')=='confirmed' and proof.get('automatic') is True
@@ -95,7 +101,7 @@ def eligibility(item, buyer, trade, account, allocation, payment, payer, today, 
                 "공급가액과 부가세의 원본 대조 필요")
         originals = [(allocation,payment,item['supplyCost']),(second,vat,item['tax'])]
     for link, receipt, expected in originals:
-        require(link['trade_id']==tid and link['amount']==receipt['amount']==expected
+        require(link['trade_id']==tid and link['amount']==(n if group else expected) and receipt['amount']==expected
                 and link['receipt_id']==receipt['id'] and receipt['source']=='bank'
                 and receipt['status']=='active' and not receipt.get('review_reason'),"계좌별 전액 배정 확인")
         raw = receipt['raw']
@@ -133,7 +139,7 @@ class Service:
 
     def db(self,table,select='*',**filters):
         url=self.config["SUPABASE_URL"]+'/rest/v1/'+table+'?'+urllib.parse.urlencode(
-            dict(select=select,limit=3,**{k:'eq.'+str(v) for k,v in filters.items()}))
+            dict(select=select,limit=7 if table=="payment_allocations" else 3,**{k:'eq.'+str(v) for k,v in filters.items()}))
         key=self.config['SUPABASE_SERVICE_ROLE_KEY']
         head={'apikey':key,'Authorization':'Bearer '+key,'Accept-Profile':'public' if table=='work_items_v2' else 'village'}
         return json.load(urllib.request.urlopen(urllib.request.Request(url,headers=head), timeout=12))
@@ -143,7 +149,7 @@ class Service:
         require(len(rows)==1,"고유 거래·수납 배정 확인 대기")
         return rows[0]
 
-    def paid(self, job, item, buyer, payer):
+    def paid(self, job, item, buyer, payer, group=None):
         tid=item['tradeId']
         t=self.one("trades",trade_id=tid)
         b=self.one("payment_account_balances",trade_id=tid)
@@ -163,11 +169,35 @@ class Service:
             require(self.one("payment_allocations",receipt_id=vat['id'])==second,"부가세 합산 확인")
             supplement=(second,vat,proof)
         p=self.one("payment_receipts",id=a['receipt_id'])
-        require(self.one("payment_allocations",receipt_id=p['id'])==a,"합산 입금 확인")
+        if group:
+            require(len(links)==1 and not b.get('needs_projection') and not b.get('projection_error'),
+                    "정산 입금 및 원장 동기화 필요")
+            from settlement import changed_after, AGENT, verify_chat
+            import plistlib
+            args=plistlib.loads(AGENT.read_bytes())['ProgramArguments']
+            gateway=Path(args[3])
+            require(re.fullmatch('[a-f0-9]{64}'+r'\.json',group['capture']) and not changed_after(gateway,group['room'],group['at']),
+                    "정산 후 대화 변경 확인")
+            parent=self.one('work_items_v2',id=group['parent'])
+            require(parent['state']=='open' and parent['version']==group['version']
+                    and parent['room_key']==group['room'] and not set(parent['resolution_evidence']).intersection({'taxInvoice','invoiceDraft','popbill'}),
+                    "정산 요청 변경 확인")
+            lines={k:dict(customerName=group['name'],checkoutAt=group['starts'][k],amount=v)
+                   for k,v in group['amounts'].items()}
+            verify_chat(load(gateway/'hermes-gateway'/group['capture']),parent,lines,buyer['corpName'])
+            settlement_share(group,tid,self.db('payment_allocations',receipt_id=p['id']),p)
+            for sibling,amount in group['amounts'].items():
+                other=self.one('payment_account_balances',trade_id=sibling)
+                require(other['billed_amount']==other['allocated_amount']==other['paid_amount']==amount
+                        and other['status']=='입금완료' and other['balance']==other['credit']==0
+                        and not other['review_required'] and not other.get('supply_adjustment'),
+                        '다른 정산분 수납 변경')
+        else:
+            require(self.one("payment_allocations",receipt_id=p['id'])==a,"합산 입금 확인")
         w=self.one('work_items_v2','version,state,updated_at',id=job['key'])
         require(w['state']=='open' and w['version']==job['version'] and w['updated_at']==job['updatedAt'],
                 "업무 변경 · 다음 회차 재확인")
-        return eligibility(item,buyer,t,b,a,p,payer,self.today,supplement)
+        return eligibility(item,buyer,t,b,a,p,payer,self.today,supplement,group)
 
     def pages(self,fn):
         page=fn(1)
@@ -205,11 +235,17 @@ class Service:
                 and gross(d)==gross(row),"팝빌 상세 불일치")
         return d
 
-    def duplicate_guard(self, tid, buyer, amount):
+    def duplicate_guard(self, tid, buyer, amount, group=None):
         start=self.today.replace(day=1)
         recent=self.sales(start,'WIR')
         for row in recent.values():
-            require(row.get("invoiceeCorpNum")!=buyer['corpNum'], "동일 발행처 기존 문서 · 합산·정정 확인")
+            if row.get('invoiceeCorpNum')==buyer['corpNum']:
+                sib=next((s for s in (group or {}).get('parts',{}) if s!=tid and mgt_key(s)==row.get('invoicerMgtKey')),None)
+                require(sib and (self.log/(sib+'.json')).exists() and proof_ok(row,self.seller)
+                    and load(self.log/(sib+'.json'))['work']==group['parts'][sib]
+                    and gross(row)==group['amounts'][sib]
+                    and references(self.detail(row))=={tuple(sib.split('-'))},
+                    '동일 발행처 기존 문서 · 합산·정정 확인')
             require(tuple(tid.split('-')) not in references(self.detail(row)), "다른 발행처·기존 문서 확인")
         cash=self.pages(lambda n:self.cash.search(self.seller,'T',start.strftime('%Y%m%d'),
                     self.today.strftime('%Y%m%d'),[],[],[],[],n,1000,'D'))
@@ -247,17 +283,17 @@ class Service:
         with urllib.request.urlopen(req,timeout=12) as response:
             return json.load(response)
 
-    def issue(self, job, item, buyer, payer):
+    def issue(self, job, item, buyer, payer, group=None):
         tid=item['tradeId']
         file=self.log/(tid+'.json')
         require(not file.exists(), "발행 시도 있음 · 결과 재조회")
-        date=self.paid(job,item,buyer,payer)
-        self.duplicate_guard(tid,buyer,item['amount'])
+        date=self.paid(job,item,buyer,payer,group)
+        self.duplicate_guard(tid,buyer,item['amount'],group)
         invoice=self.invoice(item,buyer,date)
         if not self.live:
             return dict(ready=True,date=date,reason="입금·거래·발행처 대조 통과")
         require(0<=(dt.datetime.now(KST)-stamp(job['checked'])).total_seconds()<120,"원장 재조회 대기")
-        require(date==self.paid(job,item,buyer,payer),"입금·거래 변경")
+        require(date==self.paid(job,item,buyer,payer,group),"입금·거래 변경")
         require(self.claim_invoice(job,tid), "기존 발행 시도 또는 근무자 대조 중 · 재발행 보류")
         record=dict(work=job['key'],signals=sorted(job['signals']),amount=item['amount'],date=date,
                     buyer=buyer,key=mgt_key(tid),status="attempt")
@@ -447,6 +483,90 @@ def classify(service, job, case, sales, index, jobs=()):
                     for r in sales.values()),"같은 발행처 임시저장·반려 기록 확인")
     return service.issue(job,item,buyer,case.get('payer') if case else None)
 
+def settlement_share(p,tid,links,receipt):
+    """Use the real bank total for source verification, the portion for this trade."""
+    amounts=p['amounts']
+    require(tid in amounts and all(re.fullmatch(r'\d{6}-\d{3}',k) and type(n) is int and n>0
+            for k,n in amounts.items()),'정산 거래 구성 변경')
+    require(receipt['id']==p['receipt'] and receipt['amount']==sum(amounts.values())
+            and len(links)==len(amounts) and all(a['receipt_id']==receipt['id'] for a in links)
+            and {a['trade_id']:a['amount'] for a in links}==amounts,'합산 입금 배정 충돌')
+    return receipt['amount']
+
+def settlement_job(service,job,p,index,jobs):
+    tid=job['ids'][0]
+    parent=next((j for j in jobs if j['key']==p['parent']),None)
+    require(parent and parent['room']==p['room']==job['room'] and not parent['closed']
+          and parent['version']==p['version'] and sorted(parent['signals'])==p['signals']
+          and set(parent['ids'])==set(p['amounts']) and not parent['repeat']
+          and not any(j['room']==job['room'] and j.get('gap') for j in jobs),
+          '정산 요청·대화 변경 확인')
+    contextual=job['key']==p['parent'] and job.get('contextOnly') is True
+    require(not job['closed'] and (not job['special'] or contextual) and len(job['ids'])==1
+          and job['key']==p['parts'][tid] and job['amount']==p['amounts'][tid]
+          and set(j['key'] for j in jobs if tid in j['ids'])=={p['parent'],job['key']}
+          and (job['key']==p['parent'] or not job['signals'])
+          and not index.get(tid) and job.get('registered')
+          and job.get('item') and job['item']['buyer']==p['buyer']
+          and job['item']['customerName']==p['name'] and job['item']['checkinAt']==p['ends'][tid]
+          and job['item']['checkoutAt']==p['starts'][tid],
+          '정산분 업무·거래처·기발행 대조 필요')
+    require(0<=(dt.datetime.now(KST)-stamp(p['queuedAt'])).total_seconds()<3600,'정산 근거 재확인 필요')
+    return service.issue(job,job['item'],p['buyer'],p['payer'],group=p)
+
+def settlement_parent(service,job,p,index,jobs):
+    require(job['room']==p['room'] and set(job['ids'])==set(p['amounts'])
+            and sorted(job['signals'])==p['signals'] and not job['repeat'],'정산 이후 요청 변경 확인')
+    proofs=[]
+    held=[]
+    for tid,amount in p['amounts'].items():
+        part=p['parts'].get(tid)
+        if not part:
+            if index.get(tid):
+                raise Hold('미연결 정산분 발행 기록 발견 · 확인 필요')
+            held.append(tid)
+            continue
+        child=next((j for j in jobs if j['key']==part and j['ids']==[tid]),None)
+        require(child is not None,'정산분 업무 조회 누락')
+        file=service.log/(tid+'.json')
+        if file.exists():
+            proof=service.review_attempt(child,file,tid)['proofs'][0]
+            require(proof['amount']==amount and load(file)['buyer']==p['buyer']
+                    and len(index.get(tid,[]))==1 and index[tid][0]['invoicerMgtKey']==proof['key'],
+                    '정산분 발급 결과 불일치')
+            proofs.append(proof)
+    if len(proofs)==len(p['amounts']):
+        return dict(proofs=proofs,amount=sum(p['amounts'].values()),resolve=True,group=True)
+    # Alert only on the unresolved portion. Never count siblings as unpaid.
+    if held and len(proofs)+len(held)==len(p['amounts']):
+        decisions=p.get('ownerHolds') or {}
+        remaining=[tid for tid in held if tid not in decisions]
+        for tid,decision in decisions.items():
+            require(tid in held and decision['amount']==p['amounts'][tid]
+                and decision['end']==p['ends'][tid] and decision['reason']=='no_late_issue',
+                '대표 보류 기록 충돌')
+        if not remaining:
+            return dict(reason='대표 지시 · 지연발급 보류',covered=held,waiting=True,ownerHold=True,
+                        paid=sum(p['amounts'][t] for t in held))
+        return dict(reason='작성일 판단 필요 · '+' / '.join(remaining),covered=remaining,
+                    paid=sum(p['amounts'][t] for t in remaining))
+    return dict(reason='합산 입금 배정 완료 · 거래별 발행 확인 중',waiting=True)
+
+def load_settlements(directory):
+    plans={}
+    parents={}
+    for path in (directory/'settlements').glob('*.json'):
+        p=load(path)
+        require(path.stem==p['parent'] and p['parent'] not in parents,'정산 업무 식별 확인')
+        holds=set(p.get('ownerHolds') or {})
+        require(holds<=set(p['amounts']) and not holds.intersection(p['parts']),'대표 보류 기록 충돌')
+        parents[p['parent']]=p
+        for source in p['parts'].values():
+            require(source not in plans,'정산 업무 중복')
+            plans[source]=p
+    return plans,parents
+
+
 def main():
     os.umask(0o077)
     socket.setdefaulttimeout(18)
@@ -465,9 +585,23 @@ def main():
         for pair in references(service.detail(row)):
             index.setdefault('-'.join(pair),[]).append(row)
     result={}
-    for job in jobs:
+    plans,parents=load_settlements(directory)
+    blocked={tid for p in parents.values() for tid in p.get('ownerHolds',{})}
+    # Resolve only with the provider index read before this pass. Group
+    # completion is therefore never inferred from a claim or partial response.
+    for job in sorted(jobs,key=lambda x:x['key'] not in parents):
         try:
-            result[job['key']]=classify(service,job,cases.get(job['key']),sales,index,jobs)
+            key=job['key']
+            if key not in parents and blocked.intersection(job['ids']):
+                raise Hold('대표 보류 거래와 신규 요청 충돌')
+            if key in plans and not any((service.log/(t+'.json')).exists() for t in job['ids']):
+                require(not cases.get(key) and not cases.get(plans[key]['parent']),'기존 검토 기록 충돌')
+                result[key]=settlement_job(service,job,plans[key],index,jobs)
+            elif key in parents and key not in plans:
+                require(not cases.get(key),'기존 검토 기록 충돌')
+                result[key]=settlement_parent(service,job,parents[key],index,jobs)
+            else:
+                result[key]=classify(service,job,cases.get(key),sales,index,jobs)
         except Hold as ex:
             result[job['key']]=dict(reason=str(ex))
         except Exception as ex:
@@ -475,4 +609,5 @@ def main():
     print(json.dumps(result,ensure_ascii=False))
 
 if __name__=='__main__':
+    sys.modules['provider']=sys.modules[__name__]
     main()

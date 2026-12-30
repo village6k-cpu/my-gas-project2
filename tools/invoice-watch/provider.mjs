@@ -9,8 +9,10 @@ export function jobsFor(rows,report,signals,items,checked,changes={}) {
     const w=rows.find(w=>w.id===r.key);
     const item=items.find(i=>i.workspaceKey===r.key&&r.ids.length===1&&i.tradeId===r.ids[0]);
     const events=signals.filter(s=>r.signals.includes(s.key));
-    const special=Date.parse(changes[r.room])>=Date.parse(r.first)||events.some(s=>s.special)||/재발[행급]|정정|수정|합산|재전송|재송부|현금영수증|카드결제|청구용|취소|환불|발행하지|발행\s*불필요/.test(
+    const blocked=Date.parse(changes[r.room])>=Date.parse(r.first)||/재발[행급]|정정|수정|합산|재전송|재송부|현금영수증|카드결제|청구용|취소|환불|발행하지|발행\s*불필요/.test(
       [w?.title,w?.payload?.owner_request_summary].join(' '));
+    const special=blocked||events.some(s=>s.special);
+    const contextOnly=!blocked && events.length===1 && events[0].contextual===true && events[0].source==='customer';
     // Never authorize an issue from a room preview, a generic task, an inferred trade or a free-form draft.
     const linked=s=>s.room===r.room&&s.source==='customer'&&s.ref===w?.payload?.business_key;
     const explicit=events.some(s=>s.explicit&&linked(s));
@@ -21,7 +23,7 @@ export function jobsFor(rows,report,signals,items,checked,changes={}) {
       && events.some(linked)
       && all.filter(x=>x.ids.includes(item.tradeId)).length===1
       && !all.some(x=>x.room===r.room&&x.gap);
-    return {...r,item,checked,version:w?.version,updatedAt:w?.updated_at,candidate,special,explicit,registered:item?.registered};
+    return {...r,item,checked,version:w?.version,updatedAt:w?.updated_at,candidate,special,contextOnly,explicit,registered:item?.registered};
   });
 }
 
@@ -42,7 +44,7 @@ export function applyProvider(report,results) {
     const x=results[r.key];
     if (x?.proofs?.length) verified.push({...r,...x,verified:true,reason:'팝빌 발행 대조 완료'});
     else if (x?.exclude) excluded.push({...r,reason:x.exclude});
-    else pending.push({...r,verified:false,waiting:x?.waiting===true,paidReview:!!x?.paid,ids:x?.covered||r.ids,amount:x?.paid||r.amount,reason:x?.reason||'팝빌 확인 대기'});
+    else pending.push({...r,verified:false,...(x?.ownerHold?{ownerHold:true}:{}),waiting:x?.waiting===true,paidReview:!!x?.paid,ids:x?.covered||r.ids,amount:x?.paid||r.amount,reason:x?.reason||'팝빌 확인 대기'});
   }
   return {pending,verified,excluded,providerChecked:true};
 }
@@ -52,13 +54,16 @@ export async function recordProofs(db,rows,report,now) {
   for(const r of report.verified) {
     const w=rows.find(w=>w.id===r.key);
     if (!w||!r.proofs?.length)continue;
-    const current=w.resolution_evidence?.popbill;
+    // A settlement summary links the individual approvals. Each child already
+    // creates its delivery task, so do not fire the delivery trigger twice.
+    const field=r.group?'settlementProofs':'popbill';
+    const current=w.resolution_evidence?.[field];
     const data={proofs:r.proofs,tradeIds:r.ids,auto:!!r.auto};
     if(JSON.stringify(current?.proofs?.map(p=>[p.key,p.state]))===JSON.stringify(r.proofs.map(p=>[p.key,p.state]))) continue;
-    const change={resolution_evidence:{...w.resolution_evidence,popbill:{...data,verifiedAt:now}}};
+    const change={resolution_evidence:{...w.resolution_evidence,[field]:{...data,verifiedAt:now}}};
     if(r.resolve && w.state==='open') Object.assign(change,{state:'resolved',resolved_at:now,resolution_kind:'operation_readback'});
     const saved=await db.write(w,change,now);
-    if(saved.resolution_evidence?.popbill?.proofs?.map(p=>p.key).join()!==r.proofs.map(p=>p.key).join())throw Error('proof_readback_failed');
+    if(saved.resolution_evidence?.[field]?.proofs?.map(p=>p.key).join()!==r.proofs.map(p=>p.key).join())throw Error('proof_readback_failed');
     changed.push(w.id);
   }
   return changed;

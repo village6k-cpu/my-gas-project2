@@ -87,6 +87,19 @@ export function capture(j) {
   const latest=body(job?.previewText,job?.customerName);
   const messages=e?.capture_integrity?.ok===false ? [] : e?.messages||[];
   const m=messages.at(-1);
+  // The customer can name just the business in a direct reply to our
+  // settlement question. Preserve it for AI review, never as a standalone
+  // authorization to issue. No text or recipient details are persisted here.
+  const prior=messages.at(-2), shape=prior?.layout;
+  if (e?.capture_integrity?.ok===true && inbound(m) && m.text && compact(latest).includes(compact(m.text))
+      && shape?.viewport_width>0 && shape.right>=shape.viewport_width*.95 && !inbound(prior)
+      && /세금계산서/.test(compact(prior.text)) && /발[행급]/.test(compact(prior.text))
+      && /[0-9,]+원/.test(compact(prior.text)) && /입금|송금|이체/.test(compact(m.text))
+      && /발[행급](을)?(부탁|해주|요청)/.test(compact(m.text)) && !request(compact(m.text))
+      && !changeHint(m.text) && !/말고|말아|나중|보류|안해|취소|다음달/.test(compact(m.text))) {
+    const contextual=signal(room,job.customerName,at,latest,'customer',ref);
+    return [{...contextual,contextual:true,explicit:false,special:true}];
+  }
   if (inbound(m) && request(compact(m.text)) && compact(latest).includes(compact(m.text))) {
     const p=preview({...job,roomKey:room,receivedAt:at});
     return [signal(room,job.customerName,p?.at||at,latest,'customer',ref)];

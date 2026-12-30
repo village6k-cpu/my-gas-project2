@@ -95,14 +95,21 @@ export function reconcile({rows,items,signals,now,previous=[]}) {
   return {pending,verified};
 }
 
+// Keep every row in the audit. Surface only exceptions to the owner.
+export function needsOwner(r) {
+  if (r.reviewed || r.waiting) return false;
+  if (/오류|불일치|반려|충돌|팝빌 증빙 변경|후속 문서 확인|조회 누락|재발행 잠금|추가 발행·수정|작성일 판단 필요|사업자 상태 확인|발행 기록 발견|신규 팝빌 기록 발견/.test(r.reason)) return true;
+  return !!((r.overdue||r.urgent||r.repeat)&&(r.closed||r.gap||r.paidReview||r.repeat||r.urgent));
+}
+
 export function plan(report,now) {
-  const pending=report.pending.filter(r=>!r.waiting);
+  const pending=report.pending.filter(r=>report.providerChecked ? needsOwner(r) : !r.waiting);
   if (!pending.length) return null;
   const lines=pending.map(r=>[r.repeat?'재요청':r.urgent?'긴급':r.overdue?'기한 경과':'접수',day(r.first).slice(5),
     r.title.slice(0,36),r.ids.join(', '),r.amount? r.amount.toLocaleString('ko-KR')+'원':'',r.reason].filter(Boolean).join(' · '));
   const full=lines.join('\n');
   const summary=full.length<=4900?full:full.slice(0,4800)+'\n… 나머지 대조 항목은 비공개 점검 보고서에서 확인하세요.';
-  const reason='미발행 확정 수가 아닙니다. '+lines.slice(0,3).join(' / ');
+  const reason=lines.slice(0,3).join(' / ');
   const paid=pending.filter(r=>r.paidReview);
   const other=pending.length-paid.length;
   const title=paid.length
@@ -113,5 +120,7 @@ export function plan(report,now) {
     state:'open',due_at:pending.map(r=>r.due).reduce(earlier),source_event_keys:['invoice-watch:'+fingerprint],
     automation_state:'needs_human',payload:{requires_human_action:true,owner_triage:'critical',owner_triage_kind:'invoice_watch',
       owner_triage_verified_at:now,owner_triage_reason:reason,business_key:fingerprint,
-      recommended_action:'아래 이전 업무 기록을 펼쳐 전체 목록을 확인하세요. 계산서 요청에서 원문·입금·발행처·기존 발행 이력을 대조하고 중복 발행을 피하세요. 확인 완료만으로 감시가 끝나지 않습니다.'}};
+      recommended_action:pending.every(r=>r.reason.startsWith('작성일 판단 필요'))
+        ? '입금 대조가 끝났습니다. 표시된 거래의 작성일과 발급 방법만 결정해 주세요.'
+        : '표시된 증빙 충돌이나 기한 문제만 확인해 주세요. 자동 대조는 계속됩니다.'}};
 }
