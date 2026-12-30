@@ -56,7 +56,7 @@ def proof_ok(info, seller):
             and info.get('invoicerCorpNum') == seller and info.get('taxType') == '과세'
             and (info['stateCode'] != 304 or info.get('ntssendErrCode') == 'SUC001'))
 
-def eligibility(item, buyer, trade, account, allocation, payment, payer, today):
+def eligibility(item, buyer, trade, account, allocation, payment, payer, today, supplement=None):
     tid = item["tradeId"]
     require(re.fullmatch(r'\d{6}-\d{3}',tid) and all(x['trade_id']==tid for x in (trade,account,allocation)),
             "거래 연결 불일치")
@@ -79,14 +79,30 @@ def eligibility(item, buyer, trade, account, allocation, payment, payer, today):
     require(item["depositStatus"]==trade["deposit_status"]==account["status"]=="입금완료"
             and account["payment_method"]=="계좌이체" and account["review_required"] is False
             and account["balance"]==account["credit"]==account['opening_paid']==0
-            and account["paid_amount"]==account["allocated_amount"]==allocation["amount"]==payment['amount']==n
-            and allocation['receipt_id']==payment['id'] and payment['source']=='bank'
-            and payment['status']=='active' and not payment.get('review_reason'),"단일 계좌 입금·전액 배정 대기")
-    raw = payment["raw"]
-    require(raw.get('tid') and payment['source_id'].endswith(':'+raw['tid']) and int(raw["accIn"])==n
-            and int(raw["accOut"])==0 and stamp(payment["occurred_at"]).strftime('%Y%m%d%H%M%S')==raw["trdt"]
-            and start.date()<=stamp(payment["occurred_at"]).date()<=today and raw['remark1']
-            and payment['payer_name'].startswith(raw['remark1']),"은행 원본 불일치")
+            and account["paid_amount"]==account["allocated_amount"]==n and not account.get('supply_adjustment'),
+            "계좌 입금·전액 배정 대기")
+    originals = [(allocation, payment, n)]
+    if supplement is not None:
+        second, vat, proof = supplement
+        require(proof.get('stage')=='confirmed' and proof.get('automatic') is True
+                and proof['trade_id']==tid and proof['principal']==payment['id']
+                and proof['supplement']==vat['id'] and proof['tax']==item['tax']>0
+                and item['supplyCost']==10*item['tax'] and payment['id']!=vat['id']
+                and payment['source_id'].rsplit(':',1)[0]==vat['source_id'].rsplit(':',1)[0]
+                and stamp(payment['occurred_at'])<stamp(vat['occurred_at'])
+                and payment['raw']['remark1']==vat['raw']['remark1']
+                and not account.get('needs_projection') and not account.get('projection_error'),
+                "공급가액과 부가세의 원본 대조 필요")
+        originals = [(allocation,payment,item['supplyCost']),(second,vat,item['tax'])]
+    for link, receipt, expected in originals:
+        require(link['trade_id']==tid and link['amount']==receipt['amount']==expected
+                and link['receipt_id']==receipt['id'] and receipt['source']=='bank'
+                and receipt['status']=='active' and not receipt.get('review_reason'),"계좌별 전액 배정 확인")
+        raw = receipt['raw']
+        require(raw.get('tid') and receipt['source_id'].endswith(':'+raw['tid']) and int(raw["accIn"])==expected
+                and int(raw["accOut"])==0 and stamp(receipt["occurred_at"]).strftime('%Y%m%d%H%M%S')==raw["trdt"]
+                and start.date()<=stamp(receipt["occurred_at"]).date()<=today and raw['remark1']
+                and receipt['payer_name'].startswith(raw['remark1']),"은행 원본 불일치")
     require(valid_number(buyer.get('corpNum','')) and buyer.get('corpName') and buyer.get('ceoName')
             and '폐업' not in buyer['corpName'] and re.fullmatch(r'[^,\s@]+@[^,\s@]+\.[^,\s@]+',buyer.get('email',''))
             and all(not item['buyer'].get(k) or item['buyer'][k]==buyer.get(k) for k in item['buyer'])
@@ -131,13 +147,27 @@ class Service:
         tid=item['tradeId']
         t=self.one("trades",trade_id=tid)
         b=self.one("payment_account_balances",trade_id=tid)
-        a=self.one("payment_allocations",trade_id=tid)
+        links=self.db("payment_allocations",trade_id=tid)
+        require(len(links) in (1,2),"고유 거래·수납 배정 확인 대기")
+        a=links[0]
+        supplement=None
+        if len(links)==2:
+            rows=self.invoice_rpc("service_vat_status",dict(p_trades=[tid]))
+            require(len(rows)==1 and rows[0].get('automatic') is True and rows[0].get('stage')=='confirmed',
+                    "분할 입금 · 부가세 연결 근거 확인")
+            proof=rows[0]
+            indexed={link['receipt_id']:link for link in links}
+            require(set(indexed)=={proof['principal'],proof['supplement']},"입금 배정 변경")
+            a,second=indexed[proof['principal']],indexed[proof['supplement']]
+            vat=self.one("payment_receipts",id=second['receipt_id'])
+            require(self.one("payment_allocations",receipt_id=vat['id'])==second,"부가세 합산 확인")
+            supplement=(second,vat,proof)
         p=self.one("payment_receipts",id=a['receipt_id'])
         require(self.one("payment_allocations",receipt_id=p['id'])==a,"합산 입금 확인")
         w=self.one('work_items_v2','version,state,updated_at',id=job['key'])
         require(w['state']=='open' and w['version']==job['version'] and w['updated_at']==job['updatedAt'],
                 "업무 변경 · 다음 회차 재확인")
-        return eligibility(item,buyer,t,b,a,p,payer,self.today)
+        return eligibility(item,buyer,t,b,a,p,payer,self.today,supplement)
 
     def pages(self,fn):
         page=fn(1)
@@ -205,14 +235,17 @@ class Service:
     def claim_invoice(self, job, tid):
         # Shared durable reservation with the staff workbench. No provider call
         # on a timeout, an existing claim, or an unresolved desk decision.
+        payload=dict(p_trade=tid,p_source=job['key'],p_version=job['version'],p_actor=None,p_path='monitor')
+        return self.invoice_rpc('service_claim_invoice',payload) is True
+
+    def invoice_rpc(self, name, payload):
         key=self.config["SUPABASE_SERVICE_ROLE_KEY"]
-        url=self.config["SUPABASE_URL"]+'/rest/v1/rpc/service_claim_invoice'
+        url=self.config["SUPABASE_URL"]+'/rest/v1/rpc/'+name
         headers={'apikey':key,'Authorization':'Bearer '+key,'Content-Type':'application/json',
                  'Accept-Profile':'village','Content-Profile':'village'}
-        payload=dict(p_trade=tid,p_source=job['key'],p_version=job['version'],p_actor=None,p_path='monitor')
         req=urllib.request.Request(url,data=json.dumps(payload).encode(),headers=headers)
         with urllib.request.urlopen(req,timeout=12) as response:
-            return json.load(response) is True
+            return json.load(response)
 
     def issue(self, job, item, buyer, payer):
         tid=item['tradeId']

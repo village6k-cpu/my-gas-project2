@@ -23,6 +23,36 @@ class Evidence(unittest.TestCase):
         self.today=dt.date(2026,12,30)
     def check(self):
         return eligibility(self.item,self.buyer,self.trade,self.account,self.alloc,self.pay,None,self.today)
+    def test_only_verified_supply_plus_vat_is_eligible(self):
+        main=dict(self.alloc,amount=10000)
+        supply=dict(self.pay,amount=10000,raw=dict(self.pay['raw'],accIn=10000))
+        second=dict(main,receipt_id='v',amount=1000)
+        vat=dict(self.pay,id='v',amount=1000,source_id='bank:def',occurred_at='2026-12-22T08:00:00+09:00',
+                 raw=dict(self.pay['raw'],tid='def',accIn=1000,trdt='20261222080000'))
+        proof=dict(stage='confirmed',automatic=True,trade_id=self.tid,principal='r',supplement='v',tax=1000)
+        svc=Service.__new__(Service)
+        svc.today=self.today
+        svc.db=Mock(return_value=[second,main])
+        svc.invoice_rpc=Mock(return_value=[proof])
+        def one(table,*args,**kw):
+            if table=='payment_receipts': return {'r':supply,'v':vat}[kw['id']]
+            if table=='payment_allocations': return {'r':main,'v':second}[kw['receipt_id']]
+            return dict(trades=self.trade,payment_account_balances=self.account,
+                        work_items_v2=dict(state='open',version=2,updated_at='now'))[table]
+        svc.one=one
+        check=lambda:svc.paid(dict(key='task',version=2,updatedAt='now'),self.item,self.buyer,None)
+        self.assertEqual(check(),'20261221')
+        svc.invoice_rpc.assert_called_once_with('service_vat_status',{'p_trades':[self.tid]})
+        for obj,key,bad in [(proof,'stage','pending'),(proof,'automatic',False),(proof,'principal','other'),
+                              (proof,'tax',999),(second,'amount',999),(vat,'status','cancelled'),
+                              (vat['raw'],'remark1','다른회사'),(supply['raw'],'accIn',9999),
+                              (vat['raw'],'accOut',1000),(vat,'source_id','other:def'),(vat,'source','card')]:
+            old=obj[key]; obj[key]=bad
+            with self.subTest(field=key), self.assertRaises(Hold): check()
+            obj[key]=old
+        svc.invoice_rpc.return_value=[]
+        with self.assertRaises(Hold): check()
+
     def test_gates(self):
         self.assertEqual(self.check(),'20261221')
         for target,k,v in [(self.account,'balance',1),(self.account,'review_required',True),(self.pay,'source','card'),
