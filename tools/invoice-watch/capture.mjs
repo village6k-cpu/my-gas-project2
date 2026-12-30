@@ -10,10 +10,11 @@ const compact = s => String(s || '').normalize('NFKC').replace(/\s+/g,'');
 const validRoom = room => /^chat:\d+$/.test(room);
 function request(s) {
   if (!/계산서|세금계산|세금발[급행]/.test(s)) return false;
-  if (/\(세금계산서\)/.test(s) && !/계산서\).{0,8}(발행|부탁|신청)/.test(s)) return false;
+  const form=/^\[(세금)?계산서\].+\//.test(s)||/\(세금계산서\).*?(대여|반납|픽업|\d+월|\d+\/\d+)/.test(s);
+  if (!form && /\(세금계산서\)/.test(s) && !/계산서\).{0,8}(발행|부탁|신청)/.test(s)) return false;
   if (/감독님,|요청하신내용확인|빌리지입니다|보내드렸|안내드립니다|전송도완료|발행했고|발행건과관련|발급되었습니다/.test(s)) return false;
   if (/요청(을)?확인했|확인해볼게|발[급행](을)?(완료했|해드|하시면|된경우|해주셨|받았)|발[급행]시.{0,15}(부가세|금액|얼마)|필요(가)?(없|하지않)|안(해주셔도|하셔도|받겠|주셔도)|하지(않|마)|괜찮습니다|보내드리겠|처리하겠|발[급행]되었습니다/.test(s)) return false;
-  return /부탁|주세|주실|주셔|가능|신청|요청|필요|받[고을아]|발[행급].{0,8}(됐|되|해|했|바랍|언제)|재전송|정정|누락|계산서발행$|못받|안왔|안됐|안되|미발행/.test(s);
+  return form || /세금계산서발[행급][\-:·]?\d{1,2}[월/]/.test(s) || /부탁|주세|주실|주셔|가능|신청|요청|필요|받[고을아]|발[행급].{0,8}(됐|되|해|했|바랍|언제)|재전송|정정|누락|계산서발행$|못받|안왔|안됐|안되|미발행/.test(s);
 }
 function inbound(m) {
   const layout=m?.layout||{};
@@ -41,11 +42,11 @@ export function withdrawals(queue,entries,signals) {
 }
 function signal(room,name,at,text,source,ref='') {
   const s=compact(text);
-  const explicit=source==='customer' && /부탁|발행요청|발급요청|신청|해주세|해주실/.test(s)
+  const explicit=source==='customer' && !/\(세금계산서\)|^\[(세금)?계산서\]/.test(s) && /부탁|발행요청|발급요청|신청|해주세|해주실/.test(s)
     && !/청구|전에|누락|언제|받았|보내|혹시|수정|정정|영수증|취소|나중|보류|다음달|말일|아직|재발|발행했|발행된|말아|변경/.test(s);
   return {key:digest([room,day(at),s]),explicit,room,name:String(name||'이름 미확인').slice(0,40),at,source,ref,
     urgent:/금일|오늘|당일|급하|긴급|제발|꼭|다시|재요청|아직|누락/.test(s),
-    special:/재발[급행]|재전송|다시보내|정정|수정|취소|합산|(?:[2-9]|두|세|여러)건/.test(s)};
+    special:(s.match(/\d{1,2}(?:월|\/)\d{1,2}(?:일)?/g)||[]).length>1 || /재발[급행]|재전송|다시보내|정정|수정|취소|합산|(?:[2-9]|두|세|여러)건/.test(s)};
 }
 function body(raw,name) {
   let s=String(raw||'').trim().replace(/^중요\s+/,'');

@@ -138,5 +138,34 @@ class Evidence(unittest.TestCase):
             with self.assertRaises(Hold):
                 classify(Mock(log=Path(temp)),job,dict(job,signals=['old'],exclude='cash'),{},{})
 
+
+class ExternalSale(unittest.TestCase):
+    def test_snapshot_needs_cancelled_original_and_no_newer_sale(self):
+        with TemporaryDirectory() as folder:
+            service=Mock(log=Path(folder),seller="seller")
+            t="261221-123"
+            case=dict(room="room",title="request",signals=[],ids=[t],first="first")
+            job=dict(case)
+            p=dict(invoicerMgtKey="old",tradeIds=[t],invoiceeCorpNum="buyer",writeDate="20261221",totalAmount="11000")
+            h=dict(original="old",tradeIds=[t],invoiceeCorpNum="buyer",total=11000,checksum=123456,
+                   writeDate="20261222",verifiedAt="2026-12-22T14:00:00+09:00")
+            case.update(proofs=[dict(p,hometax=h)],resolve=True)
+            row=dict(p,invoicerCorpNum="seller",supplyCostTotal="10000",taxTotal="1000",stateCode=600)
+            def check(r,extra=None):
+                return classify(service,job,case,{'old':r},{t:[r]+(extra or [])})
+            verified=check(row)
+            self.assertTrue(verified['external'])
+            self.assertFalse(verified['resolve'])
+            self.assertEqual(verified['proofs'][0]['source'],'hometax')
+            for change in [dict(stateCode=304),dict(invoiceeCorpNum='other'),dict(taxTotal='2000'),dict(invoicerCorpNum='other')]:
+                with self.assertRaises(Hold):
+                    check(dict(row,**change))
+            with self.assertRaises(Hold):
+                check(row,[dict(row,stateCode=304,invoicerMgtKey='new')])
+            h['tradeIds']=['other']
+            with self.assertRaises(Hold):
+                check(row)
+            service.issue.assert_not_called()
+
 if __name__=='__main__':
     unittest.main()

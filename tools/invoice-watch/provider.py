@@ -250,7 +250,7 @@ class Service:
         require(proof_ok(info,self.seller),"팝빌 상태 확인 · 재발행 잠금")
         d=self.detail(info)
         require(d['invoicerMgtKey']==key and d['invoiceeCorpNum']==r['buyer']['corpNum']
-                and simple(d['invoiceeEmail1'])==simple(r['buyer']['email']) and d['writeDate']==r['date']
+                and simple(d.get('invoiceeEmail1') or '')==simple(r['buyer']['email']) and d['writeDate']==r['date']
                 and d['purposeType']=='영수' and gross(d)==r['amount'] and tuple(tid.split('-')) in references(d),
                 "발행 결과 불일치 · 재발행 잠금")
         proof=receipt(info)
@@ -290,12 +290,28 @@ def classify(service, job, case, sales, index):
         if case.get("exclude"):
             return dict(exclude=case['exclude'])
         if case.get("proofs"):
+            if 'expectedAmount' in case:
+                require(job.get('amount')==case['expectedAmount'],"기존 대조 후 금액 변경 확인")
             expected_keys={v["invoicerMgtKey"] for v in case["proofs"]}
             require(not any(x['stateCode']!=600 and x.get('invoicerMgtKey') not in expected_keys
                     for id in ids for x in index.get(id,[])), "팝빌 후속 문서 확인")
             proofs=[]
+            external=any('hometax' in p for p in case['proofs'])
             for p in case['proofs']:
                 row=sales.get(p['invoicerMgtKey'])
+                if 'hometax' in p:
+                    # A separately reconciled HomeTax sale is never a Popbill approval.
+                    # Keep checking the cancelled original and any newer documents.
+                    h=p['hometax']
+                    require(row and row['stateCode']==600 and row['invoicerCorpNum']==service.seller
+                        and row['invoiceeCorpNum']==p['invoiceeCorpNum']==h['invoiceeCorpNum']
+                        and row['writeDate']==p['writeDate'] and gross(row)==int(p['totalAmount'])==h['total']>0
+                        and h.get('original')==p['invoicerMgtKey'] and h.get('tradeIds')==p.get('tradeIds')
+                        and p.get('tradeIds') and h.get('checksum') and h.get('verifiedAt')
+                        and re.fullmatch(r'\d{8}',h.get('writeDate','')), "홈택스 재발급 증빙 확인")
+                    proofs.append(dict(source='hometax',key='hometax-snapshot:'+str(h['checksum']),
+                        date=h['writeDate'],amount=h['total'],verifiedAt=h['verifiedAt'],state='verified'))
+                    continue
                 require(row and proof_ok(row,service.seller) and gross(row)==int(p['totalAmount'])
                     and row['invoiceeCorpNum']==p['invoiceeCorpNum'] and row['writeDate']==p['writeDate'],
                     "팝빌 증빙 변경 확인")
@@ -308,10 +324,13 @@ def classify(service, job, case, sales, index):
                     require(p.get('tradeIds'), "합산 계산서 거래번호 확인")
                     for trade in p['tradeIds']:
                         matches=[r.get('invoicerMgtKey') for r in index.get(trade,[]) if r['stateCode']!=600]
-                        require(trade not in covered and matches==[p['invoicerMgtKey']], "합산 계산서 거래별 발행 내역 확인")
+                        if 'hometax' in p:
+                            require([r['invoicerMgtKey'] for r in index.get(trade,[])]==[p['invoicerMgtKey']],
+                                    "홈택스 재발급 거래 변경 확인")
+                        require(trade not in covered and matches==([] if 'hometax' in p else [p['invoicerMgtKey']]), "합산 계산서 거래별 발행 내역 확인")
                         covered.append(trade)
                 require(set(ids).issubset(covered), "기존 요청과 합산 거래 대조")
-                return dict(proofs=proofs,resolve=case['resolve'],ids=covered,amount=sum(p['amount'] for p in proofs))
+                return dict(proofs=proofs,external=external,resolve=not external and case['resolve'],ids=covered,amount=sum(p['amount'] for p in proofs))
             return dict(proofs=proofs,resolve=case['resolve'])
         if case.get('hold'):
             refs=case.get('covered') or ids

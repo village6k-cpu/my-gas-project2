@@ -11,6 +11,74 @@ import {notifyOwner} from './notices.mjs';
 import {digest,scan,day,withdrawals} from './capture.mjs';
 import {reconcile,targets,overviewKey,plan} from './model.mjs';
 
+import {invoiceWorkReferences} from '../../apps/today-dashboard/lib/followups/invoice-model.mjs';
+
+// Unlike customer requests, these are read-only audit sources. Never promote them
+// to an open job, issue from a flag, or write a provider receipt to a synthetic ID.
+export function monitorRows(rows,flags,previous) {
+  const existing=new Set(rows.map(w=>w.id));
+  const linked=new Set(rows.flatMap(w=>invoiceWorkReferences(w).ids));
+  const result=[...rows];
+  for (const p of previous) {
+    if (p.gap||existing.has(p.key)||p.key.startsWith('ledger:')) continue;
+    result.push({id:p.key,room_key:p.room,title:p.title,state:'dismissed',auditOnly:true,missingSource:true,
+      first_opened_at:p.first,last_activity_at:p.latest,due_at:p.due,payload:{business_key:p.ids.join(' ')}});
+  }
+  for (const f of flags) {
+    const t=f.trade_id;
+    if (!/^\d{6}-\d{3}$/.test(t)) throw Error('bad_ledger_reference');
+    if (linked.has(t)) continue;
+    linked.add(t);
+    result.push({id:'ledger:'+t,room_key:'ledger:'+t,state:'dismissed',auditOnly:true,
+      title:(f.customer_name||'거래')+' '+t+' 계산서 대조',summary:f.reason||'거래 원장과 실제 발급 결과 대조',
+      first_opened_at:f.checkout_at,last_activity_at:f.checkout_at,payload:{business_key:t}});
+  }
+  return result;
+}
+async function ledgerFlags(env,send) {
+  const key=env.SUPABASE_SERVICE_ROLE_KEY, found=[];
+  while (true) {
+    const url=new URL('/rest/v1/trades',env.SUPABASE_URL);
+    url.search=new URLSearchParams({select:'trade_id,customer_name,checkout_at,amount,proof_type,issue_status',
+      or:'(issue_status.eq.전송실패,and(proof_type.eq.세금계산서,or(issue_status.is.null,issue_status.eq.미발행,issue_status.eq.)))',
+      contract_status:'neq.취소',trade_id:'match.^[0-9]{6}-[0-9]{3}$',checkout_at:'not.is.null',
+      order:'trade_id.asc',limit:500,offset:found.length});
+    const response=await send(url,{headers:{apikey:key,Authorization:'Bearer '+key,'Accept-Profile':'village'},signal:AbortSignal.timeout(15000)});
+    if(!response.ok) throw Error('flag_read_failed');
+    const page=await response.json();
+    if(!Array.isArray(page)||page.length&&found.length&&found.at(-1).trade_id>=page[0].trade_id)throw Error('flag_read_incomplete');
+    if(!page.length)return found;
+    found.push(...page);
+  }
+}
+export function bindReceipts(report,rows,checks,results) {
+  if(!results)return report;
+  const missing=new Set(rows.filter(w=>w.missingSource).map(w=>w.id));
+  const keep=[...report.verified,...report.excluded].filter(r=>missing.has(r.key))
+    .map(r=>({...r,verified:false,reason:'기존 업무 조회 누락',urgent:true}));
+  report.verified=report.verified.filter(r=>!missing.has(r.key));
+  report.excluded=report.excluded.filter(r=>!missing.has(r.key));
+  for (const r of report.pending) {
+    const check=checks[r.key],w=rows.find(x=>x.id===r.key);
+    if(w?.missingSource){keep.push({...r,reason:'기존 업무 조회 누락',urgent:true});continue;}
+    if(!check || check.identity!==digest([r.room,r.first,r.title,[...r.signals].sort(),r.ids])){keep.push(r);continue;}
+    if(check.followup && r.gap && !w && r.reason==='대화 원문 확인' &&
+       report.verified.some(a=>a.key===check.followup&&a.room===r.room&&a.external)) {
+      report.excluded.push({...r,reason:'원문 확인 · 기존 발급에 대한 안내'});continue;
+    }
+    // Prior review only affects presentation while the same evidence still holds.
+    // Keep the underlying row and re-check it on every pass.
+    if(check.evidence!==digest([r.amount,r.reason,r.waiting])||!check.note){keep.push(r);continue;}
+    if(check.covered?.length && check.covered.every(id=>report.pending.some(a=>a.key==='ledger:'+id))){
+      report.excluded.push({...r,reason:'기존 업무의 잘못된 연결 · 실제 거래별 점검 중'});continue;
+    }
+    keep.push({...r,reviewed:true,reason:check.note,
+      waiting:check.paymentFound?false:r.waiting,paidReview:!!check.paid||r.paidReview});
+  }
+  return {...report,pending:keep};
+}
+
+
 const active=['open','in_progress','snoozed'];
 const read=(file,fallback)=>fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):fallback;
 function save(file,value) {
@@ -78,7 +146,7 @@ export async function ledger(env,rows,send=fetch) {
   for (let i=0;i<list.length;i+=200) {
     const batch=list.slice(i,i+200);
     const r=await send(url,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},
-      signal:AbortSignal.timeout(60000),body:JSON.stringify({action:'taxInvoiceWorkspace',key:getVillageGasInternalKey(env),
+      signal:AbortSignal.timeout(120000),body:JSON.stringify({action:'taxInvoiceWorkspace',key:getVillageGasInternalKey(env),
         tids:[...new Set(batch.map(t=>t.tradeId))],options:{targets:batch}})});
     if (!r.ok) throw Error('ledger_read_failed');
     const data=await r.json();
@@ -148,13 +216,21 @@ export async function run({envFile,queue,output,publishLive=false,now=new Date()
     const withdrawn=withdrawals(queue,read(path.join(output,'withdrawals.json'),[]),source.signals);
     const signals=source.signals.filter(s=>!withdrawn.has(s.key));
     stage='inbox';
-    const cutoff=Date.parse(start)-30*86400000;
-    const watched=new Set(prev.watched||[]);
-    const select=all=>all.filter(w=>active.includes(w.state)||watched.has(w.id)||Date.parse(w.first_opened_at)>=cutoff||Date.parse(w.updated_at)>=cutoff);
-    let rows=select(await db.list());
     const enabled=fs.existsSync(path.join(output,'policy.json'));
+    const audit=read(path.join(output,'audit-review.json'),{flags:[],notes:{}});
+    const flags=enabled?[...audit.flags,...await ledgerFlags(env,send)]:[];
+    const savedFlags=new Map(flags.map(f=>[f.trade_id,f]));
+    for(const f of prev.ledgerFlags||[])if(!savedFlags.has(f.trade_id))savedFlags.set(f.trade_id,f);
+    // Keep old closed requests, even after reinstallation. A missing row must never authorize issuance.
+    const history=prev.obligations||prev.pending||[];
+    const select=all=>monitorRows(all,[...savedFlags.values()],history);
+    let rows=select(await db.list());
     let results;
-    const compare=items=>applyProvider(reconcile({rows,items,signals,previous:prev.pending,now}),results);
+    const compare=items=>{
+      const report=applyProvider(reconcile({rows,items,signals,previous:prev.pending?.filter(p=>!p.key.startsWith('ledger:')),now}),results);
+      if(results)for(const r of report.verified)if(r.external)r.reason='홈택스 발행 대조 완료';
+      return bindReceipts(report,rows,audit.notes,results);
+    };
     // Recheck the ledger on a new message, closure, edit or at least every 30 minutes.
     const fingerprint=digest([targets(rows),rows.map(w=>[w.id,w.version,w.state,w.updated_at]),source.signals]);
     stage='ledger';
@@ -177,7 +253,8 @@ export async function run({envFile,queue,output,publishLive=false,now=new Date()
       delivery=await notifyOwner({dir,env,report,signals,now,send,error:failed?(enabled?'provider':'ledger'):''});
       stage='publish';
       changed=await publish(db,rows,report,now,start);
-      if (results) changed.push(...await recordProofs(db,rows,report,now));
+      if (results) changed.push(...await recordProofs(db,rows.filter(w=>!w.auditOnly),
+        {verified:report.verified.filter(r=>!r.external)},now));
       if (changed.length) {
         rows=select(await db.list());
         if (!changed.every(id=>rows.some(w=>w.id===id))) throw Error('inbox_readback_failed');
@@ -188,13 +265,14 @@ export async function run({envFile,queue,output,publishLive=false,now=new Date()
     }
     stage='save';
     const health={delivery,status:failed?(enabled?'provider_failed':'ledger_failed'):delivery?.status==='pending'?'delivery_failed':'ok',checkedAt:now,ledgerAt:snapshot?.at||null,
-      latestJournal:source.latestJournal,allChatsVerified:false,withdrawn:withdrawn.size,signals:source.signals.length,tracked:rows.length,
+      latestJournal:source.latestJournal,allChatsVerified:false,withdrawn:withdrawn.size,signals:source.signals.length,tracked:rows.filter(w=>!w.auditOnly).length,ledgerReviews:rows.filter(w=>w.auditOnly).length,
       provider:!!results,auto:report.verified.filter(r=>r.auto).length,excluded:report.excluded?.length||0,
-      ntsWaiting:report.verified.filter(r=>r.proofs?.some(p=>p.state!==304)).length,
+      ntsWaiting:report.verified.filter(r=>r.proofs?.some(p=>p.source!=='hometax'&&p.state!==304)).length,
       verified:report.verified.length,pending:report.pending.length,unlinked:report.pending.filter(x=>x.gap).length,
       repeat:report.pending.filter(x=>x.repeat).length,overdue:report.pending.filter(x=>x.overdue).length,
       changed:changed.length,ownerCard};
-    save(stateFile,{start,source,snapshot,watched:[...new Set([...watched,...rows.map(w=>w.id)])],pending:report.pending});
+    save(stateFile,{start,source,snapshot,watched:rows.filter(w=>!w.auditOnly).map(w=>w.id),ledgerFlags:[...savedFlags.values()],
+      obligations:[...report.pending,...report.verified].filter(x=>!x.gap).map(({key,room,title,ids,first,latest,due})=>({key,room,title,ids,first,latest,due})),pending:report.pending});
     save(path.join(dir,'report.json'),{...health,...report,changed});
     save(healthFile,health);
     return health;

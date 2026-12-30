@@ -31,17 +31,30 @@ export function noticePlan(previous,report,signals,now,error) {
   const auto=report.verified?.filter(r=>r.auto&&!reported.has(r.proofs[0].key))||[];
   const needsReview=report.pending.filter(r=>!r.waiting);
   if (report.providerChecked) {
-    // Service desk tracks every delivery. DM only fresh provider conflicts.
-    const conflicts=needsReview.filter(r=>/오류|불일치|반려|충돌|팝빌 증빙 변경|후속 문서 확인/.test(r.reason));
+    // Send one receipt per issue and one alert per unresolved exception.
+    const overdueNts=(report.verified||[]).filter(r=>r.proofs?.some(p=>{
+      if(p.state===304||p.source==='hometax'||!/^\d{14}$/.test(p.issuedAt||''))return false;
+      const z=p.issuedAt, next=new Date(Date.parse(z.slice(0,4)+'-'+z.slice(4,6)+'-'+z.slice(6,8)+'T17:00:00+09:00')+86400000);
+      return Date.parse(now)>=next.getTime();
+    })).map(r=>({...r,reason:'국세청 전송 지연 확인'}));
+    const conflicts=[...overdueNts,...needsReview.filter(r=>!r.reviewed&&(/오류|불일치|반려|충돌|팝빌 증빙 변경|후속 문서 확인|조회 누락/.test(r.reason)
+      || (r.overdue||r.urgent||r.repeat)&&(r.closed||r.gap||r.paidReview||r.repeat||r.urgent)))];
     const keys=new Set(previous.conflicts||[]);
-    const keyFor=r=>hash([r.key,r.reason,r.ids]);
+    const keyFor=r=>hash([r.key,r.reason,r.ids,r.amount,r.signals]);
     const fresh=conflicts.filter(r=>!keys.has(keyFor(r)) && (previous.conflicts ||
       !known.has(r.key)&&!r.signals.some(k=>known.has(k))));
     const next={...previous,lastSuccess:now,failure:null,conflicts:conflicts.map(keyFor),
       reported:[...reported,...auto.map(r=>r.proofs[0].key)]};
+    if(auto.length) {
+      const list=auto.map(r=>[r.title.replace(/[<>@\r\n]/g,' ').slice(0,38),r.ids.join(', '),r.amount.toLocaleString('ko-KR')+'원',
+        r.proofs.every(p=>p.state===304)?'국세청 성공':'국세청 결과 대기'].join(' · '));
+      const text=['세금계산서 자동 발행 완료 · '+auto.length+'건 · '+auto.reduce((n,r)=>n+r.amount,0).toLocaleString('ko-KR')+'원',
+        ...list,...(fresh.length?['별도 증빙 판단 필요 '+fresh.length+'건',...fresh.slice(0,4).map(linesFor)]:[])].join('\n');
+      return {key:hash(auto.map(r=>r.proofs[0].key).sort()),text,next};
+    }
     if(!fresh.length)return {next};
     return {key:hash(fresh.map(keyFor)),text:['계산서 발행 증빙 판단 필요 · '+fresh.length+'건',
-      ...fresh.slice(0,5).map(linesFor),'팝빌 원본을 확인하기 전에는 재발행을 보류합니다.'].join('\n'),next};
+      ...fresh.slice(0,5).map(linesFor),...(overdueNts.length?['국세청 전송 결과 확인 필요']:[]),'팝빌 원본을 확인하기 전에는 재발행을 보류합니다.'].join('\n'),next};
   }
   if (auto.length) {
     const keys=auto.map(r=>r.proofs[0].key);
