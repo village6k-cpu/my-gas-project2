@@ -78,7 +78,7 @@ export async function capture(cfg,state,now,send=rpc) {
 export async function deskSnapshot(cfg,rotate=true,db=database(cfg)){
   if(rotate) await rpc(cfg,'service_rotate',{});
   const [tasks,issues]=await Promise.all([
-    db('service_queue','id,room,trade_id,kind,phase,lane,assigned,version,next_at,deadline,priority,historical','id',
+    db('service_queue','id,room,trade_id,kind,phase,lane,assigned,version,opened,next_at,deadline,priority,historical','id',
       {phase:'neq.closed',lane:'in.(staff,decision)'}),
     db('field_quality_followups','issue_id,trade_id,due_date,stage','issue_id'),
   ]);
@@ -102,6 +102,7 @@ export function planDesk(cfg,state,shift,now,{tasks,issues},snap,sent,pending=[]
     state.liveDesk.push(id);
     for(const k of fresh)marks[k]=id;
     messages.push({recipient,id,kind:'desk',ids:[],text});
+    return id;
   };
   const due=t=>!t.next_at||Date.parse(t.next_at)<=now;
   const own=tasks.filter(t=>t.lane==='decision'&&due(t));
@@ -109,24 +110,34 @@ export function planDesk(cfg,state,shift,now,{tasks,issues},snap,sent,pending=[]
   const today=local(now).slice(0,10);
   const repairs=issues.filter(t=>t.due_date<=today||t.stage!=='촬영 재개 확인');
   const prefix=shift.key+'|';
+  const firstKey=t=>prefix+t.id+'|'+(t.next_at||'');
   const signals=staff.flatMap(t=>{
-    const k=prefix+t.id+'|'+(t.next_at||'');
+    const k=firstKey(t);
     const deadline=Date.parse(t.deadline);
     return [k,...(!t.historical&&deadline<=now+10*MIN?[k+'|soon|'+deadline]:[]),
       ...(!t.historical&&deadline<=now?[k+'|late|'+deadline]:[])];
   });
   for(const r of repairs)signals.push(prefix+'repair|'+r.issue_id);
-  if(signals.length&&now>=shift.to-20*MIN)signals.push(prefix+'close');
+  const closing=signals.length&&now>=shift.to-20*MIN;
+  const finalCheck=closing&&!known(prefix+'close');
+  if(closing)signals.push(prefix+'close');
   const late=staff.filter(t=>!t.historical&&Date.parse(t.deadline)<=now).length;
   const soon=staff.filter(t=>!t.historical&&Date.parse(t.deadline)>now&&Date.parse(t.deadline)<=now+10*MIN).length;
   const bills=staff.filter(t=>t.kind==='tax_invoice').length;
   const count=new Set(staff.map(t=>t.room)).size;
   const title=now>=shift.to-20*MIN?'퇴근 전 후속업무 인계 필수':late?'기한 경과 · 즉시 처리':soon?'10분 이내 약속 확인':'근무 중 카톡·후속업무 필수';
-  post(shift.person,signals,['🔴 *'+title+'* · '+cfg.people[shift.person].name+'님',
+  const outstanding=finalCheck?staff.filter(t=>eligible(t,shift)&&
+    sent[marks[firstKey(t)]]<=shift.to-30*MIN).map(t=>({
+      id:t.id,first:marks[firstKey(t)],deadline:t.deadline,next:t.next_at,kind:t.kind
+    })):[];
+  const staffId=post(shift.person,signals,['🔴 *'+title+'* · '+cfg.people[shift.person].name+'님',
+    ...(outstanding.length?['*마감 기록 확인 '+outstanding.length+'건* · '+local(shift.to).slice(-5)+'까지 완료 근거 또는 다음 조치와 인계 내용을 남기십시오. 반복 누락 시에만 대표에게 보고됩니다.']:[]),
     '<'+url+'|근무 후속업무 열기> · 대화 '+count+'개 / 조치 '+staff.length+'건 · 신규 기한 경과 '+late+'건 · 임박 '+soon+'건 · 고장 확인 '+repairs.length+'건',
     ...(bills?['<'+url+'?section=invoices|계산서 '+bills+'건> · 팝빌과 원문부터 대조하십시오. 기발행 건은 재발행 금지입니다. 전달 결과까지 기록하십시오.']:[]),
     '카톡 원문을 먼저 대조하십시오. 지연 예상 시 기한 전에 고객에게 진행 상황과 다음 안내 시각을 알리십시오.',
     '기존 건은 내부 대조만 하십시오. 입금 대조는 대표 전담입니다. 미완료 건은 퇴근 전 재확인 시각과 인계 내용을 반드시 남기십시오.'].join('\n'));
+  if(finalCheck&&staffId&&state.shift?.key===shift.key)
+    state.shift.deskFinal={notice:staffId,items:outstanding};
   const bank=new Set(own.map(t=>t.trade_id));
   const deposits=snap.trades.filter(t=>!bank.has(t.trade_id)&&(t.return_done||t.contract_status==='반납완료')&&
     evaluate(t,snap.money.get(t.trade_id),snap.blocked.has(t.trade_id),true,null,now,cfg.settlements)?.check);
@@ -138,4 +149,77 @@ export function planDesk(cfg,state,shift,now,{tasks,issues},snap,sent,pending=[]
   for(const k of Object.keys(marks))if(!known(k)&&!state.liveDesk.includes(marks[k])||
     (sent[marks[k]]<now-10*DAY&&/^\d{4}-/.test(k)))delete marks[k];
   return messages;
+}
+
+// A responsibility is evaluated from acknowledged sends and a fresh close-time
+// snapshot. A missing record is not evidence that a customer was ignored.
+const WEEK=7*DAY;
+function eligible(t,shift) {
+  const deadline=Date.parse(t.deadline);
+  return t.historical===false && t.lane==='staff' && t.assigned===shift.person &&
+    ['ready','working'].includes(t.phase) && t.kind!=='payment_check' &&
+    deadline>=Date.parse(t.opened) && deadline<=shift.to &&
+    (!t.next_at||Date.parse(t.next_at)<=shift.to-20*MIN);
+}
+
+export function finishShift(cfg,state,shift,now,desk,sent){
+  const batch=state.shift;
+  if(!desk||batch?.key!==shift.key||batch.finalized||now<shift.to||now>=shift.to+15*MIN)return [];
+  const {from,to,key,person}=shift;
+  // One assignment at least 30 minutes before end, followed by a distinct,
+  // delivered final reminder with at least 10 minutes left to correct it.
+  const notified=(first,last)=>first&&last&&first!==last&&sent[first]>=from&&
+    sent[first]<=to-30*MIN&&sent[last]>=to-30*MIN&&sent[last]>sent[first]&&sent[last]<=to-10*MIN;
+  const open=new Map(desk.tasks.map(t=>[t.id,t]));
+  const followups=[];
+  for(const item of batch.deskFinal?.items||[]){
+    const t=open.get(item.id);
+    if(t&&eligible(t,shift)&&t.kind===item.kind&&t.deadline===item.deadline&&t.next_at===item.next&&
+      notified(item.first,batch.deskFinal.notice))followups.push({id:t.id,kind:t.kind});
+  }
+  const returns=[];
+  for(const [id,a] of Object.entries(batch.assigned)){
+    const c=state.cases[id];
+    if(!c||c.closed||c.old||c.help||c.at>to||c.owner!==a.noticeOwner||
+       !notified(a.notice,a.final?.id)||a.final.signature!==c.signature||a.final.raw!==c.raw)continue;
+    returns.push(id);
+  }
+  batch.finalized=true;
+  const history=state.shiftReviews=(state.shiftReviews||[]).filter(r=>r.to>to-2*WEEK);
+  if(history.some(r=>r.key===key&&r.person===person))return [];
+  const review={person,key,to,returns,followups};
+  history.push(review);
+  if(!returns.length&&!followups.length)return [];
+  const recent=history.filter(r=>r.person===person&&r.to>to-WEEK);
+  const missed=recent.filter(r=>r.returns.length||r.followups.length);
+  if(missed.length<2||recent.some(r=>r.report))return [];
+  const id=review.report=key+'|repeat|'+person;
+  const lines=missed.map(r=>{
+    const bills=r.followups.filter(t=>t.kind==='tax_invoice').length;
+    return '• '+r.key.slice(5)+' 근무 시작 · 반납 '+r.returns.length+'건 / 후속업무 '+r.followups.length+'건'+
+      (bills?' (계산서 '+bills+'건 포함)':'');
+  });
+  return [{id,kind:'repeat',recipient:'owner',ids:[],expires:to+WEEK,text:[
+    '🟠 *근무 마감 기록 반복 누락* · '+cfg.people[person].name+'님 · 최근 7일 중 '+missed.length+'회',
+    ...lines,
+    '배정과 마감 알림 발송 후에도 종료 시점에 처리 또는 인계 기록이 없었습니다. 실제 고객 응대 여부는 별도 확인이 필요합니다.',
+    '남은 건은 근무자에게 계속 배정됩니다. <'+cfg.dashboard+'/follow-ups|후속업무 열기>'
+  ].join('\n')}];
+}
+
+// Reuse an existing on-duty message. The next worker only sees work that is
+// still actionable, never the previous employee's history or performance.
+export function remindCarryover(state,shift,desk,events){
+  const last=state.shiftReviews?.at(-1);
+  if(!last||last.to>shift.from||last.to<=shift.from-WEEK)return;
+  for(const m of events){
+    if(m.recipient!==shift.person)continue;
+    const carry=m.kind==='desk'?desk?.tasks.some(t=>eligible(t,shift)&&
+        (!t.next_at||Date.parse(t.next_at)<=shift.from)&&last.followups.some(f=>f.id===t.id)):
+      m.kind==='start'&&m.ids.some(id=>last.returns.includes(id));
+    if(carry){
+      m.text+='\n이전 근무에서 마감 기록이 남지 않은 건이 있습니다. 원문을 대조해 이미 처리한 건은 근거를 남기고, 남은 건은 우선 처리하십시오.';
+      state.shift.carryShown=true;
+    }
+  }
 }

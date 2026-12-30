@@ -4,7 +4,7 @@ import {fileURLToPath} from 'node:url';
 import {DatabaseSync} from 'node:sqlite';
 import {createHash} from 'node:crypto';
 import {plan, shiftAt, local, nextShift, evaluate, MIN} from './policy.mjs';
-import {capture,deskSnapshot,planDesk} from './desk.mjs';
+import {capture,deskSnapshot,planDesk,finishShift,remindCarryover} from './desk.mjs';
 import {snapshot, slackClient, saveShiftOwners} from './sources.mjs';
 
 export function store(file) {
@@ -60,7 +60,8 @@ export async function dispatch(log,slack,state,now,clock=Date.now,onlyFault=fals
         continue;
       }
       if ((m.kind==='deskFailure'&&!state.deskFailedAt)||m.kind==='report'||(m.kind==='desk'&&!state.liveDesk?.includes(m.id))) {log.skip(m.id);continue;}
-      if (!m.id.startsWith(shift.key+'|') || (m.recipient!=='owner' && now>=state.to)) {
+      const repeat=m.kind==='repeat'&&m.recipient==='owner';
+      if ((repeat?!(now<m.expires):!m.id.startsWith(shift.key+'|')) || (m.recipient!=='owner' && now>=state.to)) {
         if (m.kind==='help') {
           for (const id of m.ids) if (state.cases[id]) state.cases[id].reportedHelp=false;
           log.save(state,[],now);
@@ -96,7 +97,8 @@ export async function dispatch(log,slack,state,now,clock=Date.now,onlyFault=fals
 
 export function needsRefresh(state,shift,now,log) {
   if (state.failure || state.shift?.key!==shift.key || log.pending().length || !state.lastPoll) return true;
-  const boundaries=[shift.to-30*MIN,shift.to,...Object.values(state.cases).map(c=>c.at)];
+  if(now>=shift.to&&!state.shift.finalized)return true;
+  const boundaries=[shift.to-30*MIN,shift.to-20*MIN,shift.to,...Object.values(state.cases).map(c=>c.at)];
   const sent=log.sent();
   for (const a of Object.values(state.shift.assigned)) if (sent[a.notice]) boundaries.push(sent[a.notice]+30*MIN);
   return now>=state.lastPoll+5*MIN || boundaries.some(b=>b>state.lastPoll&&b<=now);
@@ -185,6 +187,7 @@ async function main() {
       try {
         const desk=await deskSnapshot(cfg);
         events.push(...planDesk(cfg,state,shift,now,desk,snap,log.sent(),log.pending()));
+        if(!state.shift.carryShown)remindCarryover(state,shift,desk,events);
       } catch {problem=true;console.error(local(now),'후속업무 배정 조회 확인 필요');}
       if(problem) {
         state.deskFailedAt??=now;
@@ -194,6 +197,13 @@ async function main() {
             text:'⚠️ 카톡 수집 또는 근무 후속업무 연결을 10분 이상 확인할 수 없습니다. 카카오 채널과 후속업무 원본을 직접 대조해 주세요.'});
         }
       } else delete state.deskFailedAt;
+    } else if(!state.shift.finalized) {
+      // Do not rotate the queue into the next shift before checking the work.
+      // On a failed read retry during the grace period; never infer a miss.
+      try {
+        const desk=await deskSnapshot(cfg,false);
+        events.push(...finishShift(cfg,state,shift,now,desk,log.sent()));
+      } catch {console.error(local(now),'마감 원장 재조회 필요 · 기록 누락 판정 보류');}
     }
     if (now<shift.to) await saveShiftOwners(cfg,state,snap,events);
     state.to=shift.to;

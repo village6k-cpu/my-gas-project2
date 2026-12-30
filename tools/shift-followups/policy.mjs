@@ -101,6 +101,7 @@ export function staffText(type, rows, person, cfg, until, now) {
   const old=rows.filter(r=>r.old);
   const example = nextShift(now+MIN,cfg.roster);
   return [title,deadline,...(correction?[correction]:[]),
+    ...(type==='close'&&normal.length?['이번 근무에 처리한 결과를 지금 기록하십시오. 신규 건은 조치나 인계 기록이 여러 근무에서 반복 누락될 때만 대표에게 보고됩니다.']:[]),
     ...(normal.length ? ['*우선 조치*',...normal.map(c=>rowText(c,cfg,person))] : []),
     ...(old.length ? ['*과거 기록 · 내부 대조만 하십시오. 고객 연락 금지*',...old.map(c=>rowText(c,cfg,person))] : []),
     ...(normal.length ? ['최근 건은 실물·연장·연락 이력을 먼저 확인하십시오. 실제 미회수가 확인된 건만 재연락하십시오.'] : []),
@@ -182,7 +183,10 @@ export function plan(state, snapshot, cfg, now, sent) {
       const suffix=chunk.map(c=>c.id+'@'+batch.assigned[c.id].at).join(',');
       const id=[key,kind,suffix].join('|');
       for (const c of chunk) {
-        if (kind==='start'||kind==='due') batch.assigned[c.id].notice=id;
+        const a=batch.assigned[c.id];
+        if (kind==='start'||kind==='due') {a.notice=id;a.noticeOwner=c.owner;}
+        if (kind==='close'&&!c.old&&c.owner===a.noticeOwner)
+          a.final={id,signature:c.signature,raw:c.raw};
       }
       emit(kind,person,chunk,staffText(kind,chunk,person,cfg,deadline,now),suffix);
     });

@@ -103,4 +103,36 @@ begin
  assert (select resolution_evidence?'popbill' from public.work_items_v2 where id=k);
  assert village.service_brief() ? 'counts';
 end $$;
+-- Historical references in an incoming work item cannot become pre-opening deadlines.
+insert into public.work_items_v2(room_key,title,due_at,priority) values
+ ('chat:100001','잘못된 과거 기한',now()-interval '11 months','urgent'),
+ ('chat:100002','지켜야 하는 약속',now()+interval '8 minutes','normal');
+insert into public.work_items_v2(room_key,title,first_opened_at,created_at,due_at)
+ values('chat:100003','실제 기한 지남',now()-interval '1 day',now()-interval '1 day',now()-interval '2 hours');
+\ir ../../../supabase/migrations/20261230060739_service_deadlines.sql
+do $$
+declare x village.service_tasks; expected timestamptz; k uuid;
+begin
+ select least(ends,now()+interval '15 min') into expected from village.service_shift(now());
+ select * into strict x from village.service_tasks where room='chat:100001';
+ assert x.deadline=expected, 'invalid existing deadline was not repaired';
+ assert (select due_at<first_opened_at from public.work_items_v2 where room_key=x.room);
+ assert (select deadline=now()+interval '8 minutes' from village.service_tasks where room='chat:100002');
+ assert (select deadline=now()-interval '2 hours' from village.service_tasks where room='chat:100003');
+ update public.work_items_v2 set version=version+1 where room_key=x.room;
+ assert (select deadline=expected from village.service_tasks where id=x.id), 'source replay undid repair';
+ insert into public.work_items_v2(room_key,title,priority,due_at)
+ values('chat:100004','과거 일정 대조','urgent',now()-interval '1 day') returning id into k;
+ select * into strict x from village.service_tasks where room='chat:100004';
+ assert x.deadline=expected, 'past due applied during insertion';
+ update public.work_items_v2 set due_at=now()+interval '2 minutes' where id=k;
+ update public.work_items_v2 set due_at=now()-interval '1 day' where id=k;
+ assert (select deadline=least(expected,now()+interval '2 minutes') from village.service_tasks where id=x.id);
+ insert into public.work_items_v2(room_key,title,due_at,actionable_at)
+ values('chat:100005','다음 근무부터 처리',now()-interval '4 days',now()+interval '1 day');
+ assert (select deadline>=now()+interval '1 day' from village.service_tasks where room='chat:100005');
+ k:=village.service_intake(null,'late-capture','chat:100006',null,'고객 답변 확인','수집 대기 후 등록',now()-interval '5 min','channel');
+ assert (select deadline=expected from village.service_tasks where id=k);
+ assert not has_function_privilege('authenticated','village.service_source(public.work_items_v2)','EXECUTE');
+end $$;
 rollback;
