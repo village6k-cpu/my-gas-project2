@@ -26,6 +26,14 @@ async function readEvents(db: Db, scope: string) {
 
 async function inspect(db: Db, tradeId: string, staff: string) {
   const day = koreaDay(new Date().toISOString());
+  if (tradeId === "shop") {
+    const rows = await readEvents(db, "shop:" + day);
+    const data: QualityData = {
+      tradeId, staff, day, snapshot: day, customer: "", checkout: "", items: [], required: [],
+      returned: false, prepBlock: "", ...foldEvents(rows, day, day),
+    };
+    return { data, t: null };
+  }
   const [tradeRow, lines, events, shop] = await Promise.all([
     db.from("trades").select("*").eq("trade_id", tradeId).maybeSingle(),
     db.from("schedule_items").select("*", { count: "exact" }).eq("trade_id", tradeId)
@@ -46,6 +54,8 @@ async function inspect(db: Db, tradeId: string, staff: string) {
     ...inventory, ...foldEvents([...events, ...shop], snapshot, day),
   };
   if (t.contractStatus === "취소") data.prepBlock = "취소된 거래입니다.";
+  if (t.setupDone && !data.returned && !data.prepBlock && t.packing?.phase !== "draft"
+      && Number.isFinite(Date.parse(t.returnAt))) data.handoffAt = t.returnAt;
   return { data, t };
 }
 
@@ -64,14 +74,14 @@ async function closing(db: Db, tradeId: string, staff: string, snapshot: string,
       .order("revision", { ascending: false }).limit(1).maybeSingle(),
   ]);
   if (balance.error || promises.error || incident.error || review.error) throw new Error("마감 자료");
-  if (!fresh || fresh.data.snapshot !== snapshot || fresh.data.revision !== revision) return conflict();
+  if (!fresh?.t || fresh.data.snapshot !== snapshot || fresh.data.revision !== revision) return conflict();
   const incidentOpen = !!incident.data && (incident.data.evidence_hash !== review.data?.evidence_hash ||
     !["해결", "제외"].includes(review.data?.state));
   const { t, data } = fresh;
   const error = resultBlock(t, data, ledger.accounts[0], balance.data, process.env.PAYMENT_LEDGER_ENABLED === "true", promises.data, incidentOpen);
   if (error) return json({ error }, 422);
   const proof = t.proofType === "미발행" ? "카드 결제" : `결제와 ${t.proofType} 발행`;
-  const draft = `안녕하세요, ${data.customer}님. 빌리지입니다.\n대여하신 장비가 모두 반납됐습니다. 대여료 ${t.amount!.toLocaleString("ko-KR")}원 ${proof}도 확인했습니다.\n이용해 주셔서 감사합니다.`;
+  const draft = `안녕하세요, ${data.customer}님. 빌리지입니다.\n대여하신 장비가 모두 반납됐습니다. 대여료 ${t.amount!.toLocaleString("ko-KR")}원 ${proof}도 확인했습니다.\n이번 대여는 모두 마무리됐습니다. 이용해 주셔서 감사합니다.`;
   return json({ ...data, draft });
 }
 
@@ -81,7 +91,7 @@ async function handle(req: NextRequest, write: boolean) {
     if (!user) return json({ error: "직원 로그인이 필요합니다." }, 401);
     const body = write ? await req.json().catch(() => null) : null;
     const tradeId = write ? body?.tradeId : req.nextUrl.searchParams.get("tradeId");
-    if (typeof tradeId !== "string" || !/^\d{6}-\d{3}$/.test(tradeId)) return json({ error: "거래번호를 확인해 주세요." }, 400);
+    if (typeof tradeId !== "string" || (tradeId !== "shop" && !/^\d{6}-\d{3}$/.test(tradeId))) return json({ error: "거래번호를 확인해 주세요." }, 400);
     const db = getInventoryAuditServiceClient();
     const roster = await db.from("return_staff").select("staff_key,display_name")
       .eq("auth_id", user.id).eq("active", true).maybeSingle();
@@ -93,12 +103,18 @@ async function handle(req: NextRequest, write: boolean) {
     const { t, data } = current;
     if (!write) return json(data);
     const shop = body.action === "shop";
+    if (!t && !shop) return json({ error: "매장 정리 항목만 기록할 수 있습니다." }, 400);
     const revision = shop ? data.shopRevision : data.revision;
     if (body.revision !== revision || (shop ? body.day !== data.day : body.snapshot !== data.snapshot)) return conflict();
     if (body.action === "draft") {
-      if (!t.returnDone || body.reviewed !== true) return json({ error: "반납 완료와 대화 내 약속을 확인해 주세요." }, 422);
+      if (!t?.returnDone || body.reviewed !== true) return json({ error: "반납 완료와 대화 내 약속을 확인해 주세요." }, 422);
       return closing(db, tradeId, display_name, data.snapshot, revision).catch(() =>
         json({ error: "마감 자료 조회 실패로 초안을 보류합니다. 다시 확인해 주세요." }, 503));
+    }
+    if (body.action === "handoff") {
+      if (!data.handoffAt || body.handoffAt !== data.handoffAt)
+        return json({ error: "반출 기록과 반납 시간을 다시 확인해 주세요." }, 409);
+      return json(data);
     }
     if (body.action === "print") {
       if (!canPrint(data)) return json({ error: "점검이 모두 기록된 뒤 출력할 수 있습니다." }, 422);
@@ -113,7 +129,7 @@ async function handle(req: NextRequest, write: boolean) {
     if (body.action === "issue") {
       const first = body.stage === STAGES[0];
       const history = data.issues.find(entries => entries[0].issue_id === body.issueId);
-      if (!STAGES.includes(body.stage) || note.length < 2 || (first && (body.issueId || t.contractStatus === "취소")) ||
+      if (!STAGES.includes(body.stage) || note.length < 2 || (first && (body.issueId || !t || t.contractStatus === "취소")) ||
           (!first && (!history || history.at(-1)?.state === RESOLVED)))
         return json({ error: "고장 건과 실제 조치 내용을 확인해 주세요." }, 422);
       if (body.stage === RESOLVED && history && (history.length < 2 || data.day < koreaDay(history[0].created_at, 1)))

@@ -37,6 +37,8 @@ const { ScheduleCard } = component('ScheduleCard.tsx', {
   '@/lib/data/store': { ensureTradePhotos() {}, setKakaoConversationChecked() {}, toggleReturn() {}, toggleSetup() {} },
   './TradeNotes': { TradeNotes },
   ...Object.fromEntries(['FieldQuality', 'CustomerContinuity', 'ReturnOwner', 'HandoverChecklist', 'RiskPanel', 'PhotoStrip', 'PaymentControls', 'MyReservationLinkButton', 'CustomerSheet', 'TradeActions'].map(name => [`./${name}`, { [name]: Empty }])),
+  './FieldQuality': { FieldQuality: ({initialSection}) => '현장도구-' + initialSection },
+  './CustomerContinuity': { CustomerContinuity: () => '대여이력패널' },
   './PaymentControls': { PaymentControls: () => React.createElement('div', {'data-testid':'payment-controls'}, '계약서 열기') },
   './icons': { Check: Empty, ChevronRight: Empty, Phone: Empty },
 });
@@ -125,4 +127,19 @@ for (const phase of ['checkout', 'checkin']) {
 test('같은 공통 메모와 이전 인계 기록은 중복하지 않는다', () => {
   const html = render(TradeNotes, {trade: {...trade, packing: {note: trade.noteCheckout}}, phase:'checkout', showAdd:true});
   assert.equal(html.split(trade.noteCheckout).length - 1, 1);
+});
+
+test('일정 목록에는 보조 메뉴가 없고 펼친 카드에는 단계별 동작만 나온다', () => {
+  const card = (tab, defaultOpen, returnDone = false) => render(ScheduleCard, {
+    trade: { ...trade, returnDone }, date: '2026-10-16', tab, defaultOpen,
+  });
+  for (const tab of ['checkout', 'checkin']) {
+    assert.doesNotMatch(card(tab, false), /현장도구|대여이력패널/);
+    assert.doesNotMatch(card(tab, true), /현장도구-shop|대여이력패널/);
+    assert.match(card(tab, true), /현장도구-issue/);
+  }
+  assert.match(card('checkout', true), /현장도구-prep/);
+  assert.doesNotMatch(card('checkout', true), /현장도구-draft/);
+  assert.doesNotMatch(card('checkin', true), /현장도구-draft|현장도구-prep/);
+  assert.match(card('checkin', true, true), /현장도구-draft/);
 });

@@ -54,12 +54,13 @@ export interface QualityData {
   shop: Record<string, FieldEvent>;
   issues: FieldEvent[][];
   draft?: string;
+  handoffAt?: string;
 }
 export type QualityCommand =
   | { action: "prep" | "shop"; topic: string; state: CheckState; note?: string }
   | { action: "issue"; issueId?: string; stage: string; note: string }
   | { action: "draft"; reviewed: boolean }
-  | { action: "print" };
+  | { action: "print" | "handoff" };
 
 export function koreaDay(iso: string, addDays = 0) {
   return new Date(Date.parse(iso) + (9 + addDays * 24) * 3600000).toISOString().slice(0, 10);

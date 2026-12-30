@@ -19,7 +19,7 @@ const packing = load("lib/domain/packing.ts", { "./packingCatalog": load("lib/do
 const status = load("lib/domain/status.ts", { "./packing": packing });
 const domain = load("lib/domain/fieldQuality.ts", { "./packing": packing, "./status": status });
 const mappers = load("lib/data/mappers.ts");
-const { InspectionCard } = load("components/FieldQuality.tsx", { "@/lib/data/authFetch": {}, "@/lib/domain/fieldQuality": domain });
+const { InspectionCard, HandoffSlip } = load("components/FieldQuality.tsx", { "@/lib/data/authFetch": {}, "@/lib/domain/fieldQuality": domain });
 const tradeId = "261229-999";
 const checkout = "2026-12-29T08:00:00+09:00";
 
@@ -71,7 +71,7 @@ function harness() {
       return { success: true, accounts: [bill] };
     } },
   });
-  ctx.get = () => api.GET({ nextUrl: new URL("https://unit.test/?tradeId=" + tradeId) });
+  ctx.get = (id = tradeId) => api.GET({ nextUrl: new URL("https://unit.test/?tradeId=" + id) });
   ctx.read = async () => (await ctx.get()).json();
   ctx.post = (data, command) => api.POST({ json: async () => ({
     tradeId, day: data.day, snapshot: data.snapshot, revision: command.action === "shop" ? data.shopRevision : data.revision, ...command,
@@ -209,4 +209,49 @@ test("동봉 품목은 포장표에서 한 번만 합산하고 미점검·미확
   assert.match(domain.fieldInventory(t).prepBlock, /구성품/);
   t.packing.entries[0].unresolved = true;
   assert.match(domain.fieldInventory(t).prepBlock, /구성품/);
+});
+
+test("마감의 매장 정리는 예약 없는 날에도 가능하고 다른 거래 기록을 허용하지 않는다", async () => {
+  const h = harness();
+  h.tables.trades = [];
+  const get = async () => (await h.get("shop")).json();
+  const info = await get();
+  assert.equal(info.tradeId, "shop");
+  const save = { action: "shop", tradeId: "shop", topic: "front", state: "확인" };
+  assert.equal((await h.post(info, save)).status, 200);
+  assert.equal((await get()).shop.front.staff_name, "점검자");
+  assert.equal((await h.post(info, save)).status, 409);
+  for (const action of ["issue", "prep", "draft", "handoff", "print"]) {
+    assert.equal((await h.post(info, { action, tradeId: "shop" })).status, 400);
+  }
+  assert.equal(h.events.length, 1);
+  h.staff.active = false;
+  assert.equal((await h.get("shop")).status, 403);
+});
+
+test("인수표는 반출 뒤 실제 품목과 반납 예정만 인쇄하고 점검 완료를 주장하지 않는다", async () => {
+  const h = harness();
+  const print = data => h.post(data, { action: "handoff", handoffAt: data.handoffAt });
+  const render = data => renderToStaticMarkup(React.createElement(HandoffSlip, { data }));
+  h.trade.return_at = "2026-12-31T10:00:00+09:00";
+  const before = await h.read();
+  assert.equal(render(before), "");
+  assert.equal((await print(before)).status, 409);
+  h.trade.setup_done = true;
+  const data = await h.read(), response = await print(data);
+  assert.equal(response.status, 200);
+  const html = render(await response.json());
+  assert.match(html, /교체 삼각대/);
+  assert.match(html, /× 2/);
+  assert.match(html, /반납 예정/);
+  assert.doesNotMatch(html, /제외 대상|고객연락처|점검자|점검 완료/);
+  assert.equal((await h.post(data, { action: "print" })).status, 422);
+  h.trade.return_at = "2026-12-31T12:00:00+09:00";
+  assert.equal((await print(data)).status, 409);
+  const current = await h.read();
+  h.item.actual_taken_qty = 1;
+  assert.equal((await print(current)).status, 409);
+  h.trade.return_done = true;
+  assert.equal(render(await h.read()), "");
+  assert.equal(h.events.length, 0);
 });

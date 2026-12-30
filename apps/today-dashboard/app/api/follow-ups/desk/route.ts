@@ -20,11 +20,32 @@ export async function GET(req:NextRequest) {
   if(!["brief","home","staff","decision","legacy","archive","waiting","closed"].includes(view)
      ||search.length>70||!Number.isInteger(page)||page<0||page>3000) return bad();
   try {
-    const {data,error}=await getInventoryAuditServiceClient().rpc("service_inbox",{
-      p_actor:user.id,p_view:view,p_page:page,p_search:search,
+    const db = getInventoryAuditServiceClient();
+    const read = (index: number) => db.rpc("service_inbox", {
+      p_actor: user.id, p_view: view, p_page: index, p_search: search,
     });
-    if(error) return reject(error.code,error.message);
-    return data?.who ? reply(data) : reject("","");
+    // 직원 화면은 여러 페이지에 흩어진 고객 요청을 먼저 모은다. 과거 기록은 기존 단위로 조회한다.
+    const groupSize = q.get("group") === "shift" ? 8 : 1;
+    const batch = view === "staff" ? groupSize : 1;
+    const start = page * batch;
+    if (start > 3000) return bad();
+    const { data, error } = await read(start);
+    if (error) return reject(error.code,error.message);
+    if (!data?.who) return reject("","");
+    const size = 18;
+    const pages = view === "home" && page === 0 && data.view === "staff" ? groupSize : batch;
+    const end = Math.min(start + pages, Math.ceil(data.total / size));
+    if (end <= start + 1) return reply({ ...data, pageSize: size * pages });
+    const rest = await Promise.all(Array.from({ length: end - start - 1 }, (_, i) => read(start + i + 1)));
+    for (const part of rest) {
+      if (part.error) return reject(part.error.code, part.error.message);
+      if (part.data?.who !== data.who || part.data?.view !== data.view || part.data?.total !== data.total)
+        return reject("40001", "");
+      data.cards.push(...part.data.cards);
+    }
+    const rooms = new Set(data.cards.map((card: { room: string }) => card.room));
+    if (rooms.size !== Math.min(size * pages, data.total - start * size)) return reject("40001", "");
+    return reply({ ...data, pageSize: size * pages });
   } catch {return reject("","");}
 }
 export async function POST(req:NextRequest) {

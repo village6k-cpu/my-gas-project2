@@ -14,7 +14,6 @@ import { Check, ChevronRight, Phone } from "./icons";
 import { ReturnOwner } from "./ReturnOwner";
 import { TradeNotes } from "./TradeNotes";
 import { TradeActions } from "./TradeActions";
-import { CustomerContinuity } from "./CustomerContinuity";
 import { FieldQuality } from "./FieldQuality";
 
 const STATUS_BADGE: Record<string, string> = {
@@ -37,6 +36,18 @@ function displayPhase(t: Trade, date: string, tab: TabKey): "checkout" | "checki
   return new Date(t.checkoutAt) <= new Date(`${date}T23:59:59`) ? "checkin" : "checkout";
 }
 
+// 이미 펼친 품목에서만 해당 장비의 마지막 확인 동작을 짚어 준다.
+function prepHint(trade: Trade) {
+  if (trade.setupDone) return "장비 인수표";
+  const categories = new Set(trade.equipments.filter(e => e.checkoutState !== "excluded").map(e => e.category));
+  if (categories.has("바디") && categories.has("렌즈")) return "녹화 테스트 · 렌즈 앞뒤 확인";
+  if (categories.has("바디")) return "녹화 테스트 · 배터리 잔량 확인";
+  if (categories.has("렌즈")) return "렌즈 앞뒤와 캡 확인";
+  if (categories.has("모니터")) return "화면과 입력 신호 확인";
+  if (categories.has("케이블·라인")) return "케이블 규격과 접촉 확인";
+  return "수량과 작동 상태 확인";
+}
+
 // React.memo: 스토어 emit(저장 토스트·내부 동기화 등)마다 그날의 카드 수십 장이
 // 통째로 재렌더되는 것을 막는다. props가 전부 원시값 + 스토어의 안정 참조(trade)라
 // 기본 얕은 비교로 충분하다 — mutateTrade는 변경된 거래만 새 참조로 만든다.
@@ -44,11 +55,13 @@ export const ScheduleCard = memo(function ScheduleCard({
   trade,
   date,
   tab,
+  onFinished,
   defaultOpen = false,
 }: {
   trade: Trade;
   date: string;
   tab: TabKey;
+  onFinished?: (value: { tradeId: string; phase: 'checkout' | 'checkin' } | null) => void;
   defaultOpen?: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
@@ -87,13 +100,13 @@ export const ScheduleCard = memo(function ScheduleCard({
   const overdue = !trade.returnDone && new Date(trade.returnAt) < new Date(`${date}T00:00:00`);
 
   async function handleDoneToggle() {
-    if (memoBlocked) return;
+    if (memoBlocked || completing) return;
     if (isCheckout) {
-      if (completing) return;
       setCompleting(true); setCompletionError("");
       try {
         const result = await toggleSetup(trade.tradeId);
         if (!result.ok) { setCompletionError(result.error); setOpen(true); }
+        else onFinished?.(completionRecorded ? null : { tradeId: trade.tradeId, phase });
       } catch (error) {
         setCompletionError(error instanceof Error ? error.message : "반출 완료 처리 실패"); setOpen(true);
       } finally { setCompleting(false); }
@@ -101,11 +114,11 @@ export const ScheduleCard = memo(function ScheduleCard({
     }
     // 완료 버튼 자체가 직원의 명시적 판단이다. 개별 수량 입력을 추가로 강제하지 않는다.
     // 입력하지 않은 상세 기록은 채우지 않고, 완료 의도만 내구 outbox에 남긴다.
-    if (completing) return;
     setCompleting(true); setCompletionError("");
     try {
       const result = await toggleReturn(trade.tradeId, { force: true });
       if (!result.ok) { setCompletionError(result.error); setOpen(true); }
+      else onFinished?.(completionRecorded ? null : { tradeId: trade.tradeId, phase });
     } catch (error) {
       setCompletionError(error instanceof Error ? error.message : "반납 완료 처리 실패"); setOpen(true);
     } finally { setCompleting(false); }
@@ -182,7 +195,6 @@ export const ScheduleCard = memo(function ScheduleCard({
         <TradeActions trade={trade} compact />
       </div>
 
-      <CustomerContinuity key={trade.tradeId} tradeId={trade.tradeId} customerName={trade.customerName} phone={trade.customerPhone} />
       {!isCheckout && <ReturnOwner key={trade.tradeId} tradeId={trade.tradeId} expanded={open} />}
 
       {/* 전체메모는 접힘 여부와 관계없이 완료 버튼보다 먼저 읽는다. */}
@@ -236,10 +248,6 @@ export const ScheduleCard = memo(function ScheduleCard({
           </label>
         </div>
       )}
-
-      <div className="px-4 pl-5 pt-2">
-        <FieldQuality key={trade.tradeId} tradeId={trade.tradeId} />
-      </div>
 
       {/* 진행 + 토글 */}
       <div className="flex items-center gap-2.5 px-4 pl-5 pt-3">
@@ -302,6 +310,11 @@ export const ScheduleCard = memo(function ScheduleCard({
       {open && (
         <div className="px-4 pl-5 pt-1">
           <HandoverChecklist trade={trade} phase={phase} />
+          <div className="mt-2 border-t border-line/60">
+            {isCheckout && !trade.returnDone && <FieldQuality key={trade.tradeId+"prep"} tradeId={trade.tradeId} initialSection="prep" hint={prepHint(trade)} />}
+            {!isCheckout && trade.returnDone && <FieldQuality key={trade.tradeId+"draft"} tradeId={trade.tradeId} initialSection="draft" />}
+            <FieldQuality key={trade.tradeId+"issue"} tradeId={trade.tradeId} initialSection="issue" />
+          </div>
           <RiskPanel warnings={trade.riskWarnings} phase={phase} equipments={trade.equipments} />
         </div>
       )}
