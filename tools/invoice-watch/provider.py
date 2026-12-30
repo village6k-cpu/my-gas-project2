@@ -297,6 +297,22 @@ def classify(service, job, case, sales, index):
     if case:
         require(all(case[k]==job[k] for k in ['room','title','ids','first']) and
                 case['signals']==sorted(job['signals']),"새 요청 또는 업무 변경 확인")
+        # A reviewed HomeTax original has no Popbill management key. Never send it
+        # through issue(), even if the sheet still says "failed" or "unissued".
+        if 'directHometax' in case:
+            h=case['directHometax']
+            approval=h.get('approval','')
+            require(tid and h.get('tradeId')==tid and not index.get(tid)
+                    and h.get('seller')==service.seller and valid_number(h.get('buyer',''))
+                    and h.get('total')==job.get('amount') and h['total']>0
+                    and h.get('verifiedAt') and re.fullmatch(r'\d{8}-\d{8}-\d{8}',approval)
+                    and approval[:8]==h.get('writeDate'), "홈택스 직접 발급 증빙 변경 확인")
+            require(item and item.get('tradeId')==tid and item.get('amount')==h['total']
+                    and (item.get('buyer') or {}).get('corpNum') in (*EMPTY,h['buyer']),
+                    "홈택스 직접 발급 거래·금액·사업자 확인")
+            proof=dict(source='hometax',key='hometax:'+approval,date=h['writeDate'],
+                       amount=h['total'],verifiedAt=h['verifiedAt'],state='verified')
+            return dict(proofs=[proof],external=True,resolve=False)
         if case.get("exclude"):
             return dict(exclude=case['exclude'])
         if case.get("proofs"):

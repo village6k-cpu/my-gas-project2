@@ -148,6 +148,31 @@ class Evidence(unittest.TestCase):
 
 
 class ExternalSale(unittest.TestCase):
+    def test_direct_sale_is_a_snapshot_not_a_popbill_call(self):
+        with TemporaryDirectory() as folder:
+            service=Mock(log=Path(folder),seller="seller")
+            tid="261221-123"
+            job=dict(ids=[tid],room="r",title="t",signals=[],first="1",amount=11000,
+                     item=dict(tradeId=tid,amount=11000,buyer={}))
+            sale=dict(approval="20261230-10261230-12345678",seller="seller",buyer="1234567891",
+                      tradeId=tid,writeDate="20261230",total=11000,verifiedAt="2026-12-30T13:00:00+09:00")
+            case=dict(job,directHometax=sale)
+            result=classify(service,job,case,{}, {})
+            self.assertTrue(result['external'])
+            self.assertFalse(result['resolve'])
+            self.assertEqual(result['proofs'][0]['source'],'hometax')
+            for bad in (dict(job,amount=10000),dict(job,signals=['new']),
+                        dict(job,item=dict(job['item'],buyer={'corpNum':'8888888888'}))):
+                with self.assertRaises(Hold):
+                    classify(service,bad,case,{}, {})
+            for change in (dict(seller='other'),dict(total=9000),dict(tradeId='261221-124'),
+                           dict(approval='invalid'),dict(writeDate='20261220')):
+                with self.assertRaises(Hold):
+                    classify(service,job,dict(case,directHometax=dict(sale,**change)),{}, {})
+            with self.assertRaises(Hold):
+                classify(service,job,case,{}, {tid:[{'stateCode':304}]})
+            service.issue.assert_not_called()
+
     def test_snapshot_needs_cancelled_original_and_no_newer_sale(self):
         with TemporaryDirectory() as folder:
             service=Mock(log=Path(folder),seller="seller")
