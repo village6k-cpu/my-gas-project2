@@ -73,6 +73,10 @@ test('공급가액 마감은 실입금액과 잔액을 구분하고 미확정이
   const {SmsEvidence}=setup();
   const data={name:'테스트고객',trade:'261230-001',balance:0,checked:'2026-12-30T04:20:00Z',review:false,rows:[],paidAmount:332000};
   const show=changes=>renderToStaticMarkup(React.createElement(SmsEvidence,{data:{...data,...changes}}));
+  const invoice=show({supplyAdjustment:33200,vatRequested:true});
+  assert.match(invoice,/부가세 33,200원/);assert.doesNotMatch(invoice,/정산 완료/);
+  const vat=show({vatReceived:true,paidAmount:365200});
+  assert.match(vat,/부가세 포함 365,200원 입금 확인/);
   const paid=show({supplyAdjustment:33200});
   for(const label of ['공급가액 정산 완료','원청구액 365,200원','실입금 332,000원','남은 금액 0원'])assert(paid.includes(label));
   assert(!paid.includes('일치하는 입금 문자가 없습니다'));

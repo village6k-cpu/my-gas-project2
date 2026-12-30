@@ -5,7 +5,7 @@ import {authFetch} from "@/lib/data/authFetch";
 import {BankSms} from "./BankSms";
 
 type Deposit={id:string;at:string;amount:number;sender:string;named:boolean};
-type Result={trade:string;name:string;balance:number;revision:number;ready:boolean;paid:boolean;rows:Deposit[]};
+type Result={trade:string;name:string;balance:number;revision:number;ready:boolean;paid:boolean;vat?:number;invoiceRequested?:boolean;rows:Deposit[]};
 const won=(n:number)=>n.toLocaleString("ko-KR")+"원";
 const input="w-full rounded-xl border border-line bg-white p-2 text-base font-normal text-ink";
 const button="tap rounded-xl bg-ink px-3 py-2 text-sm font-bold text-white disabled:opacity-40";
@@ -26,6 +26,7 @@ export function BankCheck({tradeId="",onSaved,onsite=false}:{tradeId?:string;onS
       if(!res.ok){setInfo(data.error||"원장을 다시 확인하세요.");return;}
       if(!row){setResult(data);return;}
       setInfo(data.pending?"수납을 저장했습니다. 장부 반영이 끝날 때까지 다시 연결하거나 영수 발행하지 마세요.":
+        result?.vat?(result.invoiceRequested?"부가세 연결 완료. 계산서 요청에서 발행·전달 상태를 확인하세요.":"부가세 연결 완료. 계산서는 요청이 있을 때만 처리하세요."):
         data.balance===0?"완납 확인. 계산서 요청과 고객 안내를 확인하세요.":"수납을 저장했습니다. 남은 금액 "+won(data.balance));
       onSaved?.();
     }catch{reset();setInfo("응답을 확인하지 못했습니다. 다시 연결하기 전에 원장을 조회하세요.");}
@@ -45,18 +46,19 @@ export function BankCheck({tradeId="",onSaved,onsite=false}:{tradeId?:string;onS
         <input className={input} aria-label="고객이 알려 준 입금자명" disabled={busy} value={sender} maxLength={64}
           placeholder="다른 이름으로 입금했다면 입금자명" onChange={e=>{reset();setSender(e.target.value);}}/>
         {!onsite&&<button type="button" className={button} disabled={busy||!valid} onClick={()=>void check()}>은행 원장 조회</button>}
-        {result&&<><p className="font-bold">{result.name} · {result.trade} · {result.paid?"정산 완료":"잔액 "+won(result.balance)}</p>
+        {result&&<><p className="font-bold">{result.name} · {result.trade} · {result.vat?"부가세 "+won(result.vat)+" 대조":result.paid?"정산 완료":"잔액 "+won(result.balance)}</p>
           {!result.paid&&(!result.ready?<p>장부 반영 대기 또는 금액 불일치입니다. 고객에게 결제를 요청하지 마세요.</p>:
+           !result.rows.length&&result.vat?<p>부가세와 일치하는 입금이 아직 없습니다. 다른 이름이면 입금자명을 입력해 다시 조회하세요. 중복 입금을 요청하지 마세요.</p>:
            !result.rows.length?<p>연결할 입금이 아직 없습니다. 입금 시각과 이름을 확인하고 다시 조회하세요. 조회되지 않아도 미수로 단정하지 마세요.</p>:
             result.rows.map(r=><label key={r.id} className="flex items-center gap-2 rounded-xl bg-paper p-3">
              <input type="radio" checked={r.id===pick?.id} disabled={busy} onChange={()=>{select(r);setNote("");}}/>
              <span>{r.sender} · <b>{won(r.amount)}</b><br/>{new Date(r.at).toLocaleString("ko-KR",{timeZone:"Asia/Seoul"})}
-             {!r.named&&" · 다른 입금자"}{r.amount*11===result.balance*10?" · 공급가액 일치 · 증빙·후불·분할 확인":r.amount<result.balance&&" · 부분입금"}</span></label>))}
+             {!r.named&&" · 다른 입금자"}{result.vat?" · 부가세 일치":r.amount*11===result.balance*10?" · 공급가액 일치 · 증빙·후불·분할 확인":r.amount<result.balance&&" · 부분입금"}</span></label>))}
           {pick&&<><p>카톡 원문에서 거래번호, 입금자, 입금 시각과 금액을 모두 대조하세요. 합산·중복·불일치 건은 연결하지 마세요.</p>
           <textarea className={input} maxLength={300} disabled={busy} value={note} placeholder="확인한 근거를 8자 이상 적어 주세요"
             onChange={e=>setNote(e.target.value)}/>
           <button type="button" className={button} disabled={busy||note.trim().length<8}
-            onClick={()=>void check(pick)}>{result.trade}에 {won(pick.amount)} 연결</button></>}
+            onClick={()=>void check(pick)}>{result.trade}에 {result.vat?"부가세 ":""}{won(pick.amount)} 연결</button></>}
         </>}
         {info&&<p role="status" className="rounded-xl bg-paper p-3">{info}</p>}
       </section>
