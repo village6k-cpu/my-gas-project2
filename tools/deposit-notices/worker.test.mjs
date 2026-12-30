@@ -95,3 +95,114 @@ test('수납 재시도는 Slack과 독립적이고 동기화 실패 시 다음 �
     await retryBank(db,now+360000,run);assert.equal(calls,3);
   }finally{db.close();}
 });
+
+import {notifySMS,enableSMS,ledgerProof} from './worker.mjs';
+import {createHash} from 'node:crypto';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+const first=row({ending:'872333111'});
+function incoming(receipt=first,change={}) {
+  const at=Math.floor(Date.parse(receipt.occurred_at)/60000)*60000;
+  return {at,received:at+8000,amount:receipt.amount,sender:receipt.sender,proof:ledgerProof(receipt),...change};
+}
+function live(){
+  const f=setup();
+  enableSMS(f.db,seed);
+  f.env.rows=async()=>[first];
+  f.client.verify=async()=>{};
+  f.send=(list=[incoming()])=>notifySMS(f.env,{suffix:account.slice(-6),deposits:list});
+  return f;
+}
+
+test('맥 문자 직후 은행 원장을 기다리지 않고 전송, 원장 수집·문자 재수집시 한 번만 표시',async()=>{
+  const f=live();
+  assert.equal(ledgerProof(first),createHash('sha256').update('12/30 12:34|4321|872333111').digest('hex'));
+  const bank=f.env.rows;
+  f.env.rows=()=>assert.fail('must not wait for ledger');
+  assert.equal((await f.send()).confirmed,1);
+  const text=f.chat[0].text;
+  assert.match(text,/입금 4,321원 — 가상고객/);
+  assert.match(text,/입금 문자/);
+  assert.doesNotMatch(JSON.stringify(f.chat),/872333111|0000000000001/);
+  f.env.rows=bank;
+  await run(f.env);await run(f.env);await f.send();
+  assert.equal(f.chat.length,1);
+  assert.equal(f.db.prepare('select count(*) n from notice_links where receipt_id=?').get(first.id).n,1);
+  assert.doesNotMatch(JSON.stringify(f.db.prepare('select * from notice_links').all()),/가상고객|872333111/);
+});
+
+test('원장 먼저 도착하고 나중에 다른 표기의 맥 문자가 오더라도 한 번',async()=>{
+  const f=live();
+  await run(f.env);await f.send([incoming(first,{sender:'다른표기'})]);
+  assert.equal(f.chat.length,1);assert.match(f.chat[0].text,/사업자 계좌/);
+});
+
+test('같은 분에 같은 금액을 두 번 송금한 경우, 수집 순서가 뒤집혀도 두 건만 전송',async()=>{
+  const f=live();
+  const next={...first,id:uuid.slice(0,-1)+'3',ending:'872337432',occurred_at:new Date(now-599000).toISOString()};
+  await f.send([incoming(next),incoming(),incoming()]);
+  f.env.rows=async()=>[first,next];await run(f.env);await f.send([incoming(next)]);
+  assert.equal(f.chat.length,2);
+  assert.equal(new Set(f.chat.map(m=>m.blocks[0].block_id)).size,2);
+});
+
+test('맥 전송 응답이 유실되고 프로세스가 다시 시작되어도 원장 경로에서 기존 메시지를 찾는다',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'slack-proof-')),file=join(dir,'test.sqlite');
+  const f=live();
+  f.db.close();
+  try {
+    f.env.db=journal(file,seed);enableSMS(f.env.db,seed);
+    const post=f.client.post.bind(f.client);
+    f.client.post=async(...args)=>{await post(...args);throw Error('timeout')};
+    await assert.rejects(f.send([incoming(first,{sender:'잘린이름'})]));
+    f.env.db.close();f.env.db=journal(file,now);
+    assert.equal(enableSMS(f.env.db,now),seed);
+    assert.equal((await run(f.env)).confirmed,1);
+    await f.send();
+    assert.equal(f.chat.length,1);
+  } finally {f.env.db.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('맥과 원장 실행이 동시에 같은 입금을 잡아도 발송권은 하나',async()=>{
+  const f=live();
+  await Promise.allSettled([run(f.env),f.send(),f.send()]);
+  await run(f.env);await f.send();assert.equal(f.chat.length,1);
+});
+
+test('아이폰 속보가 먼저 게시된 경우 맥·원장 모두 건너뜀',async()=>{
+  const f=live();
+  f.chat.push({bot_id:'B0BA5HTH7U4',text:'💰 *입금 4,321원* — 가상고객\nSMS속보',ts:String((now-598000)/1000)});
+  assert.equal((await f.send()).sms,1);await run(f.env);assert.equal(f.chat.length,1);
+});
+
+test('이전 문자 소급 통지 및 다른 계좌·잘못된 입력은 차단',async()=>{
+  const f=live();
+  await assert.rejects(notifySMS(f.env,{suffix:'011111',deposits:[incoming()]}));
+  await f.send([{...incoming(),amount:0},{...incoming(),received:now+1},{...incoming(),proof:'invalid'},
+    {...incoming(),at:seed-60000,received:seed-1}]);
+  const g=setup();enableSMS(g.db,now-1000);
+  await notifySMS(g.env,{suffix:account.slice(-6),deposits:[incoming()]});
+  assert.equal(f.chat.length+g.chat.length,0);
+});
+
+test('정산 채널의 기존 수신 기록으로 설치 시 대상 검증, 다른 봇은 전송 전 차단',async()=>{
+  const {bindChannel}=await import('./worker.mjs');
+  const f=live(), checks=[];
+  await run(f.env);
+  f.client.verify=async p=>checks.push(p);
+  await bindChannel(f.db,f.client,now);
+  assert.deepEqual(checks,[{checkName:false}]);
+  f.client.user='different';
+  await assert.rejects(f.send([incoming({...first,ending:'11333'})]),/channel/);
+  assert.equal(f.chat.length,1);
+});
+test('슬랙에서 명시적으로 거절된 문자 알림을 은행 원장이 대신 전송한다',async()=>{
+  const f=live(),post=f.client.post;
+  f.client.post=async()=>{throw Object.assign(Error('rejected'),{rejected:true})};
+  await assert.rejects(f.send());
+  f.client.post=post;
+  await run(f.env);await f.send();
+  assert.equal(f.chat.length,1);
+  assert.match(f.chat[0].text,/사업자 계좌/);
+});

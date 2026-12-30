@@ -1,6 +1,7 @@
 """Studio Mac backup for the on-site deposit dialog. Never write to either ledger."""
 from collections import Counter
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import fcntl
 import hashlib
@@ -92,10 +93,61 @@ def publish(url, suffix, alerts):
         conn.execute("""insert into village.service_bank_sms_health(checked_at) values(now())
           on conflict(singleton) do update set checked_at=excluded.checked_at""")
 
+def send_live(batch):
+    # Pipe is private. No SMS body, balance, bank account or customer data
+    # in subprocess arguments, temp files, exceptions or health logs.
+    result = subprocess.run(
+        ["/usr/local/bin/node", "--disable-warning=ExperimentalWarning", str(STATE / "worker.mjs"), "sms"],
+        cwd=STATE, input=json.dumps(batch).encode(), stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, timeout=100, check=True)
+    counts = json.loads(result.stdout)
+    if counts["errors"]:
+        raise RuntimeError("delivery pending")
+    return counts
+
+
+class LiveNotices:
+    """Never make the shop's SMS lookup wait for Slack I/O or vice versa."""
+    def __init__(self):
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.done = set()
+        self.sending = set()
+        self.pending = None
+        self.retry = 0
+        self.failures = 0
+        self.last = None
+
+    def update(self, suffix, alerts):
+        if self.pending is not None:
+            if not self.pending.done():
+                return
+            try:
+                self.last = self.pending.result()
+                self.done.update(self.sending)
+                self.retry = self.failures = 0
+            except Exception:
+                self.failures += 1
+                self.retry = time.monotonic() + min(60, 5 * self.failures)
+            self.pending = None
+        self.done.intersection_update(alerts)
+        if time.monotonic() < self.retry:
+            return
+        self.sending = set(alerts) - self.done
+        if not self.sending:
+            return
+        deposits = [dict(proof=k.hex(), at=int(at.timestamp()*1000), received=int(received.timestamp()*1000),
+                         amount=amount, sender=sender)
+                    for k, (at, received, amount, sender) in sorted(alerts.items(), key=lambda p:p[1][1])
+                    if k in self.sending]
+        self.pending = self.pool.submit(send_live, dict(suffix=suffix, deposits=deposits))
+
+
 def run(preview=False):
     suffix, url = config()
     trusted = trusted_sender(url, suffix, dt.datetime.now(KST))
     last, previous = 0, None
+    live = LiveNotices() if not preview else None
+    delivery_state = None
     while True:
         try:
             now = dt.datetime.now(KST)
@@ -104,12 +156,19 @@ def run(preview=False):
             if preview:
                 print(json.dumps(dict(trusted=True, recent=len(rows), incoming=len(alerts))))
                 return
-            if previous != alerts or time.monotonic()-last >= 60:
+            live.update(suffix, alerts)
+            changed = previous != alerts or time.monotonic()-last >= 60
+            current = (live.pending is not None, live.failures)
+            if changed:
                 publish(url, suffix, alerts)
                 last, previous = time.monotonic(), alerts
+            if changed or current != delivery_state:
                 health = STATE / "onsite-health.tmp"
-                health.write_text(json.dumps(dict(checked=now.isoformat(), pid=os.getpid())))
+                health.write_text(json.dumps(dict(checked=now.isoformat(), pid=os.getpid(),
+                                                  slackLive=True, sending=current[0], failures=current[1],
+                                                  last=live.last)))
                 health.replace(STATE / "onsite-health.json")
+                delivery_state = current
             time.sleep(2)
         except Exception:
             if preview:
