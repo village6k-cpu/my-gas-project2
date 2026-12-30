@@ -12,6 +12,7 @@ function harness() {
   const react = { useState(initial) { const i = cursor++; if (!(i in states)) states[i] = initial; return [states[i], value => { states[i] = typeof value === 'function' ? value(states[i]) : value; }]; },
     useRef(initial) { const i = cursor++; if (!(i in states)) states[i] = { current: initial }; return states[i]; }, useEffect() {}, useCallback: f => f, useMemo: f => f() };
   vm.runInNewContext(js, { module: mod, exports: mod.exports, console, Date, require: id => {
+    if (id === './BankCheck') return { BankCheck: () => null };
     if (id === 'react') return react;
     if (id === 'react/jsx-runtime') return { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) };
     if (id.includes('authFetch')) return { authFetch: async (_, init) => { const body = JSON.parse(init.body); requests.push(body); return { ok: true, json: async () => ({ ok: true, row: { ...row, version: row.version + 1, item: { ...row.item, buyer: body.buyer } } }) }; } };
