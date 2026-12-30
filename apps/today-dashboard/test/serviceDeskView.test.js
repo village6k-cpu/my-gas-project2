@@ -54,6 +54,33 @@ test("직원 목록은 대화별 한 줄, 내부 확인은 접고 검색과 대�
   for (const result of [html("decision"),html("staff","업무"),html("waiting"),html("closed")])
     assert.doesNotMatch(result,/내부 확인/);
 });
+test("거래번호가 없는 계산서 카드도 펼쳐서 원문 링크와 처리 버튼을 볼 수 있다", () => {
+  const room = "chat:123456";
+  const { BankCheck } = load("components/BankCheck.tsx", {
+    "./BankSms": {}, "@/lib/data/authFetch": {},
+  });
+  // Simulate the room selection set by the conversation button; render the real detail and bank UI.
+  const { DeskList: ExpandedDeskList } = load("components/ServiceDesk.tsx", {
+    react: { ...React, useState: initial => React.useState(initial === "" ? room : initial) },
+    "./ViewHeader": {}, "./FieldQuality": {}, "./BankCheck": { BankCheck },
+    "./icons": { ChevronRight: () => null }, "@/lib/data/authFetch": {},
+  });
+  for (const tid of [null, "261230-001"]) {
+    const html = renderToStaticMarkup(React.createElement(ExpandedDeskList, {
+      d: {
+        view: "staff", who: "staff", manager: false, names: { staff: "담당자" }, repairs: [],
+        now: "2026-12-29T09:10:00+09:00",
+        shift: { staff: "staff", begins: "2026-12-29T09:00:00+09:00", ends: "2026-12-29T10:00:00+09:00" },
+        cards: [{ room, steps: [job(1, { kind: "tax_invoice", tid, actor: "staff" })] }],
+      }, search: "", open: () => {},
+    }));
+    assert.match(html, /aria-expanded="true"/);
+    assert.match(html, /카톡 열기/);
+    assert.match(html, /계산서 처리/);
+    assert.match(html, /입금 확인/);
+    assert.equal(html.includes("/?tid=261230-001"), tid !== null);
+  }
+});
 test("고객 업무가 두 번째 페이지에 있어도 첫 화면에 포함하며 페이지 사이 데이터가 바뀌면 재조회", async () => {
   let duplicate = false;
   const pages = [];

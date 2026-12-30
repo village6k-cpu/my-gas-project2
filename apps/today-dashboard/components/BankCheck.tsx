@@ -9,8 +9,8 @@ type Result={trade:string;name:string;balance:number;revision:number;ready:boole
 const won=(n:number)=>n.toLocaleString("ko-KR")+"원";
 const input="w-full rounded-xl border border-line bg-white p-2 text-base font-normal text-ink";
 const button="tap rounded-xl bg-ink px-3 py-2 text-sm font-bold text-white disabled:opacity-40";
-export function BankCheck({tradeId="",onSaved,onsite=false}:{tradeId?:string;onSaved?:()=>void;onsite?:boolean}){
-  const [visible,show]=useState(false),[trade,setTrade]=useState(tradeId),[sender,setSender]=useState("");
+export function BankCheck({tradeId,onSaved,onsite=false}:{tradeId?:string|null;onSaved?:()=>void;onsite?:boolean}){
+  const [visible,show]=useState(false),[trade,setTrade]=useState(tradeId??""),[sender,setSender]=useState("");
   const [result,setResult]=useState<Result>(),[pick,select]=useState<Deposit>(),[note,setNote]=useState("");
   const [info,setInfo]=useState(""),[busy,setBusy]=useState(false),lock=useRef(false);
   function reset(){setInfo("");setResult(undefined);select(undefined);setNote("");}
