@@ -66,3 +66,58 @@ test('문맥으로만 수집한 단건에 검토 경로를 열되 후속 변경�
   assert.equal(job('재발급').contextOnly,false);
   assert.equal(job('정산',{[s.room]:at}).contextOnly,false);
 });
+
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import {calendarXML,invoiceSlots} from './run.mjs';
+import {intake} from './settlement_intake.mjs';
+test('야간의 두 시각만 예약한다',()=>{
+  assert.deepEqual(invoiceSlots,[[21,0],[23,50]]);
+  assert.equal((calendarXML.match(/<dict>/g)||[]).length,2);
+  assert.doesNotMatch(calendarXML,/StartInterval|RunAtLoad/);
+  assert.match(calendarXML,/Hour<\/key><integer>21<\/integer><key>Minute<\/key><integer>0<\/integer>/);
+  assert.match(calendarXML,/Hour<\/key><integer>23<\/integer><key>Minute<\/key><integer>50<\/integer>/);
+});
+test('낮에 새 정산 단서를 발견하면 해당 방만 읽고, 등록 후와 야간 처리 후에 중복 대조하지 않는다',async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'invoice-intake-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const queue=path.join(root,'queue'),messages=path.join(queue,'hermes-gateway');
+  fs.mkdirSync(messages,{recursive:true});
+  fs.writeFileSync(path.join(queue,'events.ndjson'),'');
+  const envFile=path.join(root,'config.json'),state=path.join(root,'state.json');
+  fs.writeFileSync(envFile,JSON.stringify({SUPABASE_URL:'https://test.invalid',SUPABASE_SERVICE_ROLE_KEY:'example'}));
+  const baseline=JSON.stringify({source:{signals:[],files:{},checkedAt:at}});
+  fs.writeFileSync(state,baseline);
+  let requests=0;
+  const id='00000000-0000-4000-aaa0-000000000000';
+  const opts={root,queue,envFile,now:at,send:async(url,init)=>{
+    requests++;
+    assert.equal(init.method,'GET');
+    assert.equal(new URL(url).searchParams.get('room_key'),'eq.chat:12345');
+    return new Response(JSON.stringify([{id,room_key:'chat:12345',title:'정산',state:'open',first_opened_at:at,
+      last_activity_at:at,payload:{business_key:'261113-001+261223-001'}}]));
+  }};
+  assert.deepEqual(await intake(opts),[]);assert.equal(requests,0);
+  fs.writeFileSync(path.join(messages,'a'.repeat(64)+'.json'),JSON.stringify(context()));
+  const [r]=await intake(opts);
+  assert.equal(r.key,id);assert.deepEqual(r.ids,['261113-001','261223-001']);
+  assert.equal(requests,1);assert.equal(fs.readFileSync(state,'utf8'),baseline);
+  assert.equal(fs.existsSync(path.join(root,'report.json')),false);
+  assert.deepEqual(await intake(opts),[r]);assert.equal(requests,2);
+  fs.mkdirSync(path.join(root,'settlements'));
+  fs.writeFileSync(path.join(root,'settlements',id+'.json'),JSON.stringify({signals:r.signals}));
+  assert.deepEqual(await intake(opts),[]);assert.equal(requests,2);
+  const {source}=JSON.parse(fs.readFileSync(path.join(root,'settlement-intake.json'),'utf8'));
+  fs.writeFileSync(state,JSON.stringify({source:{...source,checkedAt:'2026-12-30T12:00:00Z'}}));
+  fs.unlinkSync(path.join(root,'settlements',id+'.json'));
+  assert.deepEqual(await intake(opts),[]);assert.equal(requests,2);
+  // The primary worker can save an assignment after the scheduled capture.
+  fs.writeFileSync(state,JSON.stringify({source,pending:[{gap:true,signals:r.signals}]}));
+  assert.deepEqual(await intake(opts),[r]);assert.equal(requests,3);
+  // A preview may have been upgraded while processing a later full capture.
+  fs.unlinkSync(path.join(root,'settlement-intake.json'));
+  const preview={...source,files:{},signals:source.signals.map(s=>({...s,source:'preview'}))};
+  fs.writeFileSync(state,JSON.stringify({source:preview}));
+  assert.deepEqual(await intake(opts),[r]);assert.equal(requests,4);
+});

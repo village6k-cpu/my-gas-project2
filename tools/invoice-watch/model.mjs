@@ -98,7 +98,7 @@ export function reconcile({rows,items,signals,now,previous=[]}) {
 // Keep every row in the audit. Surface only exceptions to the owner.
 export function needsOwner(r) {
   if (r.reviewed || r.waiting) return false;
-  if (/오류|불일치|반려|충돌|팝빌 증빙 변경|후속 문서 확인|조회 누락|재발행 잠금|추가 발행·수정|작성일 판단 필요|사업자 상태 확인|발행 기록 발견|신규 팝빌 기록 발견/.test(r.reason)) return true;
+  if (/오류|불일치|반려|충돌|팝빌 증빙 변경|후속 문서 확인|조회 누락|재발행 잠금|추가 발행·수정|작성일 판단 필요|사업자 상태 확인|발행 기록 발견|신규 팝빌 기록 발견|정산 근거 재확인 필요/.test(r.reason)) return true;
   return !!((r.overdue||r.urgent||r.repeat)&&(r.closed||r.gap||r.paidReview||r.repeat||r.urgent));
 }
 

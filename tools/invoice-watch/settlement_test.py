@@ -119,6 +119,11 @@ class Settlement(unittest.TestCase):
             self.assertRaises(Hold,settlement_job,v,child,plan,{},[dict(parent,**change),child])
         self.assertRaises(Hold,settlement_job,v,child,plan,{tid:[{}]},[parent,child])
         v.issue.assert_not_called()
+        now=dt.datetime.now(dt.timezone.utc)
+        for age in [dt.timedelta(hours=25),dt.timedelta(minutes=-1)]:
+            plan['queuedAt']=(now-age).isoformat()
+            self.assertRaises(Hold,settlement_job,v,child,plan,{},[parent,child])
+        plan['queuedAt']=(now-dt.timedelta(hours=21,minutes=10)).isoformat()
         settlement_job(v,child,plan,{},[parent,child])
         v.issue.assert_called_once()
 
@@ -187,3 +192,16 @@ class Settlement(unittest.TestCase):
             del plan['ownerHolds']
             idx[tid].append(idx[tid][0])
             self.assertRaises(Hold,run)
+
+    def test_nightly_cutoffs_use_installed_seoul_calendar(self):
+        from provider import KST
+        from settlement import next_issuance
+        slots=[dict(Hour=21,Minute=0),dict(Hour=23,Minute=50)]
+        def at(s):
+            return dt.datetime.fromisoformat(s).replace(tzinfo=KST)
+        for before,expected in [('2026-12-30T07:50','2026-12-30T21:00'),
+                ('2026-12-30T21:00','2026-12-30T23:50'),
+                ('2026-12-30T23:49','2026-12-30T23:50'),
+                ('2026-12-30T23:50','2026-12-31T21:00'),
+                ('2026-12-31T23:59','2027-01-01T21:00')]:
+            self.assertEqual(next_issuance(at(before).astimezone(dt.timezone.utc),slots),at(expected))

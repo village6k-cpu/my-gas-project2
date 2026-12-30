@@ -243,7 +243,7 @@ export async function run({envFile,queue,output,publishLive=false,now=new Date()
       if(results)for(const r of report.verified)if(r.external)r.reason='홈택스 발행 대조 완료';
       return bindReceipts(report,rows,audit.notes,results);
     };
-    // Recheck the ledger on a new message, closure, edit or at least every 30 minutes.
+    // Every production run needs a fresh ledger. The shorter cache is preview-only.
     const fingerprint=digest([targets(rows),rows.map(w=>[w.id,w.version,w.state,w.updated_at]),source.signals]);
     stage='ledger';
     let snapshot=prev.snapshot,failed=false;
@@ -298,7 +298,11 @@ export async function run({envFile,queue,output,publishLive=false,now=new Date()
   } finally { fs.unlinkSync(lock); }
 }
 
-// Same five-minute launchd lifecycle as the booking watcher, with a separate label and lock.
+// Korea-local calendar slots, each a pair. Combining the hours and minutes
+// in a single recurrence would also fire at 21:50 and 23:00.
+export const invoiceSlots=[[21,0],[23,50]];
+export const calendarXML='<key>StartCalendarInterval</key><array>'+invoiceSlots.map(([h,m])=>
+  '<dict><key>Hour</key><integer>'+h+'</integer><key>Minute</key><integer>'+m+'</integer></dict>').join('')+'</array>';
 function install(envFile,queueDir,outputDir) {
   if(process.platform!=='darwin'||![envFile,queueDir,outputDir].every(p=>p&&path.isAbsolute(p)))throw Error('macOS and three absolute configured paths required');
   if(!fs.statSync(envFile).isFile()||!fs.statSync(queueDir).isDirectory())throw Error('configured source unavailable');
@@ -308,12 +312,12 @@ function install(envFile,queueDir,outputDir) {
   const escape=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
   const args=[process.execPath,entry,envFile,queueDir,outputDir,'--publish'];
   fs.mkdirSync(outputDir,{recursive:true,mode:0o700});fs.mkdirSync(path.dirname(plist),{recursive:true});
-  const content=`<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>Label</key><string>${label}</string><key>ProgramArguments</key><array>${args.map(x=>'<string>'+escape(x)+'</string>').join('')}</array><key>RunAtLoad</key><true/><key>StartInterval</key><integer>300</integer><key>ProcessType</key><string>Background</string><key>LowPriorityIO</key><true/><key>StandardOutPath</key><string>${escape(path.join(outputDir,'service.log'))}</string><key>StandardErrorPath</key><string>${escape(path.join(outputDir,'service-error.log'))}</string></dict></plist>`;
+  const content=`<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>Label</key><string>${label}</string><key>ProgramArguments</key><array>${args.map(x=>'<string>'+escape(x)+'</string>').join('')}</array>${calendarXML}<key>ProcessType</key><string>Background</string><key>LowPriorityIO</key><true/><key>StandardOutPath</key><string>${escape(path.join(outputDir,'service.log'))}</string><key>StandardErrorPath</key><string>${escape(path.join(outputDir,'service-error.log'))}</string></dict></plist>`;
   if(fs.existsSync(plist)&&fs.readFileSync(plist,'utf8')!==content)throw Error('existing service configuration differs; preserve it and review before replacing');
   fs.writeFileSync(plist,content,{mode:0o600});execFileSync('plutil',['-lint',plist]);
   let loaded=false;try{execFileSync('launchctl',['print',domain+'/'+label],{stdio:'ignore'});loaded=true;}catch{}
   if(!loaded)execFileSync('launchctl',['bootstrap',domain,plist]);
-  console.log(JSON.stringify({label,installed:true,alreadyLoaded:loaded,intervalSeconds:300,outputDir}));
+  console.log(JSON.stringify({label,installed:true,alreadyLoaded:loaded,invoiceSlots,outputDir}));
 }
 
 if (process.argv[1]===fileURLToPath(import.meta.url)) {

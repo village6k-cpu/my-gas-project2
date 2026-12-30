@@ -253,16 +253,25 @@ def project(db,args,p,accounts):
                 (p['amounts'][tid],tid,p['name'],p['amounts'][tid],p['superseded'].get(tid),tid,p['amounts'][tid]))
             require(changed.rowcount==1,'직원용 수납 조회 변경 확인')
 
+def next_issuance(now,calendar):
+    # Use the installed calendar so staff deadlines cannot drift away from it.
+    here=now.astimezone(KST)
+    slots=[here.replace(hour=x['Hour'],minute=x['Minute'],second=0,microsecond=0)
+           for x in calendar]
+    return min(t if t>here else t+dt.timedelta(days=1) for t in slots)
+
 def queue_parts(db,p,root,today):
     from psycopg.types.json import Jsonb
     with db.transaction():
         db.execute("select pg_advisory_xact_lock(20261020,90000)")
         check_work(db,p)
         parts={}
+        upcoming=next_issuance(dt.datetime.now(KST),plistlib.loads(AGENT.read_bytes())['StartCalendarInterval'])
+        due=upcoming+dt.timedelta(minutes=15)
         for tid,n in p['amounts'].items():
             end=stamp(p['ends'][tid]).date()
             start=stamp(p['starts'][tid]).date()
-            if end.replace(day=1)!=today.replace(day=1) or start.replace(day=1)!=end.replace(day=1):
+            if not (start.replace(day=1)==end.replace(day=1)==today.replace(day=1)==upcoming.date().replace(day=1)):
                 continue
             if len(p['amounts'])==1:
                 parts[tid]=p['parent']
@@ -272,10 +281,10 @@ def queue_parts(db,p,root,today):
             title=p['name']+' '+tid+' 정산분 세금계산서'
             payload={'business_key':tid,'action_family':'invoice_issue','follow_up_route':'document',
                 'owner_request_summary':title+' '+format(n,',')+'원','settlement_parent':p['parent'],
-                'recommended_action':'수납 대조 후 자동 발행 대기. 발행 시도 및 증빙을 먼저 확인하세요.'}
+                'recommended_action':upcoming.strftime('%m/%d %H:%M')+' 자동 발행 대기. 발행 시도 및 증빙을 먼저 확인하세요.'}
             src=db.execute("""insert into public.work_items_v2(work_key,room_key,work_type,title,summary,payload,due_at)
-              values(%s,%s,'tax_invoice',%s,%s,%s,now()+interval '30 minutes') returning id""",
-              ('invoice-part:'+p['parent']+':'+tid,p['room'],title,payload['owner_request_summary'],Jsonb(payload))).fetchone()
+              values(%s,%s,'tax_invoice',%s,%s,%s,%s) returning id""",
+              ('invoice-part:'+p['parent']+':'+tid,p['room'],title,payload['owner_request_summary'],Jsonb(payload),due)).fetchone()
             parts[tid]=str(src['id'])
             task=db.execute("""select t.trade_id,t.phase,t.lane from village.service_tasks t
                 join village.service_links l on l.task_id=t.id where l.source_id=%s and l.active""",(src['id'],)).fetchall()
@@ -308,9 +317,24 @@ def changed_after(queue, room, at):
             return True
     return False
 
-def context(args,root,selected):
-    state=load(root/'state.json')
-    pending={row['key']:row for row in state['pending'] if not row['closed'] and not row['gap']
+def intake_rows(args,root,baseline):
+    # The settlement heartbeat may see new requests many hours before issuance.
+    # Never update the nightly report or the issuer's authoritative offsets here.
+    result=subprocess.run([args[0],str(Path(__file__).with_name('settlement_intake.mjs')),
+        args[2],args[3],str(root)],text=True,capture_output=True,timeout=60)
+    require(result.returncode==0,'신규 카톡 정산 수집 확인 필요')
+    fresh=json.loads(result.stdout)
+    linked={k for r in fresh if not r['gap'] for k in r['signals']}
+    combined={r['key']:r for r in baseline if not
+              (r['gap'] and r['signals'] and set(r['signals'])<=linked)}
+    for r in fresh:
+        combined[r['key']]=r
+    return list(combined.values())
+
+def context(args,root,selected,rows=None):
+    if rows is None:
+        rows=intake_rows(args,root,load(root/'state.json')['pending'])
+    pending={row['key']:row for row in rows if not row['closed'] and not row['gap']
              and (not selected or row['key']==selected)}
     # Use timestamps only to skip files which predate every pending request.
     # A delayed worker must still find older requests after an outage.
@@ -338,15 +362,18 @@ def pending_report(args,root):
         rows=[i for i in ledger if i['workspaceKey']==r['key'] and i['tradeId'] in r['ids']]
         return (len(rows)!=len(r['ids']) or any(i.get('proofType')!='세금계산서'
                 or i.get('issueStatus')!='발행완료' for i in rows))
-    active={k:len(z) for k,z in context(args,root,None).items()}
+    candidates=intake_rows(args,root,report['pending'])
+    active={k:len(z) for k,z in context(args,root,None,candidates).items()}
     review=[]
-    for r in report['pending']:
+    for r in candidates:
         key=r['key']
         if r.get('reviewed') or r.get('ownerHold'):continue
+        queued=bool(re.fullmatch('[a-f0-9-]{36}',key)) and (root/'settlements'/(key+'.json')).exists()
+        if queued and r.get('waiting') and not r.get('repeat'):continue
         # Return even incomplete context. The AI must inspect the original thread,
         # and is never allowed to infer clearance from an empty matches list.
         review.append(dict(work=key,ids=r['ids'],pairs=active.get(key,0),
-          queued=(root/'settlements'/(key+'.json')).exists() if re.fullmatch('[a-f0-9-]{36}',key) else False,
+          queued=queued,
           waiting=r.get('waiting',False),reason=r['reason']))
     return dict(checkedAt=report['checkedAt'],health=load(root/'health.json')['status'],review=review,
         held=sum(bool(r.get('ownerHold')) for r in report['pending']),

@@ -180,6 +180,7 @@ class Service:
                     "정산 후 대화 변경 확인")
             parent=self.one('work_items_v2',id=group['parent'])
             require(parent['state']=='open' and parent['version']==group['version']
+                    and tid not in parent['resolution_evidence'].get('ownerInvoiceHold',{})
                     and parent['room_key']==group['room'] and not set(parent['resolution_evidence']).intersection({'taxInvoice','invoiceDraft','popbill'}),
                     "정산 요청 변경 확인")
             lines={k:dict(customerName=group['name'],checkoutAt=group['starts'][k],amount=v)
@@ -294,6 +295,11 @@ class Service:
             return dict(ready=True,date=date,reason="입금·거래·발행처 대조 통과")
         require(0<=(dt.datetime.now(KST)-stamp(job['checked'])).total_seconds()<120,"원장 재조회 대기")
         require(date==self.paid(job,item,buyer,payer,group),"입금·거래 변경")
+        if group:
+            from settlement import connection
+            with connection(self) as db:
+                require(not db.execute('select 1 from finance.tax_invoices_issued where tid=%s limit 1',
+                                       (tid,)).fetchone(), '정산 후 발행 기록 발견 · 확인 필요')
         require(self.claim_invoice(job,tid), "기존 발행 시도 또는 근무자 대조 중 · 재발행 보류")
         record=dict(work=job['key'],signals=sorted(job['signals']),amount=item['amount'],date=date,
                     buyer=buyer,key=mgt_key(tid),status="attempt")
@@ -511,7 +517,11 @@ def settlement_job(service,job,p,index,jobs):
           and job['item']['customerName']==p['name'] and job['item']['checkinAt']==p['ends'][tid]
           and job['item']['checkoutAt']==p['starts'][tid],
           '정산분 업무·거래처·기발행 대조 필요')
-    require(0<=(dt.datetime.now(KST)-stamp(p['queuedAt'])).total_seconds()<3600,'정산 근거 재확인 필요')
+    # A request queued just after 23:50 must survive until 21:00 the next day.
+    # This is a maximum queue age, never a cached permission. All payment,
+    # contact, return, conversation, month and duplicate checks still run live.
+    require(dt.timedelta()<=dt.datetime.now(KST)-stamp(p['queuedAt'])<dt.timedelta(days=1),
+            '정산 근거 재확인 필요')
     return service.issue(job,job['item'],p['buyer'],p['payer'],group=p)
 
 def settlement_parent(service,job,p,index,jobs):
