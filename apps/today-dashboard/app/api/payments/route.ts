@@ -13,7 +13,7 @@ function failure(error: unknown) {
 export async function GET(req: NextRequest) {
   const user=await getAuthedUser(req);
   if (!user) return json({ error: "직원 로그인이 필요합니다." }, 401);
-  if (!(await serviceAccess(user.id))?.manager) return json({ error: "입금 대조는 대표 전용입니다. 필요한 거래는 후속업무에서 입금 대조를 요청하세요." }, 403);
+  if (!(await serviceAccess(user.id))?.manager) return json({ error: "전체 원장은 대표 전용입니다. 근무 중에는 후속업무에서 거래별 입금 확인을 이용하세요." }, 403);
   if (!paymentLedgerEnabled()) return json({ error: "수납 관리 전환 준비 중입니다." }, 503);
   try { return json(await getPaymentWorkspace(req.nextUrl.searchParams.get("search") ?? "")); }
   catch (error) { return failure(error); }
@@ -21,7 +21,7 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   const user = await getAuthedUser(req);
   if (!user) return json({ error: "직원 로그인이 필요합니다." }, 401);
-  if (!(await serviceAccess(user.id))?.manager) return json({ error: "입금 대조는 대표 전용입니다. 필요한 거래는 후속업무에서 입금 대조를 요청하세요." }, 403);
+  if (!(await serviceAccess(user.id))?.manager) return json({ error: "전체 원장은 대표 전용입니다. 근무 중에는 후속업무에서 거래별 입금 확인을 이용하세요." }, 403);
   if (!paymentLedgerEnabled()) return json({ error: "수납 관리 전환 준비 중입니다." }, 503);
   try {
     const body = await req.json();

@@ -54,14 +54,17 @@ test('한 방의 두 업무를 한 번 알리고 임박·기한 경과·마감�
   assert.equal(poll(30).length,1);assert.equal(poll(160).length,1);
   assert.deepEqual(poll(170),[]);assert.deepEqual(poll(180),[]);
 });
-test('대표에게는 판단과 신규 입금 대조만, 기존 거래는 연장해도 제외',()=>{
+test('신규 입금은 근무자에게, 대표에게는 명시적인 판단 요청만 전달',()=>{
   const state={},sent={},desk={tasks:[{...task,lane:'decision'}],issues:[]};
   const row={trade_id:'261230-001',return_at:iso(-5),deposit_status:'미입금',return_done:true};
   const snap={...snapshot,trades:[row,{...row,trade_id:'261230-002',return_at:iso(-500)}]};
   const [m]=planDesk(cfg,state,shift,now,desk,snap,sent);
-  assert.equal(m.recipient,'owner');assert.match(m.text,/261230-001/);assert.doesNotMatch(m.text,/261230-002/);
+  assert.equal(m.recipient,'owner');assert.match(m.text,/대표 판단 필요/);assert.doesNotMatch(m.text,/261230-00|신규 수납/);
   sent[m.id]=now;assert.deepEqual(planDesk(cfg,state,shift,now+MIN,desk,snap,sent),[]);
   desk.tasks=[];assert.deepEqual(planDesk(cfg,state,shift,now+2*MIN,desk,snap,sent),[]);
+  desk.tasks=[{...task,kind:'payment_check',origin:'bank'}];
+  const checks=planDesk(cfg,state,shift,now+3*MIN,desk,snap,sent);
+  assert.equal(checks.length,1);assert.equal(checks[0].recipient,'jang');assert.match(checks[0].text,/입금 확인 1건/);
 });
 test('발송 보류 중 해결된 건은 건너뛰고 재시작해도 중복 DM 없음',async()=>{
   const log=store(':memory:'),state={cases:{},shift,to:shift.to};

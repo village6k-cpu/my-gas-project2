@@ -81,3 +81,17 @@ test('SMS에 앞 7자만 들어온 입금은 같은 금액과 1분 이내일 때
     assert.equal(f.chat.length,lag===15?1:2);
   }
 });
+
+test('수납 재시도는 Slack과 독립적이고 동기화 실패 시 다음 주기에 다시 확인',async()=>{
+  const {retryBank}=await import('./worker.mjs');
+  const db=journal(':memory:',now);
+  try{
+    let calls=0;
+    const run=async()=>({success:true,enabled:true,matched:0,pending:++calls===1?1:0});
+    await assert.rejects(retryBank(db,now,async()=>({success:true,enabled:false})));
+    assert.equal((await retryBank(db,now,run)).pending,1);
+    assert.equal((await retryBank(db,now+60000,run)).pending,0);
+    await retryBank(db,now+120000,run);assert.equal(calls,2);
+    await retryBank(db,now+360000,run);assert.equal(calls,3);
+  }finally{db.close();}
+});

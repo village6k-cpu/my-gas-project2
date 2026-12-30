@@ -16,7 +16,7 @@ function load(file, mocks) {
   return module.exports;
 }
 const { groupCards, DeskList } = load("components/ServiceDesk.tsx", {
-  "./ViewHeader": {}, "./FieldQuality": {}, "./icons": { ChevronRight: () => null }, "@/lib/data/authFetch": {},
+  "./ViewHeader": {}, "./FieldQuality": {}, "./BankCheck": {BankCheck:()=>null}, "./icons": { ChevronRight: () => null }, "@/lib/data/authFetch": {},
 });
 
 function job(id, props = {}) {

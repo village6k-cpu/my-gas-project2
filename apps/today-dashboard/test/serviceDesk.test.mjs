@@ -15,7 +15,10 @@ function route(name,{user=staff,manager=false,onDuty=true,available=true,reply={
       InvoiceRequestError:class extends Error {constructor(m,status){super(m);this.status=status;}},
       processInvoiceRequest:async(...args)=>{record.push(args);return {ok:true};}
     },
-    '@/lib/server/paymentLedger':{paymentLedgerEnabled:()=>true,allocatePayment:async(...args)=>{record.push(args);return {ok:true};}},
+    '@/lib/server/paymentLedger':{paymentLedgerEnabled:()=>true,
+      paymentDb:()=>({rpc:async(name,args)=>{record.push([name,args]);return {data:{ok:true,trade:args.p_trade,rows:[]},error:null};}}),
+      paymentBalances:async()=>[{balance:0}],projectPaymentBalances:async()=>[],refreshPaymentAccounts:async()=>{},
+      allocatePayment:async(...args)=>{record.push(args);return {ok:true};}},
   };
   const file=new URL('../app/api/'+name+'/route.ts',import.meta.url);
   const compiled=ts.transpileModule(readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}});
@@ -24,7 +27,7 @@ function route(name,{user=staff,manager=false,onDuty=true,available=true,reply={
   return {record,post:body=>exports.POST({json:async()=>body}),get:()=>exports.GET({nextUrl:new URL('https://example.invalid')})};
 }
 const item={id:staff.id,v:1,note:'고객에게 안내 결과 전달',action:'done'};
-test('입금 원장 조회 및 수납 배정은 대표 전용',async()=>{
+test('원장 전체 조회와 기존 수납 재배정은 대표 전용',async()=>{
   const desk=route('payments');
   assert.equal((await desk.get()).status,403);
   assert.equal((await desk.post({action:'allocate'})).status,403);
@@ -68,4 +71,19 @@ test('팝빌 발행 증빙이나 현금영수증 요청이 있으면 발행 가�
     assert.equal(row.status,'needs_info');
     assert.ok(row.blockers.length);
   }
+});
+test('직원 대조는 근무 시간, 본인 계정, 거래번호, 금액과 근거를 요구하고 범용 배정은 허용하지 않음',async()=>{
+  const input={action:'confirm',trade:'270105-001',sender:'',receipt:staff.id,revision:2,amount:30000,note:'카톡에서 이체 시간과 거래번호 확인'};
+  for(const [options,status] of [[{user:null},401],[{onDuty:false},403]]){
+    const r=route('follow-ups/bank',options);assert.equal((await r.post(input)).status,status);
+    assert.equal(r.record.length,0);
+  }
+  const r=route('follow-ups/bank');
+  for(const bad of [{amount:-1},{action:'allocate'},{revision:null},{note:'확인'},{trade:''}]){
+    assert.equal((await r.post({...input,...bad})).status,400);
+  }
+  assert.equal(r.record.length,0);
+  assert.equal((await r.post({...input,p_actor:'owner',allowOverpay:true,allocations:[]})).status,200);
+  assert.equal(r.record[0][1].p_receipt,null);assert.equal(r.record[1][1].p_actor,staff.id);
+  assert.equal(r.record[1][1].p_amount,30000);assert.equal(r.record[1][1].p_allow_overpay,undefined);
 });

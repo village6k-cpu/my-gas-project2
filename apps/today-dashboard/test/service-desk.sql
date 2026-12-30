@@ -135,4 +135,5 @@ begin
  assert (select deadline=expected from village.service_tasks where id=k);
  assert not has_function_privilege('authenticated','village.service_source(public.work_items_v2)','EXECUTE');
 end $$;
+\ir service-bank.sql
 rollback;

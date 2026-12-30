@@ -3,7 +3,7 @@ import {join} from 'node:path';
 import {homedir} from 'node:os';
 import {parseEnv} from 'node:util';
 import {createHash} from 'node:crypto';
-import {MIN,DAY,local,shiftAt,nextShift,evaluate} from './policy.mjs';
+import {MIN,DAY,local,shiftAt,nextShift} from './policy.mjs';
 import {database} from './sources.mjs';
 
 const hash=s=>createHash('sha256').update(s).digest('hex');
@@ -123,6 +123,7 @@ export function planDesk(cfg,state,shift,now,{tasks,issues},snap,sent,pending=[]
   if(closing)signals.push(prefix+'close');
   const late=staff.filter(t=>!t.historical&&Date.parse(t.deadline)<=now).length;
   const soon=staff.filter(t=>!t.historical&&Date.parse(t.deadline)>now&&Date.parse(t.deadline)<=now+10*MIN).length;
+  const bankChecks=staff.filter(t=>t.kind==='payment_check').length;
   const bills=staff.filter(t=>t.kind==='tax_invoice').length;
   const count=new Set(staff.map(t=>t.room)).size;
   const title=now>=shift.to-20*MIN?'퇴근 전 후속업무 인계 필수':late?'기한 경과 · 즉시 처리':soon?'10분 이내 약속 확인':'근무 중 카톡·후속업무 필수';
@@ -133,19 +134,14 @@ export function planDesk(cfg,state,shift,now,{tasks,issues},snap,sent,pending=[]
   const staffId=post(shift.person,signals,['🔴 *'+title+'* · '+cfg.people[shift.person].name+'님',
     ...(outstanding.length?['*마감 기록 확인 '+outstanding.length+'건* · '+local(shift.to).slice(-5)+'까지 완료 근거 또는 다음 조치와 인계 내용을 남기십시오. 반복 누락 시에만 대표에게 보고됩니다.']:[]),
     '<'+url+'|근무 후속업무 열기> · 대화 '+count+'개 / 조치 '+staff.length+'건 · 신규 기한 경과 '+late+'건 · 임박 '+soon+'건 · 고장 확인 '+repairs.length+'건',
+    ...(bankChecks?['입금 확인 '+bankChecks+'건 · 은행 원장과 고객이 알려 준 거래번호·입금자·시각·금액을 대조하세요. 고객에게 중복 결제를 요청하지 마세요.']:[]),
     ...(bills?['<'+url+'?section=invoices|계산서 '+bills+'건> · 팝빌과 원문부터 대조하십시오. 기발행 건은 재발행 금지입니다. 전달 결과까지 기록하십시오.']:[]),
     '카톡 원문을 먼저 대조하십시오. 지연 예상 시 기한 전에 고객에게 진행 상황과 다음 안내 시각을 알리십시오.',
-    '기존 건은 내부 대조만 하십시오. 입금 대조는 대표 전담입니다. 미완료 건은 퇴근 전 재확인 시각과 인계 내용을 반드시 남기십시오.'].join('\n'));
+    '기존 미정산은 대표 전담입니다. 근무 중 입금 확인과 계산서 처리는 직원이 맡습니다. 미완료 건은 퇴근 전 재확인 시각과 인계 내용을 반드시 남기십시오.'].join('\n'));
   if(finalCheck&&staffId&&state.shift?.key===shift.key)
     state.shift.deskFinal={notice:staffId,items:outstanding};
-  const bank=new Set(own.map(t=>t.trade_id));
-  const deposits=snap.trades.filter(t=>!bank.has(t.trade_id)&&(t.return_done||t.contract_status==='반납완료')&&
-    evaluate(t,snap.money.get(t.trade_id),snap.blocked.has(t.trade_id),true,null,now,cfg.settlements)?.check);
-  const keys=[...own.map(t=>'owner|'+t.id+'|'+t.version),...deposits.map(t=>'reconcile|'+t.trade_id)];
-  const newDeposits=deposits.filter(t=>!known('reconcile|'+t.trade_id));
-  post('owner',keys,['🟠 *대표 판단·입금 대조 필요*',
-    ...(own.length?['<'+url+'|대표 확인 '+own.length+'건> · 확인 후 직원이 후속 처리를 계속할 수 있도록 결과를 남겨 주세요.']:[]),
-    ...(newDeposits.length?['<'+cfg.dashboard+'/payments|신규 수납 대조> · '+newDeposits.slice(0,25).map(t=>t.trade_id).join(', ')+(newDeposits.length>25?' 외 '+(newDeposits.length-25)+'건':'')+' · 미수 확정 전입니다.']:[])].join('\n'));
+  post('owner',own.map(t=>'owner|'+t.id+'|'+t.version),['🟠 *대표 판단 필요*',
+    '<'+url+'|대표 확인 '+own.length+'건> · 예외 판단 후 결과를 남기면 직원이 후속 처리를 계속합니다.'].join('\n'));
   for(const k of Object.keys(marks))if(!known(k)&&!state.liveDesk.includes(marks[k])||
     (sent[marks[k]]<now-10*DAY&&/^\d{4}-/.test(k)))delete marks[k];
   return messages;
@@ -157,7 +153,7 @@ const WEEK=7*DAY;
 function eligible(t,shift) {
   const deadline=Date.parse(t.deadline);
   return t.historical===false && t.lane==='staff' && t.assigned===shift.person &&
-    ['ready','working'].includes(t.phase) && t.kind!=='payment_check' &&
+    ['ready','working'].includes(t.phase) && (t.kind!=='payment_check'||['work','channel','bank'].includes(t.origin)) &&
     deadline>=Date.parse(t.opened) && deadline<=shift.to &&
     (!t.next_at||Date.parse(t.next_at)<=shift.to-20*MIN);
 }

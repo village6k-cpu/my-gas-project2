@@ -11,6 +11,8 @@ node=/usr/local/bin/node
 mkdir -p "$base" "$HOME/Library/LaunchAgents"
 chmod 700 "$base"
 "$node" --disable-warning=ExperimentalWarning --test worker.test.mjs
+install -m 600 ../../apps/today-dashboard/lib/server/gasInternalKey.mjs "$base/gasInternalKey.mjs.new"
+mv "$base/gasInternalKey.mjs.new" "$base/gasInternalKey.mjs"
 install -m 600 worker.mjs "$base/staged.mjs"
 "$node" --disable-warning=ExperimentalWarning "$base/staged.mjs" preview
 /usr/bin/python3 - "$node" "$base" "$agent.new" "$job" <<'PY'

@@ -53,6 +53,13 @@ function harness(options = {}) {
         if (input.status === 'cancelled') state.receipts[0].status = 'cancelled';
         return { data: { success: true, receiptId: state.receipts[0].id, duplicate: !!options.duplicate }, error: null };
       }
+      if (name === 'service_bank_sweep') {
+        if(options.matchBank) {
+          const r=state.receipts[0];r.revision++;r.remaining_amount=0;r.allocated_amount=r.amount;
+          r.allocations=[{trade_id:'261020-001',amount:r.amount}];
+        }
+        return {data:{enabled:true,matched:options.matchBank?1:0,project:[]},error:null};
+      }
       if (name === 'payment_set_allocations') {
         if (options.allocateError) return { data: null, error: { message: options.allocateError } };
         const target = state.receipts.find(r => r.id === args.p_receipt_id);
@@ -104,22 +111,17 @@ test('verified Toss ingestion reconciles terminal evidence after account refresh
   await bank.api.ingestPayment(inputFor('bank'), 'bank_bridge');
   assert.equal(bank.events.includes('payment_reconcile_front_approval'), false);
 });
-test('unique bank payer can automatically allocate on first receipt revision', async () => {
-  const h = harness();
-  const result = await h.api.ingestPayment(inputFor('bank'), 'test', { refresh: false, project: false });
-  assert.equal(result.status, 'allocated');
-  const allocation = h.calls.rpc.find(call => call.name === 'payment_set_allocations');
-  assert.deepEqual(allocation.args.p_allocations, [{ trade_id: '261020-001', amount: 100000 }]);
+test('bank import uses only the atomic matching policy and reads back the stored receipt', async () => {
+  const h=harness({matchBank:true});
+  const result=await h.api.ingestPayment(inputFor('bank'),'bank_bridge',{refresh:false,project:false});
+  assert.equal(result.status,'allocated');assert.equal(result.revision,2);
+  assert.ok(h.calls.rpc.some(c=>c.name==='service_bank_sweep'&&c.args.p_auto));
+  assert.ok(!h.calls.rpc.some(c=>c.name==='payment_set_allocations'));
 });
-test('bank sender with multiple reservations matches the unique exact balance using the sender field', async () => {
-  const h = harness({
-    accounts: [account(), account({ trade_id: '261020-002', balance: 60000 })],
-    receipts: [receipt({ payer_name: '김수납(촬영팀) 모바일', raw: { remark1: '김수납(촬영팀)' } })],
-  });
-  const result = await h.api.ingestPayment(inputFor('bank'), 'bank_bridge', { refresh: false, project: false });
-  assert.equal(result.status, 'allocated');
-  const allocation = h.calls.rpc.find(call => call.name === 'payment_set_allocations');
-  assert.deepEqual(allocation.args.p_allocations, [{ trade_id: '261020-001', amount: 100000 }]);
+test('batch insert has no standalone auto-allocation before the last receipt', async () => {
+  const h=harness({matchBank:true});
+  const result=await h.api.ingestPayment(inputFor('bank'),'bank_bridge',{refresh:false,project:false,auto:false});
+  assert.equal(result.status,'unmatched');assert.deepEqual(h.calls.rpc.map(r=>r.name),['payment_ingest_receipt']);
 });
 test('bank amount tie-break leaves equal balances, old bookings, and a settled exact match unallocated', async () => {
   const alternate = account({ trade_id: '261020-002', balance: 60000 });

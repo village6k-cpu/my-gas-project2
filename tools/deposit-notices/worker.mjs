@@ -87,7 +87,15 @@ function settings() {
       return result.ts;
     }
   };
-  return {account,client,rows};
+  async function reconcile() {
+    const {getVillageGasInternalKey}=await import('./gasInternalKey.mjs');
+    const res=await fetch('https://today-dashboard-ten.vercel.app/api/internal/payments',{
+      method:'POST',headers:{'Content-Type':'application/json','x-payment-internal-key':getVillageGasInternalKey(env)},
+      redirect:'error',signal:AbortSignal.timeout(40000),body:JSON.stringify({action:'bankSweep'})});
+    if(!res.ok)throw Error('bank sweep');
+    return res.json();
+  }
+  return {account,client,rows,reconcile};
 }
 
 const safeName=name=>String(name||'').replace(/[^가-힣ㄱ-ㅎㅏ-ㅣa-zA-Z0-9㈜(). _-]/g,' ')
@@ -159,6 +167,18 @@ export async function run({db,client,rows,account,now}) {
   return results;
 }
 
+// Retry independently of the Slack delivery result. The bank bridge normally
+// reconciles on import. This recovers missing projections and changed bookings.
+export async function retryBank(db,now,reconcile) {
+  db.exec('create table if not exists bank_health (id integer primary key check(id=1),checked integer,matched integer,pending integer)');
+  const prior=db.prepare('select * from bank_health where id=1').get();
+  if(prior&&prior.pending===0&&prior.checked>now-5*minute)return prior;
+  const r=await reconcile();
+  if(r?.success!==true||r.enabled!==true||!Number.isSafeInteger(r.matched)||!Number.isSafeInteger(r.pending))throw Error('bank sweep');
+  db.prepare('insert or replace into bank_health values(1,?,?,?)').run(now,r.matched,r.pending);
+  return {checked:now,matched:r.matched,pending:r.pending};
+}
+
 async function main(mode) {
   process.umask(0o077);
   const env=settings(),now=Date.now();
@@ -173,7 +193,13 @@ async function main(mode) {
   if(mode!=='tick') throw Error('mode');
   const db=journal(join(place,'receipts.sqlite'),now);
   const result={at:iso(now),since:iso(db.prepare('select since from activation').get().since)};
-  try {Object.assign(result,await run({...env,now,db}));}
+  try {
+    const [alert,bank]=await Promise.allSettled([run({...env,now,db}),retryBank(db,now,env.reconcile)]);
+    if(bank.status==='fulfilled')result.bank=bank.value;
+    if(alert.status==='fulfilled')Object.assign(result,alert.value);
+    if(alert.status==='rejected')throw alert.reason;
+    if(bank.status==='rejected')throw bank.reason;
+  }
   catch(e) {result.errors=1;throw e;}
   finally {
     db.close();

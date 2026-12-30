@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { authFetch } from "@/lib/data/authFetch";
 import { ChevronRight, Plus, Search, Refresh } from "./icons";
 import { ViewHeader } from "./ViewHeader";
+import { BankCheck } from "./BankCheck";
 import { FieldQuality } from "./FieldQuality";
 
 type Brief = {
@@ -22,7 +23,7 @@ const primary="tap rounded-xl bg-ink px-3 py-2 text-[13px] font-bold text-white 
 const input="min-w-0 rounded-xl border border-line bg-white px-3 py-2 text-base text-ink";
 const path="/api/follow-ups/desk";
 const invoices="/follow-ups?section=invoices";
-const labels:Record<string,string>={invoice:"계산서 요청 등록",start:"처리 시작",wait:"재확인 예약",decision:"대표 판단 요청",bank:"입금 대조 요청",resume:"직원에게 돌려보내기",handover:"다음 근무 인계",done:"처리 완료",checked:"이미 처리됨·중복 등",interim:"고객에게 안내 후 기한 변경",create:"약속 등록",shift:"근무 인계",channel:"답변 확인 필요",promise:"후속 확인",manual:"직접 등록"};
+const labels:Record<string,string>={invoice:"계산서 요청 등록",start:"처리 시작",wait:"재확인 예약",decision:"대표 판단 요청",deadline_repaired:"기한 조정",resume:"직원에게 돌려보내기",handover:"다음 근무 인계",done:"처리 완료",checked:"이미 처리됨·중복 등",interim:"고객에게 안내 후 기한 변경",create:"약속 등록",shift:"근무 인계",channel:"답변 확인 필요",promise:"후속 확인",manual:"직접 등록"};
 const tabs:Record<string,string>={staff:"할 일",waiting:"대기",decision:"대표 확인",legacy:"기존 미정산",archive:"이전 기록",closed:"완료"};
 function stamp(value?:string) {
   if(!value) return "미정";
@@ -83,8 +84,8 @@ function Entry({edit,close,saved}:{edit:Editor;close:()=>void;saved:()=>void}){
     if(lock.current)return;
     lock.current=true;setBusy(true);setError("");
     try{
-      const body={action:a==="bank"?"decision":a,id:t?.id||edit.key,v:t?.v,next:next?.toISOString(),room:room.trim().replace(/^(?:.*\/chats\/)?(\d{5,26})$/,"chat:$1"),trade:tid.trim(),title,
-        note:((merged&&all?"전체 대조 · ":"")+(a==="bank"?"입금 대조 요청 · ":"")+note.trim())};
+      const body={action:a,id:t?.id||edit.key,v:t?.v,next:next?.toISOString(),room:room.trim().replace(/^(?:.*\/chats\/)?(\d{5,26})$/,"chat:$1"),trade:tid.trim(),title,
+        note:((merged&&all?"전체 대조 · ":"")+note.trim())};
       const r=await authFetch(path,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});
       const result=await r.json();
       if(!r.ok||!result?.ok)throw Error(result?.error||"최신 이력을 확인해 주세요.");
@@ -102,7 +103,7 @@ function Entry({edit,close,saved}:{edit:Editor;close:()=>void;saved:()=>void}){
         <input className={input} required={a==="invoice"} placeholder="카톡 대화방 번호 또는 주소" value={room} onChange={e=>setRoom(e.target.value)}/>
         <input className={input} required={a==="invoice"} placeholder={a==="invoice"?"거래번호 필수":"거래번호 260101-001 (있으면 입력)"} value={tid} onChange={e=>setTid(e.target.value)}/>
       </>}
-      <p>{a==="bank"?"대표가 확인할 거래번호와 입금 정보를 남겨 주세요.":a==="decision"?"대표 판단이 필요한 사유와 제안을 함께 적어 주세요.":a==="checked"?"대화·원장을 확인한 근거와 기발행, 중복, 취소 등 사유를 10자 이상 적어 주세요.":a==="handover"?"진행한 조치와 남은 일, 약속한 시각을 적어 주세요. 기존 기한이 유지됩니다.":a==="interim"?"고객에게 직접 안내한 뒤 저장하세요. 자동 발송되지 않습니다.":a==="done"?"무엇을 처리했고 어떻게 확인했나요?":a==="wait"?"다음에 확인할 내용을 적어 주세요.":"진행 상황과 남은 일을 적어 주세요."}</p>
+      <p>{a==="decision"?"대표 판단이 필요한 사유와 제안을 함께 적어 주세요.":a==="checked"?"대화·원장을 확인한 근거와 기발행, 중복, 취소 등 사유를 10자 이상 적어 주세요.":a==="handover"?"진행한 조치와 남은 일, 약속한 시각을 적어 주세요. 기존 기한이 유지됩니다.":a==="interim"?"고객에게 직접 안내한 뒤 저장하세요. 자동 발송되지 않습니다.":a==="done"?"무엇을 처리했고 어떻게 확인했나요?":a==="wait"?"다음에 확인할 내용을 적어 주세요.":"진행 상황과 남은 일을 적어 주세요."}</p>
       <textarea className={input} rows={3} required minLength={a==="checked"?10:a==="decision"||a==="interim"?8:a==="done"||a==="invoice"?6:3} maxLength={550}
         aria-label="조치 내용" placeholder={a==="done"?"예) 요청한 견적서 카톡 전달 확인":undefined} value={note} onChange={e=>setNote(e.target.value)}/>
       {timed&&<label>다음 확인 시각 (한국)<input type="datetime-local" className={input+" mt-1 w-full"} required value={time} onChange={e=>setTime(e.target.value)}/></label>}
@@ -155,22 +156,22 @@ function TaskRow({ t, d, open, room }: { t: Task; d: Inbox; open: Open; room: st
   const closed = t.phase === "closed", decision = d.view === "decision", legacy = d.view === "legacy";
   const invoice = t.kind === "tax_invoice";
   const allowed = !closed && d.view !== "archive" && (d.manager || (working(d) && d.who === t.actor));
-  const main = decision && !t.bank ? "resume" : invoice ? "" : "done";
+  const main = decision ? "resume" : invoice ? "" : "done";
   const late = Date.parse(t.due) < Date.parse(d.now) + 60000;
   const actions = decision ? [...(main !== "done" && !invoice ? ["done"] : []), "checked"] :
     [...(t.phase === "working" ? [] : ["start"]), ...(late && !legacy ? [] : ["wait"]), "interim",
-      ...(!legacy ? ["handover"] : []), ...(!d.manager ? ["bank", "decision"] : []), "checked"];
+      ...(!legacy ? ["handover"] : []), ...(!d.manager ? ["decision"] : []), "checked"];
   const instructions = t.note || t.detail || t.tip;
   return <div className="space-y-3 pb-4 text-sm leading-relaxed">
     {!closed && t.old && <p className="text-warn-fg">이전 요청입니다. 연락 전에 처리 이력을 확인해 주세요.</p>}
     {instructions && instructions !== t.title && <p className="whitespace-pre-line break-words text-ink-soft">{instructions}</p>}
     {!closed && invoice && <p className="font-semibold">기존 발행 내역과 전달 여부를 먼저 확인해 주세요.
-      {!d.manager && /입금|수납/.test(t.title+" "+t.detail) && " 입금 대조는 기타 처리에서 대표에게 요청하세요."}</p>}
+      {!d.manager && /입금|수납/.test(t.title+" "+t.detail) && " 입금 확인에서 거래별로 대조하세요."}</p>}
     <div className="flex flex-wrap items-center gap-3 font-bold text-brand-700">
       {chat.test(room) && <a href={"https://business.kakao.com/space/353491/channel/_xhPMls/chats/"+room.slice(5)}
         target="_blank" rel="noopener noreferrer">카톡 열기 ↗</a>}
       {t.tid && <a href={"/?tid="+encodeURIComponent(t.tid)}>거래 {t.tid}</a>}
-      {d.manager && (t.bank || t.note?.startsWith("입금 대조")) && <a href="/payments">입금 대조</a>}
+      {allowed && !legacy && (invoice||t.kind==="payment_check"||t.tid) && <BankCheck key={t.tid||t.id} tradeId={t.tid}/>}
     </div>
     {allowed && <div className="flex flex-wrap items-center gap-2">
       {invoice && !decision && <a className={primary} href={invoices}>계산서 처리</a>}
@@ -300,6 +301,7 @@ export function ServiceDesk({ active }: { active: boolean }) {
       {d && more && <section className="space-y-3 rounded-xl bg-white p-4 text-sm text-ink-soft ring-1 ring-line">
         <div className="flex flex-wrap gap-2">
           <button className={style} onClick={() => open("create")}>약속 등록</button>
+          {canEnter(d) && <BankCheck/>}
           {canEnter(d) && <button className={style} onClick={() => open("invoice")}>계산서 등록</button>}
         </div>
         {d.manager && <div className="flex flex-wrap gap-4 border-t border-line pt-3 font-semibold">
