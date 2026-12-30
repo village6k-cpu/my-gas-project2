@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { authFetch } from "@/lib/data/authFetch";
+import { BankCheck } from "@/components/BankCheck";
 import { ViewHeader } from "@/components/ViewHeader";
 import { Refresh, Search } from "@/components/icons";
 import { isCancelledReceipt, suggestedAllocation, validateAllocationDraft, validateOpeningBalance, allocationBalanceError, type Allocation, type AllocationDraft } from "@/lib/paymentAllocationForm";
@@ -38,9 +39,10 @@ function receiptLabel(receipt: Receipt) {
 }
 
 export function PaymentsView({ active = true }: { active?: boolean }) {
+  const [staff, setStaff] = useState<"on" | "off" | null>(null);
   const [data, setData] = useState<Workspace | null>(null);
   const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState<Filter>("unmatched");
+  const [filter, setFilter] = useState<Filter>("all");
   const [selected, setSelected] = useState<Receipt | null>(null);
   const [rows, setRows] = useState<AllocationDraft[]>([]);
   const [note, setNote] = useState("");
@@ -76,10 +78,16 @@ export function PaymentsView({ active = true }: { active?: boolean }) {
     try {
       const response = await authFetch(`/api/payments?search=${encodeURIComponent(search.trim())}`, { cache: "no-store" });
       const result = await response.json();
+      if (sequence !== loadSequence.current) return null;
+      if (response.status === 401 || response.status === 403) {
+        setData(null); select(null); setOpening(null);
+        setStaff(result.staff ? (result.onDuty ? "on" : "off") : null);
+        if (result.staff) return null;
+      }
       if (!response.ok || result.success === false || !Array.isArray(result.receipts) || !Array.isArray(result.trades)) {
         throw new Error(response.status === 401 ? "로그인이 만료되었습니다. 다시 로그인해 주세요." : result.error || "수납 내역을 불러오지 못했습니다.");
       }
-      if (sequence === loadSequence.current) setData(result);
+      if (sequence === loadSequence.current) { setStaff(null); setData(result); }
       return result as Workspace;
     } catch (cause) {
       if (sequence === loadSequence.current) setError(cause instanceof Error ? cause.message : "수납 조회에 실패했습니다.");
@@ -87,7 +95,7 @@ export function PaymentsView({ active = true }: { active?: boolean }) {
     } finally {
       if (sequence === loadSequence.current) setLoading(false);
     }
-  }, [search]);
+  }, [search, select]);
 
   useEffect(() => {
     if (!active) return;
@@ -106,7 +114,8 @@ export function PaymentsView({ active = true }: { active?: boolean }) {
   const tradeMap = useMemo(() => new Map((data?.trades || []).map((trade) => [trade.tradeId, trade])), [data]);
   const visibleTrades = useMemo(() => {
     const query = search.trim().toLowerCase();
-    return (data?.trades || []).filter((trade) => !query || `${trade.tradeId} ${trade.customerName}`.toLowerCase().includes(query))
+    const amount = query.replace(/[,₩원\s]/g, "");
+    return (data?.trades || []).filter((trade) => !query || (/^\d+$/.test(amount) && trade.billedAmount === Number(amount)) || `${trade.tradeId} ${trade.customerName}`.toLowerCase().includes(query))
       .sort((a, b) => b.tradeId.localeCompare(a.tradeId));
   }, [data, search]);
   const validation = validateAllocationDraft(selected?.amount || 0, rows, selected?.allocations || [], note);
@@ -174,6 +183,20 @@ export function PaymentsView({ active = true }: { active?: boolean }) {
     } finally { savingRef.current = false; setSaving(false); }
   }
 
+  if (staff) return <div className="min-h-screen bg-paper pb-28">
+    <ViewHeader title="입금 확인">
+      <button className={button} disabled={loading} onClick={()=>void load()}>새로고침</button>
+    </ViewHeader>
+    <section className="mx-auto max-w-md space-y-4 p-5">
+      <h1 className="text-xl font-extrabold">예약별 입금 확인</h1>
+      {error && <p role="alert" className="text-sm text-attention-fg">{error}</p>}
+      {staff==="on" ? <>
+        <p className="text-sm leading-6 text-ink-soft">예약을 선택하면 최근 은행 입금 알림과 해당 예약의 입금 내역을 확인할 수 있습니다.</p>
+        <BankCheck key={active?"active":"hidden"} />
+      </> : <p className="text-sm text-ink-soft">담당 근무 시간에 예약별 입금을 확인할 수 있습니다.</p>}
+    </section>
+  </div>;
+
   return (
     <div className="min-h-screen bg-paper text-ink">
       <header className="safe-top sticky top-0 z-30 border-b border-line/70 bg-paper/95 backdrop-blur">
@@ -185,14 +208,14 @@ export function PaymentsView({ active = true }: { active?: boolean }) {
       <div className="space-y-4 p-3 pb-28 sm:p-5 sm:pb-28">
         {error && <div role="alert" className="rounded-xl bg-attention-bg p-3 text-sm text-attention-fg">{error} <button className="ml-2 underline" onClick={() => void load()}>다시 시도</button></div>}
         {notice && <div role="status" className="rounded-xl border border-brand-100 bg-brand-50 p-3 text-sm text-brand-700">{notice}</div>}
-        {!!data?.syncWarnings?.length && <div role="alert" className="rounded-xl bg-attention-bg p-3 text-sm text-attention-fg"><p className="font-bold">동기화 확인 필요</p><ul className="mt-1 list-inside list-disc">{data.syncWarnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul></div>}
+        {!!data?.syncWarnings?.length && <details className="rounded-xl bg-attention-bg p-3 text-sm text-attention-fg"><summary className="cursor-pointer font-bold">시트 반영 확인 필요 · {data.syncWarnings.length}건</summary><ul className="mt-1 list-inside list-disc">{data.syncWarnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul></details>}
         <div className="grid grid-cols-3 gap-2">
           {[{ label: "미매칭", value: data?.counts.unmatched }, { label: "일부 연결", value: data?.counts.partial }, { label: "초과 수납 예약", value: data?.counts.credit }].map((item) => <div key={item.label} className="rounded-xl border border-line/70 bg-white p-3"><p className="text-[11px] font-bold text-ink-mute">{item.label}</p><p className="mt-1 text-2xl font-black tabular-nums">{item.value ?? "—"}<span className="ml-1 text-xs font-medium text-ink-faint">건</span></p></div>)}
         </div>
-        {data?.receipts.some((receipt) => receipt.source === "bank") && <p className="rounded-lg bg-paper p-3 text-xs leading-relaxed text-ink-mute">이전 은행 입금에는 이미 기존 수납액에 포함된 건이 있습니다. 연결 전 예약의 기존 수납 기준을 확인해 주세요. 기존 완납 상태는 유지되며, 미배분 금액을 다시 수납액에 더하지 않습니다.</p>}
-        <label className="relative block"><Search className="absolute left-3 top-3 h-4 w-4 text-ink-faint" /><span className="sr-only">입금자명 또는 거래번호 검색</span><input className={`${field} pl-9`} value={search} disabled={saving} onChange={(event) => setSearch(event.target.value)} placeholder="입금자명 · 고객명 · 거래번호 검색" /></label>
+        {data?.receipts.some((receipt) => receipt.source === "bank") && <p className="rounded-lg bg-paper p-3 text-xs leading-relaxed text-ink-mute">이미 받은 입금이 미매칭으로 남을 수 있습니다. 연결 전 기존 수납액을 확인하세요.</p>}
+        <label className="relative block"><Search className="absolute left-3 top-3 h-4 w-4 text-ink-faint" /><span className="sr-only">입금자명, 고객명, 금액 또는 거래번호 검색</span><input className={`${field} pl-9`} value={search} disabled={saving} onChange={(event) => { if (!search.trim()) setFilter("all"); setSearch(event.target.value); }} placeholder="입금자명 · 고객명 · 금액 · 거래번호" /></label>
         <div className="flex items-center gap-1 rounded-xl bg-line/30 p-1" role="group" aria-label="수납 상태 필터">
-          {([['unmatched', '미매칭'], ['partial', '일부 연결'], ['all', '전체']] as [Filter, string][]).map(([key, label]) => <button key={key} aria-pressed={filter === key} onClick={() => setFilter(key)} className={`flex-1 rounded-lg px-3 py-2 text-sm font-bold ${filter === key ? "bg-white text-brand-700 shadow-sm" : "text-ink-mute"}`}>{label}</button>)}
+          {([['all', '전체'], ['unmatched', '미매칭'], ['partial', '일부 연결']] as [Filter, string][]).map(([key, label]) => <button key={key} aria-pressed={filter === key} onClick={() => setFilter(key)} className={`flex-1 rounded-lg px-3 py-2 text-sm font-bold ${filter === key ? "bg-white text-brand-700 shadow-sm" : "text-ink-mute"}`}>{label}</button>)}
         </div>
         <div className="grid items-start gap-4 xl:grid-cols-[minmax(220px,0.85fr)_minmax(320px,1.15fr)]">
           <section aria-label="수납 목록" className="space-y-2">

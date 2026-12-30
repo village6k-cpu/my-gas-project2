@@ -79,7 +79,7 @@ test('공급가액 마감은 실입금액과 잔액을 구분하고 미확정이
   assert.match(vat,/부가세 포함 365,200원 입금 확인/);
   const paid=show({supplyAdjustment:33200});
   for(const label of ['공급가액 정산 완료','원청구액 365,200원','실입금 332,000원','남은 금액 0원'])assert(paid.includes(label));
-  assert(!paid.includes('일치하는 입금 문자가 없습니다'));
+  assert(!paid.includes('일치하는 입금 알림이 없습니다'));
   const pending=show({supplyPending:true,balance:33200});
   assert.match(pending,/차액을 청구하지 마세요/);
   assert.doesNotMatch(pending,/정산 완료/);

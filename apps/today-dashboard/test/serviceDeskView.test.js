@@ -19,7 +19,7 @@ const incident = load("components/IncidentView.tsx", {
   "@/components/ViewHeader":{}, "@/components/icons":{}, "@/lib/data/authFetch":{},
 });
 const { groupCards, DeskList, deskRows } = load("components/ServiceDesk.tsx", {
-  "./IncidentView":incident, "./ViewHeader": {}, "./FieldQuality": {FieldQuality:()=>React.createElement("button",null,"고장 기록")}, "./BankCheck": {BankCheck:()=>null}, "./icons": { ChevronRight: () => null }, "@/lib/data/authFetch": {},
+  "./IncidentView":incident, "./ViewHeader": {}, "./FieldQuality": {FieldQuality:()=>React.createElement("button",null,"고장 기록")}, "./BookingPicker": {}, "./BankCheck": {BankCheck:()=>null}, "./icons": { ChevronRight: () => null }, "@/lib/data/authFetch": {},
 });
 
 function job(id, props = {}) {

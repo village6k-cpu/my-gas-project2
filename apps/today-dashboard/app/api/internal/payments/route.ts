@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { reconcileBank, acknowledgePaymentProjections, ingestPayment, paymentBalances, paymentDb, projectPaymentBalances, projectionItem, refreshPaymentAccounts, validPaymentInternalKey } from "@/lib/server/paymentLedger";
+import { awaitingProjection, reconcileBank, acknowledgePaymentProjections, ingestPayment, paymentBalances, paymentDb, projectPaymentBalances, projectionItem, refreshPaymentAccounts, validPaymentInternalKey } from "@/lib/server/paymentLedger";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 180;
@@ -42,7 +42,7 @@ export async function POST(req: NextRequest) {
           row.status = current.status === "cancelled" ? "cancelled" : current.remaining_amount === 0 ? "allocated" : "unmatched";
         }
       }
-      const pending = (await paymentBalances(undefined, db)).filter(a => a.needs_projection).slice(0, 50).map(a => a.trade_id);
+      const pending = (await paymentBalances(undefined, db)).filter(awaitingProjection).slice(0, 50).map(a => a.trade_id);
       return json({ success: true, results, syncWarnings: await projectPaymentBalances(pending, db) });
     }
     if (body.action === "syncSnapshot") {
@@ -65,7 +65,7 @@ export async function POST(req: NextRequest) {
     if (body.action === "sync") {
       await refreshPaymentAccounts(undefined, undefined, db);
       await reconcileBank(db, false);
-      const pending = (await paymentBalances(undefined, db)).filter(a => a.needs_projection).slice(0, 50).map(a => a.trade_id);
+      const pending = (await paymentBalances(undefined, db)).filter(awaitingProjection).slice(0, 50).map(a => a.trade_id);
       return json({ success: true, syncWarnings: await projectPaymentBalances(pending, db) });
     }
     throw new Error("지원하지 않는 수납 작업입니다.");

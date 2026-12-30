@@ -1,6 +1,5 @@
 "use client";
 import { FieldQuality } from "./FieldQuality";
-import { DeskBanner } from "./ServiceDesk";
 
 import { useEffect, useMemo, useState } from "react";
 import type { TabKey, Trade } from "@/lib/domain/types";
@@ -178,10 +177,10 @@ export function TodayView() {
           </button>
         </ViewHeader>
 
-        {recent && finished ? <div className="mx-4 max-h-[44dvh] overflow-y-auto rounded-xl bg-white ring-1 ring-line">
+        {recent && finished && <div className="mx-4 max-h-[44dvh] overflow-y-auto rounded-xl bg-white ring-1 ring-line">
           <FieldQuality key={recent.tradeId+recent.phase} tradeId={recent.tradeId} recent={finished.customerName}
             initialSection="prep" onDismiss={() => setRecent(null)} />
-        </div> : <DeskBanner />}
+        </div>}
 
         {/* 날짜 내비 */}
         <div className="flex items-center gap-2 px-4 pt-2">

@@ -1,8 +1,9 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { authFetch } from "@/lib/data/authFetch";
-import { ChevronRight, Plus, Search, Refresh } from "./icons";
+import { ChevronRight, Plus, Search, Refresh, Calendar, Doc } from "./icons";
 import { ViewHeader } from "./ViewHeader";
+import { BookingPicker, ChatPicker, type Booking, type ChatOption } from "./BookingPicker";
 import { BankCheck } from "./BankCheck";
 import { IncidentDialog, headline, isPending, isRecent, matchesCase, useIncidents, type DeskIncident } from "./IncidentView";
 import { FieldQuality } from "./FieldQuality";
@@ -60,61 +61,68 @@ function useInbox<T extends Brief>(params:string,active:boolean) {
   },[load,active]);
   return {data:result?.key===params?result.body:undefined,busy,error,load};
 }
-export function DeskBanner(){
-  const {data:d,error}=useInbox<Brief>("view=brief",true);
-  const title = d?.manager && d.counts.decision ? "대표 확인" : "후속업무";
-  const count = d && (d.manager && d.counts.decision ? d.counts.decision : d.counts.ready + d.issues);
-  return <a href={d?.manager && d.counts.decision ? "/follow-ups?section=decision" : "/follow-ups"} className="mx-4 mt-2 flex min-h-10 items-center justify-between border-b border-line text-[14px] font-bold text-ink">
-    <span>{title} {error ? "다시 확인" : count != null && <span className="ml-1 text-brand-700">{count}건</span>}</span>
-    <ChevronRight className="h-4 w-4 text-ink-mute" />
-  </a>;
-}
-
-type Editor={action:string;task?:Task;room?:string;key:string};
-function Entry({edit,close,saved}:{edit:Editor;close:()=>void;saved:()=>void}){
+type Editor={action:string;task?:Task;room?:string;key:string;canSearch:boolean};
+function Entry({edit,close,saved}:{edit:Editor;close:()=>void;saved:(held:boolean)=>void}){
   const {action:a,task:t}=edit;
-  const [note,setNote]=useState(""),[time,setTime]=useState(""),[room,setRoom]=useState(edit.room||""),
-    [title,setTitle]=useState(""),[tid,setTid]=useState(t?.tid||""),[all,setAll]=useState(false),
+  const [note,setNote]=useState(""),[time,setTime]=useState(""),[booking,choose]=useState<Booking>(),
+    [title,setTitle]=useState(""),[selected,setChat]=useState<ChatOption>(),[all,setAll]=useState(false),
     [error,setError]=useState(""),[busy,setBusy]=useState(false);
+  const [hold,setHold]=useState(false),[link,setLink]=useState(false);
+  const invoice=a==="invoice";
+  const ready=invoice ? !!booking && (!!selected || hold) : !link || !!booking;
   const lock=useRef(false);
   const timed=["create","interim","wait"].includes(a);
   const merged=["done","checked"].includes(a)&&(t?.refs?.length||0)>1;
   const next=time?new Date(time+":00+09:00"):null;
   const draft=next&&a==="interim"?"기다리시게 해서 죄송합니다. "+stamp(next.toISOString())+"까지 진행 상황을 다시 알려드리겠습니다.":"";
   async function submit(){
-    if(lock.current)return;
+    if(lock.current||!ready)return;
     lock.current=true;setBusy(true);setError("");
     try{
-      const body={action:a,id:t?.id||edit.key,v:t?.v,next:next?.toISOString(),room:room.trim().replace(/^(?:.*\/chats\/)?(\d{5,26})$/,"chat:$1"),trade:tid.trim(),title,
+      const body={action:hold?"create":a,id:t?.id||edit.key,v:t?.v,
+        next:hold?new Date(Date.now()+15*60000).toISOString():next?.toISOString(),
+        room:invoice?selected?.room:edit.room,trade:booking?.id||t?.tid||"",
+        title:hold?booking?.name+" · 카톡 확인 후 계산서 요청 등록":title,
         note:((merged&&all?"전체 대조 · ":"")+note.trim())};
       const r=await authFetch(path,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});
       const result=await r.json();
       if(!r.ok||!result?.ok)throw Error(result?.error||"최신 이력을 확인해 주세요.");
-      saved();
+      saved(hold);
     }catch(e){setError(e instanceof Error?e.message:"처리 이력을 확인해 주세요.");}
     finally {setBusy(false);lock.current=false;}
   }
   return <div className="fixed inset-0 z-[80] flex items-end justify-center bg-black/40 p-2 sm:items-center">
     <form role="dialog" aria-modal="true" aria-label={labels[a]} onSubmit={e=>{e.preventDefault();void submit();}}
-      className="grid max-h-[90dvh] w-full max-w-lg gap-3 overflow-y-auto rounded-2xl bg-white p-5 text-sm shadow-xl">
+      className="grid max-h-[90dvh] w-full max-w-lg grid-cols-1 gap-3 overflow-y-auto overscroll-contain rounded-2xl bg-white p-4 text-sm shadow-xl">
       <h2 className="text-lg font-extrabold">{labels[a]}</h2>
       {t&&<p className="break-words font-bold">{taskName(t)}</p>}
-      {(a==="create"||a==="invoice")&&<>
-        {a==="create"?<input className={input} placeholder="무엇을 언제까지 해 주기로 했나요?" required maxLength={150} value={title} onChange={e=>setTitle(e.target.value)}/>:<p>이미 등록된 계산서인지 먼저 확인해 주세요.</p>}
-        <input className={input} required={a==="invoice"} placeholder="카톡 대화방 번호 또는 주소" value={room} onChange={e=>setRoom(e.target.value)}/>
-        <input className={input} required={a==="invoice"} placeholder={a==="invoice"?"거래번호 필수":"거래번호 260101-001 (있으면 입력)"} value={tid} onChange={e=>setTid(e.target.value)}/>
+      {a==="create" && <>
+        <input className={input} placeholder="무엇을 언제까지 해 주기로 했나요?" required maxLength={150} value={title} onChange={e=>setTitle(e.target.value)}/>
+        {edit.room && <p className="text-xs font-semibold text-brand-700">현재 카톡 대화에 연결됩니다.</p>}
+        {edit.canSearch && <button type="button" className={style} disabled={busy} onClick={()=>{choose(undefined);setLink(!link);}}>
+          {link?"예약 없이 등록":"예약 연결 (선택)"}</button>}
       </>}
-      <p>{a==="decision"?"대표 판단이 필요한 사유와 제안을 함께 적어 주세요.":a==="checked"?"대화·원장을 확인한 근거와 기발행, 중복, 취소 등 사유를 10자 이상 적어 주세요.":a==="handover"?"진행한 조치와 남은 일, 약속한 시각을 적어 주세요. 기존 기한이 유지됩니다.":a==="interim"?"고객에게 직접 안내한 뒤 저장하세요. 자동 발송되지 않습니다.":a==="done"?"무엇을 처리했고 어떻게 확인했나요?":a==="wait"?"다음에 확인할 내용을 적어 주세요.":"진행 상황과 남은 일을 적어 주세요."}</p>
+      {(invoice||link) && <BookingPicker mode={invoice?"invoice":"create"} booking={booking} disabled={busy}
+        choose={b=>{choose(b);setChat(undefined);setHold(false);setError("");if(invoice)setNote("");}}/>}
+      {invoice && booking && (hold ? <div className="rounded-xl bg-paper p-3">
+        <p>발행을 보류하고 15분 내 카톡을 확인할 후속업무를 남깁니다.</p>
+        <button type="button" disabled={busy} className="mt-2 font-bold text-brand-700" onClick={()=>{setHold(false);setNote("");}}>카톡 다시 찾기</button>
+      </div>:<ChatPicker key={booking.id} booking={booking} current={edit.room} selected={selected} disabled={busy}
+        choose={r=>{setChat(r);setError("");if(!r)setNote("");}} hold={()=>setHold(true)}/>)}
+      {ready && <>
+      <p>{invoice?"고객이 요청한 내용 (6자 이상)":a==="decision"?"대표 판단이 필요한 사유와 제안을 함께 적어 주세요.":a==="checked"?"대화·원장을 확인한 근거와 기발행, 중복, 취소 등 사유를 10자 이상 적어 주세요.":a==="handover"?"진행한 조치와 남은 일, 약속한 시각을 적어 주세요. 기존 기한이 유지됩니다.":a==="interim"?"고객에게 직접 안내한 뒤 저장하세요. 자동 발송되지 않습니다.":a==="done"?"무엇을 처리했고 어떻게 확인했나요?":a==="wait"?"다음에 확인할 내용을 적어 주세요.":"진행 상황과 남은 일을 적어 주세요."}</p>
       <textarea className={input} rows={3} required minLength={a==="checked"?10:a==="decision"||a==="interim"?8:a==="done"||a==="invoice"?6:3} maxLength={550}
-        aria-label="조치 내용" placeholder={a==="done"?"예) 요청한 견적서 카톡 전달 확인":undefined} value={note} onChange={e=>setNote(e.target.value)}/>
+        aria-label="조치 내용" placeholder={invoice?"예) 대여료 계산서 요청, 카톡에 등록증 첨부":a==="done"?"예) 요청한 견적서 카톡 전달 확인":undefined} value={note} onChange={e=>setNote(e.target.value)}/>
       {timed&&<label>다음 확인 시각 (한국)<input type="datetime-local" className={input+" mt-1 w-full"} required value={time} onChange={e=>setTime(e.target.value)}/></label>}
       {timed&&<div className="flex gap-2">{[10,30,60].map(m=><button type="button" className={style} key={m}
         onClick={()=>setTime(new Date(Date.now()+(540+m)*60000).toISOString().slice(0,16))}>{m}분 후</button>)}</div>}
       {draft&&<p className="select-text rounded-xl bg-paper p-3">안내 초안 · {draft}</p>}
       {merged&&<label><input type="checkbox" required checked={all} onChange={e=>setAll(e.target.checked)}/> 묶인 원본 {t?.refs?.length}건을 전부 대조했습니다.</label>}
+      {invoice && !hold && <p className="text-xs text-ink-soft">요청만 등록합니다. 계산서는 이 화면에서 발행되지 않습니다.</p>}
+      </>}
       {error&&<p role="alert" className="text-attention-fg">{error}</p>}
       <div className="flex justify-end gap-2"><button type="button" className={style} disabled={busy} onClick={close}>닫기</button>
-        <button disabled={busy} className={primary}>{busy?"저장 중…":a==="interim"?"안내 후 저장":labels[a]}</button></div>
+        {ready && <button disabled={busy} className={primary}>{busy?"저장 중…":hold?"확인 업무 남기기":a==="interim"?"안내 후 저장":labels[a]}</button>}</div>
     </form>
   </div>;
 }
@@ -151,7 +159,7 @@ export function groupCards(cards: Card[], focus: boolean) {
   return { main: main.sort(compare), checks: checks.sort(compare) };
 }
 function canEnter(d: Brief) {
-  return d.manager || (working(d) && d.shift?.staff === d.who);
+  return d.manager || (!!working(d) && d.shift?.staff === d.who);
 }
 function TaskRow({ t, d, open, room }: { t: Task; d: Inbox; open: Open; room: string }) {
   const closed = t.phase === "closed", decision = d.view === "decision", legacy = d.view === "legacy";
@@ -352,16 +360,25 @@ export function DeskList({ d, search, open, incidents=[], review=()=>{}, page=0 
     </details>}
   </div>;
 }
+function ActionRow({icon:Icon,title,hint}:{icon:typeof Search;title:string;hint:string}) {
+  return <span className="flex min-h-16 items-center gap-3 py-4">
+    <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-brand-50 text-brand-700"><Icon className="h-5 w-5"/></span>
+    <span className="flex-1"><b className="block text-base">{title}</b><span className="mt-0.5 block text-xs text-ink-mute">{hint}</span></span>
+    <ChevronRight className="h-4 w-4 text-ink-faint"/>
+  </span>;
+}
+
 export function ServiceDesk({ active, initial }: { active: boolean; initial:string }) {
   const [view,setView] = useState(initial), [q,setQ] = useState(""), [search,setSearch] = useState(""), [page,setPage] = useState(0);
   const [edit,setEdit] = useState<Editor>(), [notice,setNotice] = useState("");
+  const [bank,showBank] = useState(false);
   const [finding,showSearch] = useState(false), [more,showMore] = useState(false);
   const params = new URLSearchParams({view,q:search,page:String(page),group:"shift"}).toString();
   const [selected,review] = useState<DeskIncident>();
-  const {data:d,busy,error,load} = useInbox<Inbox>(params,active&&!edit&&!selected);
+  const {data:d,busy,error,load} = useInbox<Inbox>(params,active&&!edit&&!selected&&!bank);
   const ledger = useIncidents(!!(active && d?.canReview && d.view==="staff"),Math.floor((Date.parse(d?.now || "") || 0)/300000));
   function open(action:string,task?:Task,room?:string) {
-    setNotice(""); showMore(false); setEdit({action,task,room,key:crypto.randomUUID()});
+    setNotice(""); showMore(false); setEdit({action,task,room,key:crypto.randomUUID(),canSearch:!!d && canEnter(d)});
   }
   function select(v:string) {
     setPage(0); setQ(""); setSearch(""); setView(v); setNotice(""); showMore(false); showSearch(false);
@@ -376,7 +393,7 @@ export function ServiceDesk({ active, initial }: { active: boolean; initial:stri
           if (finding) {setQ(""); setSearch(""); setPage(0);}
           showSearch(!finding); showMore(false);
         }}><Search className="h-5 w-5" /></button>
-        {d && <button className={icon} title="업무 추가 및 더보기" aria-label="업무 추가 및 더보기" aria-expanded={more} onClick={() => showMore(!more)}>
+        {d && <button className={icon} title="업무 추가 및 더보기" aria-label="업무 추가 및 더보기" aria-expanded={more} onClick={() => {showSearch(false); showMore(!more);}}>
           <Plus className={"h-5 w-5 " + (more ? "rotate-45" : "")} />
         </button>}
         <button className={icon} aria-label="새로고침" disabled={busy} onClick={() => { void load(); ledger.reload(); }}>
@@ -387,25 +404,45 @@ export function ServiceDesk({ active, initial }: { active: boolean; initial:stri
     <main className="mx-auto max-w-2xl space-y-3 px-3 pt-4 sm:px-5">
       {error && <p role="alert" className="rounded-xl bg-warn-bg p-4 text-warn-fg">{error} · <a href={invoices} className="underline">계산서 보기</a></p>}
       {finding && <form onSubmit={e => {e.preventDefault();setPage(0);setSearch(q.trim());}} className="flex gap-2">
-        <input className={input+" flex-1"} aria-label="현재 목록 검색" placeholder={d?.canReview && d.view==="staff" ? "고객명, 거래번호, 장비명, 기록" : "고객명, 거래번호, 대화방"} maxLength={70} value={q} onChange={e=>setQ(e.target.value)}/>
+        <input className={input+" flex-1"} aria-label="현재 목록 검색" placeholder="고객명, 장비명, 업무 내용" maxLength={70} value={q} onChange={e=>setQ(e.target.value)}/>
         <button className={primary}>검색</button>
       </form>}
-      {d && more && <section className="space-y-3 rounded-xl bg-white p-4 text-sm text-ink-soft ring-1 ring-line">
-        <div className="flex flex-wrap gap-2">
-          <button className={style} onClick={() => open("create")}>약속 등록</button>
-          {canEnter(d) && <BankCheck/>}
-          {canEnter(d) && <button className={style} onClick={() => open("invoice")}>계산서 등록</button>}
-        </div>
-        {d.manager && <div className="flex flex-wrap gap-4 border-t border-line pt-3 font-semibold">
-          {["legacy","archive"].map(v => <button key={v} onClick={() => select(v)}>{tabs[v]}</button>)}
-          <a href="/payments">입금 대조</a><a href="/follow-ups?section=original">원본과 자동화</a>
-        </div>}
-        <p>{d.display} · {d.shift ? (working(d)?"근무 중":"다음 근무")+" "+d.names[d.shift.staff]+" "+stamp(d.shift.begins)+" – "+stamp(d.shift.ends) : "근무표 확인 필요"}</p>
-        <details><summary className="cursor-pointer">최근 7일 처리 기록</summary>
-          <p className="mt-2">완료 {d.week.done} · 기처리 확인 {d.week.checked} · 중간 안내 {d.week.interim} · 대표 요청 {d.week.escalated}</p>
-          <p>현재 기한 경과 {d.counts.overdue}건 · 자동 종료와 원본 작업대 완료 제외</p>
-        </details>
-      </section>}
+      {active && bank && <BankCheck onClose={()=>showBank(false)} onSaved={()=>void load()}/>}
+      {d && more && <div className="fixed inset-0 z-[70] flex items-end justify-center bg-black/35 sm:items-center sm:p-4"
+        onClick={e=>{if(e.target===e.currentTarget) showMore(false);}}>
+        <section role="dialog" aria-modal="true" aria-label="빠른 업무" className="safe-bottom max-h-[90dvh] w-full max-w-md overflow-y-auto overscroll-contain rounded-t-3xl bg-white text-sm text-ink shadow-xl sm:rounded-3xl">
+          <div className="px-5 pb-5 pt-3">
+            <div className="mb-1 flex items-center justify-between"><h2 className="text-lg font-extrabold">빠른 업무</h2>
+              <button className="tap p-3 pr-0 font-bold text-ink-mute" onClick={()=>showMore(false)}>닫기</button></div>
+            <div className="divide-y divide-line/70">
+              {canEnter(d) && <button className="tap block w-full text-left" onClick={()=>{showMore(false);showBank(true);}}>
+                <ActionRow icon={Search} title="입금 확인" hint="예약을 골라 은행 입금 내역 조회"/>
+              </button>}
+              {canEnter(d) && <button className="tap block w-full text-left" onClick={()=>open("invoice")}>
+                <ActionRow icon={Doc} title="계산서 요청 등록" hint="예약과 카톡을 선택해 요청 남기기"/>
+              </button>}
+              <button className="tap block w-full text-left" onClick={()=>open("create")}>
+                <ActionRow icon={Calendar} title="약속 등록" hint="고객에게 할 일과 알림 시각 정하기"/>
+              </button>
+            </div>
+            {!canEnter(d) && <p className="pb-3 text-xs text-ink-mute">입금 확인과 계산서 등록은 담당 근무 시간에 열립니다.</p>}
+            {d.manager && <details className="border-t border-line">
+              <summary className="cursor-pointer py-4 font-semibold text-ink-soft">관리 도구</summary>
+              <div className="grid grid-cols-2 gap-2 pb-4">
+                <a className={style} href="/payments">전체 수납 내역</a>
+                {["legacy","archive"].map(v=><button className={style} key={v} onClick={()=>select(v)}>{tabs[v]}</button>)}
+                <a className={style} href="/follow-ups?section=original">원본과 자동화</a>
+              </div>
+            </details>}
+            <details className="border-t border-line text-ink-soft">
+              <summary className="cursor-pointer py-4 font-semibold">근무 정보와 최근 7일 기록</summary>
+              <p>{d.display} · {d.shift ? (working(d)?"근무 중":"다음 근무")+" "+d.names[d.shift.staff]+" "+stamp(d.shift.begins)+" – "+stamp(d.shift.ends) : "근무표 확인 필요"}</p>
+              <p className="mt-2">완료 {d.week.done} · 기처리 확인 {d.week.checked} · 중간 안내 {d.week.interim} · 대표 요청 {d.week.escalated}</p>
+              <p>현재 기한 경과 {d.counts.overdue}건 · 자동 종료와 원본 작업대 완료 제외</p>
+            </details>
+          </div>
+        </section>
+      </div>}
       {!d && !error && <p className="py-5 text-center text-sm text-ink-mute">업무를 불러오는 중…</p>}
       {d && !error && <>
         <nav aria-label="후속업무 목록" className="flex flex-wrap items-center gap-x-3 px-1 text-sm font-bold">
@@ -434,8 +471,8 @@ export function ServiceDesk({ active, initial }: { active: boolean; initial:stri
         </div>}
       </>}
     </main>
-    {edit && <Entry edit={edit} close={()=>setEdit(undefined)} saved={() => {
-      setEdit(undefined); setNotice(labels[edit.action]+" 기록을 저장했습니다.");
+    {edit && <Entry edit={edit} close={()=>setEdit(undefined)} saved={held => {
+      setEdit(undefined); setNotice(held?"카톡을 확인할 후속업무를 등록했습니다.":labels[edit.action]+" 기록을 저장했습니다.");
     }} />}
   </div>;
 }

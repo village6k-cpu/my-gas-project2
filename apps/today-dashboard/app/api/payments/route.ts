@@ -13,7 +13,9 @@ function failure(error: unknown) {
 export async function GET(req: NextRequest) {
   const user=await getAuthedUser(req);
   if (!user) return json({ error: "직원 로그인이 필요합니다." }, 401);
-  if (!(await serviceAccess(user.id))?.manager) return json({ error: "전체 원장은 대표 전용입니다. 근무 중에는 후속업무에서 거래별 입금 확인을 이용하세요." }, 403);
+  const access=await serviceAccess(user.id);
+  if (!access) return json({error:"근무자 정보를 확인할 수 없습니다. 새로고침해 주세요."},403);
+  if (!access.manager) return json({error:"전체 원장은 대표 전용입니다.", staff:true, onDuty:access.onDuty},403);
   if (!paymentLedgerEnabled()) return json({ error: "수납 관리 전환 준비 중입니다." }, 503);
   try { return json(await getPaymentWorkspace(req.nextUrl.searchParams.get("search") ?? "")); }
   catch (error) { return failure(error); }

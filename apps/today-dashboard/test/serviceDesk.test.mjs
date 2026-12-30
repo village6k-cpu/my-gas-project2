@@ -101,3 +101,11 @@ test('입금 문자만 조회할 때 근무 권한과 예약번호를 검증하�
   assert.equal((await r.post(input)).status,200);
   assert.deepEqual(r.record,[['service_bank_sms',{p_trade:input.trade,p_actor:staff.id,p_sender:'입금고객'}]]);
 });
+
+test('직원 수납 탭은 근무 중에만 예약별 조회를 안내하고 전액 원장 데이터는 주지 않는다',async()=>{
+  for (const onDuty of [true,false]) {
+    const {body,status}=await route('payments',{onDuty}).get();
+    assert.equal(status,403); assert.equal(body.staff,true); assert.equal(body.onDuty,onDuty);
+    assert.equal(body.receipts,undefined);assert.equal(body.trades,undefined);
+  }
+});

@@ -261,3 +261,39 @@ test('do not offer another payment if the active approval result is truncated', 
   const h = harness({ receiptCount: 2 });
   await assert.rejects(h.api.getPayablePaymentBalances(['261020-001']), /승인 이력/);
 });
+
+test('수납 검색은 시트에 쓰지 않고 기반영 오류를 제외하며 완납 고객과 금액도 찾는다', async () => {
+  const h = harness({
+    accounts: [account({ balance:0, projection_error:'이전 잠금' }),
+      account({trade_id:'261020-002', needs_projection:true, projection_error:'확인 필요'})],
+    receipts:[receipt({payer_name:'별명',remaining_amount:0, allocations:[{trade_id:'261020-001'}]})],
+  });
+  for (const search of ['김수납','100,000원','100000','별명','261020-001']) {
+    const data = await h.api.getPaymentWorkspace(search);
+    assert.equal(data.receipts.length,1);
+    assert.deepEqual(copy(data.syncWarnings),['261020-002: 확인 필요']);
+  }
+  assert.equal((await h.api.getPaymentWorkspace('100,001원')).receipts.length,0);
+  assert.equal(h.calls.gas.length+h.calls.rpc.length,0);
+  assert(!h.calls.queries.some(q=>q.method==='update'));
+});
+test('시트 동기화 대상은 대기열 한도 적용 전에 보류·취소·금액 미확정을 제외한다',()=>{
+  const h=harness();
+  const queued=[...Array(50).fill(account({needs_projection:true,billed_amount:null})),
+    account({needs_projection:true,contract_status:'취소'}),account({needs_projection:true,review_required:true}),
+    account({needs_projection:true,trade_id:'261020-099'})].filter(h.api.awaitingProjection).slice(0,50);
+  assert.deepEqual(queued.map(a=>a.trade_id),['261020-099']);
+});
+test('지연 도착한 잠금 오류는 이미 반영된 버전과 더 최신 버전을 덮지 않는다',async()=>{
+  const {api}=harness();
+  for (const [revision, projected, expected] of [[2,2,false],[3,1,false],[2,1,true]]) {
+    const row={trade_id:'261020-001',revision,projected_revision:projected};
+    const chain={};
+    let match=true, wrote=false;
+    chain.update=()=>chain;
+    chain.eq=(k,v)=>{ match=match&&row[k]===v; return chain; };
+    chain.lt=(k,v)=>{ wrote=match&&row[k]<v; return Promise.resolve({data:null,error:null}); };
+    await api.acknowledgePaymentProjections([], [{tradeId:row.trade_id,revision:2,reason:'잠금'}], {from:()=>chain});
+    assert.equal(wrote,expected);
+  }
+});

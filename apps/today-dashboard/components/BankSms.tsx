@@ -59,12 +59,12 @@ export function watchBankSms(trade: string, sender: string, update: (state: Stat
       if (controller.signal.aborted) throw new Error("timeout");
       if (!response.ok) {
         retry = ![400, 401, 403, 404].includes(response.status);
-        update({ error: data.error || "입금 문자 조회 실패" });
+        update({ error: data.error || "은행 알림 조회 실패" });
       } else if (data.trade === trade && Array.isArray(data.rows)) {
         update({ snapshot: data });
       } else throw new Error("invalid response");
     } catch {
-      if (current === controller) update({ error: "문자 조회가 지연돼 다시 확인 중입니다. 재입금을 요청하지 마세요." });
+      if (current === controller) update({ error: "은행 알림 조회가 지연돼 다시 확인 중입니다. 재입금을 요청하지 마세요." });
     } finally {
       clearTimeout(timeout);
       if (current === controller && retry) timer = setTimeout(read, 3000);
@@ -95,7 +95,7 @@ export function BankSms({trade, sender}: {trade: string; sender: string}) {
   const [state, setState] = useState<State>({});
   useEffect(() => watchBankSms(trade, sender, setState), [trade, sender]);
   if (state.error) return <p role="alert" className="rounded-xl bg-attention-bg p-3 text-attention-fg">{state.error}</p>;
-  return state.snapshot ? <SmsEvidence data={state.snapshot}/> : <p role="status">입금 문자 확인 중…</p>;
+  return state.snapshot ? <SmsEvidence data={state.snapshot}/> : <p role="status">은행 입금 내역 확인 중…</p>;
 }
 
 export function SmsEvidence({data}: {data: Snapshot}) {
@@ -131,24 +131,24 @@ export function SmsEvidence({data}: {data: Snapshot}) {
     row.stage === "ledger" ? "은행 원장에도 표시됐습니다. 수납 연결을 확인하세요." :
     "이름·금액 일치 · 고객의 이체 시각도 확인하세요.";
   return (
-    <section aria-label="최근 30분 입금 문자" className="rounded-xl bg-paper p-3">
+    <section aria-label="최근 30분 은행 입금 알림" className="rounded-xl bg-paper p-3">
       <div className="flex flex-wrap items-center justify-between gap-1">
         <b>{data.name} · {data.balance === null ? "장부 확인 중" : "남은 금액 " + won(data.balance)}</b>
         <span className="text-xs text-ink-mute">{clock(data.checked, true)} 조회 · 자동 갱신</span>
       </div>
       <div aria-live="polite">
-        {!row ? <p className="mt-2">{!data.mirror && <b className="block text-attention-fg">맥 문자 동기화 지연 · 은행 원장도 확인하세요.</b>}최근 30분간 일치하는 입금 문자가 없습니다. 문자만으로 미입금을 판단하지 마세요.</p> :
+        {!row ? <p className="mt-2">{!data.mirror && <b className="block text-attention-fg">은행 알림 동기화 지연 · 은행 원장도 확인하세요.</b>}최근 30분간 일치하는 입금 알림이 없습니다. 이 결과만으로 미입금을 판단하지 마세요.</p> :
           <>
             {data.rows.map((item, i) => (
               <div key={i} className="mt-2 border-t border-line pt-2">
                 <div className="flex flex-wrap justify-between gap-1 text-base font-bold">
                   <span className="break-all">{item.sender}</span><span>{won(item.amount)}</span>
                 </div>
-                <p className="text-xs text-ink-soft">우리은행 {clock(item.at)} 입금 · {clock(item.received, true)} 문자 수신</p>
+                <p className="text-xs text-ink-soft">우리은행 {clock(item.at)} 입금 · {clock(item.received, true)} 알림 수신</p>
               </div>
             ))}
             <p className={"mt-2 font-bold " + (exact && row.stage !== "other" ? "text-brand-700" : "text-attention-fg")}>{warning}</p>
-            {data.rows.some(r => r.stage === "sms") && <p className="mt-1 text-xs text-ink-soft">문자 수신만 확인됐습니다. 수납은 은행 원장으로 처리됩니다.</p>}
+            {data.rows.some(r => r.stage === "sms") && <p className="mt-1 text-xs text-ink-soft">은행 알림만 확인됐습니다. 수납은 은행 원장으로 처리됩니다.</p>}
           </>}
       </div>
     </section>

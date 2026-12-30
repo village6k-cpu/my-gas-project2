@@ -67,12 +67,21 @@ export async function acknowledgePaymentProjections(applied: Row[], rejected: Ro
     checked(await db.from("payment_accounts").update({ projected_revision: row.revision, projection_error: null })
       .eq("trade_id", row.tradeId).eq("revision", row.revision));
   }
+  // 늦게 도착한 실패 응답이 먼저 성공한 동일 버전이나 새 버전을 덮지 않도록 한다.
+  const unknown = rejected.filter(r => !Number.isSafeInteger(r.revision)).map(r => r.tradeId);
+  const pending = unknown.length ? await paymentBalances(unknown, db) : [];
   for (const row of rejected) {
-    checked(await db.from("payment_accounts").update({ projection_error: String(row.reason || "반영 대기") }).eq("trade_id", row.tradeId));
+    const revision = row.revision ?? pending.find(a => a.trade_id === row.tradeId && a.needs_projection)?.revision;
+    if (!Number.isSafeInteger(revision)) continue;
+    checked(await db.from("payment_accounts").update({ projection_error: String(row.reason || "반영 대기") })
+      .eq("trade_id", row.tradeId).eq("revision", revision).lt("projected_revision", revision));
   }
 }
+export function awaitingProjection(a: Row) {
+  return a.needs_projection && !a.review_required && a.billed_amount != null && !["취소", "계약누락"].includes(a.contract_status);
+}
 export async function projectPaymentBalances(tids?: string[], db = paymentDb()) {
-  const accounts = (await paymentBalances(tids, db)).filter(a => a.needs_projection && !a.review_required && a.billed_amount !== null && a.contract_status !== "취소" && a.contract_status !== "계약누락");
+  const accounts = (await paymentBalances(tids, db)).filter(awaitingProjection);
   if (!accounts.length) return [];
   const warnings: string[] = [];
   for (let offset = 0; offset < accounts.length; offset += 50) {
@@ -80,7 +89,10 @@ export async function projectPaymentBalances(tids?: string[], db = paymentDb()) 
     try {
       const result = await gasPost({ action: "paymentLedgerProjection", items: batch.map(projectionItem) }) as Row;
       if (result?.success !== true || !Array.isArray(result.applied)) throw new Error(result?.error || "장부 반영 확인 실패");
-      await acknowledgePaymentProjections(result.applied, result.rejected ?? [], db);
+      const rejected = (result.rejected ?? []).map((r: Row) => ({
+        ...r, revision: batch.find(a => a.trade_id === r.tradeId)?.revision,
+      }));
+      await acknowledgePaymentProjections(result.applied, rejected, db);
       for (const row of result.rejected ?? []) warnings.push(`${row.tradeId}: ${row.reason}`);
       // 직원 화면용 복사본에도 동일 잔액 상태를 반영한다. 동시 변경은 revision 재조회로 보호한다.
       for (const applied of result.applied) {
@@ -92,7 +104,7 @@ export async function projectPaymentBalances(tids?: string[], db = paymentDb()) 
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       warnings.push(message);
-      await acknowledgePaymentProjections([], batch.map(a => ({ tradeId: a.trade_id, reason: message })), db);
+      await acknowledgePaymentProjections([], batch.map(a => ({ tradeId: a.trade_id, revision: a.revision, reason: message })), db);
       break; // 원본/배분은 커밋되어 있다. 실패는 다음 동기화에서 재시도한다.
     }
   }
@@ -268,17 +280,20 @@ export async function ingestPayment(input: Row, actor: string, options: { refres
     status: stored.status === "cancelled" ? "cancelled" : stored.remaining_amount === 0 ? "allocated" : "unmatched",
     duplicate: result.duplicate, reviewReason: stored.review_reason, syncWarnings, receipt: stored };
 }
-export async function getPaymentWorkspace(search = "", refresh = true) {
+// 조회할 때는 시트를 쓰지 않는다. 동기화 작업과 저장 경로에서 반영한다.
+export async function getPaymentWorkspace(search = "") {
   const db = paymentDb();
-  if (refresh) await refreshPaymentAccounts(undefined, undefined, db);
-  const pending = (await paymentBalances(undefined, db)).filter(a => a.needs_projection).slice(0, 50).map(a => a.trade_id);
-  const syncWarnings = await projectPaymentBalances(pending, db);
   const [accounts, receipts] = await Promise.all([paymentBalances(undefined, db), allPaymentRows("payment_receipt_balances", db)]);
   const needle = normalizedName(search);
   const trades = accounts.map(a => ({ tradeId: a.trade_id, customerName: a.customer_name || "", billedAmount: a.billed_amount,
     paidAmount: a.paid_amount, supplyAdjustment: a.supply_adjustment ?? 0, openingPaid: a.opening_paid, reviewRequired: a.review_required,
     balance: a.balance, credit: a.credit, status: a.status, revision: a.revision }));
-  const filtered = receipts.filter(r => !needle || normalizedName([r.payer_name, r.source_id, ...(r.allocations ?? []).map((a: Row) => a.trade_id)].join(" ")).includes(needle) || receiptCandidates(r, accounts).some(a => normalizedName(a.trade_id + a.customer_name).includes(needle)));
+  const names = new Map(trades.map(t => [t.tradeId, t.customerName]));
+  const amount = search.replace(/[,₩원\s]/g, "");
+  const filtered = receipts.filter(r => !needle || (/^\d+$/.test(amount) && Number(amount) === r.amount)
+    || [r.payer_name, r.source_id, ...(r.allocations ?? []).flatMap((a: Row) => [a.trade_id, names.get(a.trade_id)])]
+      .some(value => normalizedName(value).includes(needle))
+    || receiptCandidates(r, accounts).some(a => normalizedName(a.trade_id + a.customer_name).includes(needle)));
   return {
     receipts: filtered.sort((a, b) => Date.parse(b.occurred_at) - Date.parse(a.occurred_at)).map(r => ({
       id: r.id, source: r.source, sourceId: r.source_id, amount: r.amount, allocatedAmount: r.allocated_amount,
@@ -290,6 +305,7 @@ export async function getPaymentWorkspace(search = "", refresh = true) {
     counts: { unmatched: receipts.filter(r => r.status === "active" && r.remaining_amount > 0 && r.allocated_amount === 0).length,
       partial: receipts.filter(r => r.status === "active" && r.remaining_amount > 0 && r.allocated_amount > 0).length,
       credit: accounts.filter(a => a.credit > 0).length },
-    syncWarnings: [...syncWarnings, ...accounts.filter(a => a.projection_error).map(a => `${a.trade_id}: ${a.projection_error}`)],
+    syncWarnings: accounts.filter(a => a.needs_projection && a.projection_error)
+      .map(a => `${a.trade_id}: ${a.projection_error}`),
   };
 }

@@ -2,6 +2,7 @@
 import {useRef,useState} from "react";
 import {createPortal} from "react-dom";
 import {authFetch} from "@/lib/data/authFetch";
+import {BookingPicker, type Booking} from "./BookingPicker";
 import {BankSms} from "./BankSms";
 
 type Deposit={id:string;at:string;amount:number;sender:string;named:boolean};
@@ -9,8 +10,9 @@ type Result={trade:string;name:string;balance:number;revision:number;ready:boole
 const won=(n:number)=>n.toLocaleString("ko-KR")+"원";
 const input="w-full rounded-xl border border-line bg-white p-2 text-base font-normal text-ink";
 const button="tap rounded-xl bg-ink px-3 py-2 text-sm font-bold text-white disabled:opacity-40";
-export function BankCheck({tradeId="",onSaved,onsite=false}:{tradeId?:string;onSaved?:()=>void;onsite?:boolean}){
-  const [visible,show]=useState(false),[trade,setTrade]=useState(tradeId),[sender,setSender]=useState("");
+export function BankCheck({tradeId="",onSaved,onsite=false,onClose}:{tradeId?:string;onSaved?:()=>void;onsite?:boolean;onClose?:()=>void}){
+  const [visible,show]=useState(!!onClose),[booking,choose]=useState<Booking>(),[sender,setSender]=useState("");
+  const trade=tradeId || booking?.id || "";
   const [result,setResult]=useState<Result>(),[pick,select]=useState<Deposit>(),[note,setNote]=useState("");
   const [info,setInfo]=useState(""),[busy,setBusy]=useState(false),lock=useRef(false);
   function reset(){setInfo("");setResult(undefined);select(undefined);setNote("");}
@@ -34,18 +36,21 @@ export function BankCheck({tradeId="",onSaved,onsite=false}:{tradeId?:string;onS
   }
   const valid=/^\d{6}-\d{3}$/.test(trade.trim());
   return <>
-    <button type="button" className="tap shrink-0 text-sm font-bold text-brand-700" onClick={()=>{reset();show(true);}}>{onsite?"입금 문자":"입금 확인"}</button>
+    {!onClose && <button type="button" className="tap shrink-0 rounded-lg bg-brand-50 px-2.5 py-2 text-sm font-bold text-brand-700" onClick={()=>{reset();choose(undefined);show(true);}}>입금 확인</button>}
     {visible&&createPortal(<div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/40 p-3" onClick={e=>e.stopPropagation()}>
       <section role="dialog" aria-modal="true" aria-label="거래별 입금 확인"
         className="max-h-[88dvh] w-full max-w-md space-y-3 overflow-auto rounded-2xl bg-white p-5 text-left text-sm font-normal text-ink shadow-xl">
-        <div className="flex items-center justify-between"><h2 className="text-lg font-bold">{onsite?"입금 문자 · "+tradeId:"입금 확인"}</h2>
-          <button type="button" className="tap px-2" disabled={busy} onClick={()=>{show(false);reset();setSender("");}}>닫기</button></div>
-        {!onsite&&<input className={input} aria-label="거래번호" disabled={busy||!!tradeId} value={trade} placeholder="거래번호 261230-001"
-         onChange={e=>{reset();setTrade(e.target.value);}}/>}
-        {valid&&<BankSms key={trade.trim()+":"+sender.trim()} trade={trade.trim()} sender={sender.trim()}/>}
+        <div className="flex items-center justify-between"><h2 className="text-lg font-bold">입금 확인</h2>
+          <button type="button" className="tap px-2" disabled={busy} onClick={()=>{show(false);reset();setSender("");onClose?.();}}>닫기</button></div>
+        {!tradeId && <BookingPicker mode="bank" booking={booking} disabled={busy}
+          choose={b=>{reset();setSender("");choose(b);}}/>}
+        {valid && <>
+        <p className="text-xs leading-5 text-ink-soft">{tradeId && tradeId+" · "}최근 30분 은행 입금 알림을 조회합니다. 고객에게 문자가 발송되지 않습니다.</p>
+        <BankSms key={trade.trim()+":"+sender.trim()} trade={trade.trim()} sender={sender.trim()}/>
         <input className={input} aria-label="고객이 알려 준 입금자명" disabled={busy} value={sender} maxLength={64}
-          placeholder="다른 이름으로 입금했다면 입금자명" onChange={e=>{reset();setSender(e.target.value);}}/>
+          placeholder="입금자명이 다르면 입력 (선택)" onChange={e=>{reset();setSender(e.target.value);}}/>
         {!onsite&&<button type="button" className={button} disabled={busy||!valid} onClick={()=>void check()}>은행 원장 조회</button>}
+        </>}
         {result&&<><p className="font-bold">{result.name} · {result.trade} · {result.vat?"부가세 "+won(result.vat)+" 대조":result.paid?"정산 완료":"잔액 "+won(result.balance)}</p>
           {!result.paid&&(!result.ready?<p>장부 반영 대기 또는 금액 불일치입니다. 고객에게 결제를 요청하지 마세요.</p>:
            !result.rows.length&&result.vat?<p>부가세와 일치하는 입금이 아직 없습니다. 다른 이름이면 입금자명을 입력해 다시 조회하세요. 중복 입금을 요청하지 마세요.</p>:
