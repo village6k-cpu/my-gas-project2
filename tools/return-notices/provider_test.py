@@ -1,0 +1,51 @@
+import unittest
+from types import SimpleNamespace as Obj
+from unittest.mock import Mock
+from provider import CHANNEL, TEMPLATE, invoke
+
+
+class AdapterTest(unittest.TestCase):
+    def setUp(self):
+        self.api = Mock()
+        self.tpl = Obj(templateCode="026120000123", template=TEMPLATE, plusFriendID=CHANNEL, state=3)
+        self.api.listATSTemplate.return_value = [self.tpl]
+        self.req = dict(trade="261230-123", code=self.tpl.templateCode, phone="01000004321", request="VR1-261230-123")
+
+    def op(self, op, **kw):
+        return invoke(self.api, "corp", dict(self.req, op=op, **kw))
+
+    def test_exact_approval(self):
+        self.assertEqual(self.op("approved")["code"], self.req["code"])
+        for key, other in [("state", 2), ("template", TEMPLATE + " 결제"), ("plusFriendID", "@다른채널"),
+                           ("btns", ["button"]), ("emphasizeTitle", "문구")]:
+            restore = getattr(self.tpl, key, None)
+            setattr(self.tpl, key, other)
+            self.assertIsNone(self.op("approved")["code"])
+            setattr(self.tpl, key, restore)
+        self.api.listATSTemplate.return_value = [self.tpl, self.tpl]
+        self.assertIsNone(self.op("approved")["code"])
+
+    def test_only_return_and_no_sms(self):
+        self.api.sendATS.return_value = "receipt"
+        self.assertEqual(self.op("send")["receipt"], "receipt")
+        args, kw = self.api.sendATS.call_args
+        self.assertNotRegex(args[3], "결제|증빙|계산서|정산|마무리|거래 종료|#")
+        self.assertIn(self.req["trade"], args[3])
+        self.assertEqual(args[4:7], (None, None, None))
+        self.assertEqual(kw["RequestNum"], self.req["request"])
+
+    def test_verified_receipt(self):
+        msg = Obj(state=2, result=100, receiveNum=self.req["phone"], content=TEMPLATE.replace("#{거래번호}", self.req["trade"]))
+        self.api.getMessagesRN.return_value = Obj(msgs=[msg], templateCode=self.req["code"])
+        self.assertEqual(self.op("status")["result"], "waiting")
+        msg.state = "3"
+        self.assertEqual(self.op("status")["result"], "delivered")
+        msg.receiveNum = "01000000000"
+        self.assertEqual(self.op("status")["result"], "unknown")
+        msg.result = 400
+        self.assertEqual(self.op("status")["result"], "failed")
+        self.api.sendATS.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

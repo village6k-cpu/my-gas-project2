@@ -118,7 +118,7 @@ export const ScheduleCard = memo(function ScheduleCard({
     try {
       const result = await toggleReturn(trade.tradeId, { force: true });
       if (!result.ok) { setCompletionError(result.error); setOpen(true); }
-      else onFinished?.(completionRecorded ? null : { tradeId: trade.tradeId, phase });
+      else onFinished?.(null);
     } catch (error) {
       setCompletionError(error instanceof Error ? error.message : "반납 완료 처리 실패"); setOpen(true);
     } finally { setCompleting(false); }
@@ -312,7 +312,6 @@ export const ScheduleCard = memo(function ScheduleCard({
           <HandoverChecklist trade={trade} phase={phase} />
           <div className="mt-2 border-t border-line/60">
             {isCheckout && !trade.returnDone && <FieldQuality key={trade.tradeId+"prep"} tradeId={trade.tradeId} initialSection="prep" hint={prepHint(trade)} />}
-            {!isCheckout && trade.returnDone && <FieldQuality key={trade.tradeId+"draft"} tradeId={trade.tradeId} initialSection="draft" />}
             <FieldQuality key={trade.tradeId+"issue"} tradeId={trade.tradeId} initialSection="issue" />
           </div>
           <RiskPanel warnings={trade.riskWarnings} phase={phase} equipments={trade.equipments} />

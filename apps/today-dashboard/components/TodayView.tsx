@@ -52,7 +52,7 @@ export function TodayView() {
   const [recent, setRecent] = useState<{ tradeId: string; phase: "checkout" | "checkin" } | null>(null);
   useEffect(() => { setRecent(null); }, [date, tab, q]);
   const finished = recent && data.trades.find(t => t.tradeId === recent.tradeId &&
-    t.contractStatus !== "취소" && (recent.phase === "checkout" ? t.setupDone && !t.returnDone : t.returnDone));
+    t.contractStatus !== "취소" && recent.phase === "checkout" && t.setupDone && !t.returnDone);
 
   // 마운트 시 오늘 날짜 로드 (하이드레이션 안전) + ?tid 로 진입 시 해당 거래 검색
   useEffect(() => {
@@ -180,7 +180,7 @@ export function TodayView() {
 
         {recent && finished ? <div className="mx-4 max-h-[44dvh] overflow-y-auto rounded-xl bg-white ring-1 ring-line">
           <FieldQuality key={recent.tradeId+recent.phase} tradeId={recent.tradeId} recent={finished.customerName}
-            initialSection={recent.phase === "checkout" ? "prep" : "draft"} onDismiss={() => setRecent(null)} />
+            initialSection="prep" onDismiss={() => setRecent(null)} />
         </div> : <DeskBanner />}
 
         {/* 날짜 내비 */}

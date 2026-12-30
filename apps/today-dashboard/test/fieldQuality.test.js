@@ -156,37 +156,26 @@ test("고장 대응은 한국 날짜 다음 날과 실제 중간 조치 양쪽�
   assert.equal(h.events.length, 3);
 });
 
-test("마감 초안은 전량 정상 반납·결제·증빙·약속·사건 대조 모두 필요하고 원장을 쓰지 않는다", async () => {
-  const h = harness(), data = await h.read();
-  const draft = (reviewed = true) => h.post(data, { action: "draft", reviewed });
-  assert.equal((await draft()).status, 422);
-  h.trade.return_done = true;
-  assert.equal((await draft()).status, 422);
-  h.trade.return_counts = { line: { good: 2, damaged: 0, lost: 0 } };
-  assert.equal((await draft(false)).status, 422);
-  for (const [obj, prop, bad] of [
-    [h, "promises", 1], [h, "promises", null], [h.trade, "issue_status", "미발행"],
-    [h.trade, "payment_warning", true], [h.bill, "billed_amount", 9000], [h.balance, "credit", 100],
-    [h.balance, "needs_projection", true], [h.trade.return_counts.line, "damaged", 1],
-  ]) {
-    const original = obj[prop]; obj[prop] = bad;
-    assert.equal((await draft()).status, 422, prop);
-    obj[prop] = original;
+test("반납 안내는 실제 반납만 확인하며 입금·계산서·청구액과 무관하고 이전 복사 API는 중단", async () => {
+  const h = harness();
+  const data = await h.read();
+  assert.equal((await h.post(data, { action:"draft", reviewed:true })).status, 410);
+  const block = (incident = false) => domain.returnNoticeBlock(mappers.tradeFromRow(h.trade, [mappers.itemFromRow(h.item)]), incident);
+  assert.ok(block());
+  Object.assign(h.trade, {return_done:true,return_done_at:checkout,contract_status:"반납완료",amount:null,
+    deposit_status:"미입금",issue_status:"미발행",payment_warning:true});
+  assert.ok(block());
+  const counts = {good:2,lost:0,damaged:0};
+  h.trade.return_counts = {line:counts};
+  assert.equal(block(), "");
+  assert.ok(block(true));
+  for (const c of [{good:1},{good:3},{damaged:1},{lost:1},{reportedMissing:1}]) {
+    h.trade.return_counts = {line:{...counts,...c}};
+    assert.ok(block());
   }
-  h.tables.incident_evidence.push({ case_key: tradeId, evidence_hash: "new" });
-  h.tables.incident_reviews.push({ case_key: tradeId, evidence_hash: "old", state: "해결" });
-  assert.equal((await draft()).status, 422);
-  h.tables.incident_reviews[0].evidence_hash = "new";
-  const result = await draft();
-  assert.equal(result.status, 200);
-  assert.match((await result.json()).draft, /10,000원 결제와 세금계산서/);
-  h.trade.payment_method = "카드결제";
-  h.trade.proof_type = "미발행";
-  assert.equal((await draft()).status, 422);
-  h.balance.payment_method = "카드";
-  const card = await (await draft()).json();
-  assert.match(card.draft, /카드 결제/);
-  assert.doesNotMatch(card.draft, /발행/);
+  h.trade.return_counts = {line:counts};
+  h.trade.contract_status = "취소";
+  assert.ok(block());
   assert.equal(h.events.length, 0);
 });
 

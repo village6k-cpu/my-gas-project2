@@ -141,5 +141,5 @@ test('일정 목록에는 보조 메뉴가 없고 펼친 카드에는 단계별 
   assert.match(card('checkout', true), /현장도구-prep/);
   assert.doesNotMatch(card('checkout', true), /현장도구-draft/);
   assert.doesNotMatch(card('checkin', true), /현장도구-draft|현장도구-prep/);
-  assert.match(card('checkin', true, true), /현장도구-draft/);
+  assert.doesNotMatch(card('checkin', true, true), /현장도구-draft/);
 });

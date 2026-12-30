@@ -2,10 +2,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthedUser } from "@/lib/server/authCache";
 import { getInventoryAuditServiceClient } from "@/lib/server/inventoryAuditDb";
-import { gasPost } from "@/lib/server/gasPublic";
 import { dedupeOnsiteItems, itemFromRow, tradeFromRow } from "@/lib/data/mappers";
-import { PREP, SHOP, STAGES, RESOLVED, canPrint, fieldInventory, foldEvents, koreaDay, resultBlock,
-  type Bill, type FieldEvent, type QualityData } from "@/lib/domain/fieldQuality";
+import { PREP, SHOP, STAGES, RESOLVED, canPrint, fieldInventory, foldEvents, koreaDay,
+  type FieldEvent, type QualityData } from "@/lib/domain/fieldQuality";
 
 export const dynamic = "force-dynamic";
 type Db = ReturnType<typeof getInventoryAuditServiceClient>;
@@ -59,32 +58,6 @@ async function inspect(db: Db, tradeId: string, staff: string) {
   return { data, t };
 }
 
-// 고객에게 보낼 문구를 열 때마다 정본을 다시 확인한다. 조회·초안 작성 외의 부수 효과는 없다.
-async function closing(db: Db, tradeId: string, staff: string, snapshot: string, revision: number) {
-  const ledger = await gasPost({ action: "paymentLedgerSnapshot", tids: [tradeId] }) as { success?: boolean; accounts?: Bill[] };
-  if (ledger?.success !== true || !Array.isArray(ledger.accounts) || ledger.accounts.length !== 1)
-    return json({ error: "거래내역에서 결제를 확인할 수 없습니다." }, 422);
-  const [fresh, balance, promises, incident, review] = await Promise.all([
-    inspect(db, tradeId, staff),
-    db.from("payment_account_balances").select("billed_amount,balance,credit,status,needs_projection,projection_error,payment_method")
-      .eq("trade_id", tradeId).maybeSingle(),
-    db.rpc("open_service_promises", { p_trade: tradeId }),
-    db.from("incident_evidence").select("evidence_hash").eq("case_key", tradeId).maybeSingle(),
-    db.from("incident_reviews").select("state,evidence_hash").eq("case_key", tradeId)
-      .order("revision", { ascending: false }).limit(1).maybeSingle(),
-  ]);
-  if (balance.error || promises.error || incident.error || review.error) throw new Error("마감 자료");
-  if (!fresh?.t || fresh.data.snapshot !== snapshot || fresh.data.revision !== revision) return conflict();
-  const incidentOpen = !!incident.data && (incident.data.evidence_hash !== review.data?.evidence_hash ||
-    !["해결", "제외"].includes(review.data?.state));
-  const { t, data } = fresh;
-  const error = resultBlock(t, data, ledger.accounts[0], balance.data, process.env.PAYMENT_LEDGER_ENABLED === "true", promises.data, incidentOpen);
-  if (error) return json({ error }, 422);
-  const proof = t.proofType === "미발행" ? "카드 결제" : `결제와 ${t.proofType} 발행`;
-  const draft = `안녕하세요, ${data.customer}님. 빌리지입니다.\n대여하신 장비가 모두 반납됐습니다. 대여료 ${t.amount!.toLocaleString("ko-KR")}원 ${proof}도 확인했습니다.\n이번 대여는 모두 마무리됐습니다. 이용해 주셔서 감사합니다.`;
-  return json({ ...data, draft });
-}
-
 async function handle(req: NextRequest, write: boolean) {
   try {
     const user = await getAuthedUser(req);
@@ -106,11 +79,7 @@ async function handle(req: NextRequest, write: boolean) {
     if (!t && !shop) return json({ error: "매장 정리 항목만 기록할 수 있습니다." }, 400);
     const revision = shop ? data.shopRevision : data.revision;
     if (body.revision !== revision || (shop ? body.day !== data.day : body.snapshot !== data.snapshot)) return conflict();
-    if (body.action === "draft") {
-      if (!t?.returnDone || body.reviewed !== true) return json({ error: "반납 완료와 대화 내 약속을 확인해 주세요." }, 422);
-      return closing(db, tradeId, display_name, data.snapshot, revision).catch(() =>
-        json({ error: "마감 자료 조회 실패로 초안을 보류합니다. 다시 확인해 주세요." }, 503));
-    }
+    if (body.action === "draft") return json({ error: "이전 반납 안내문은 사용하지 않습니다. 새로고침해 주세요." }, 410);
     if (body.action === "handoff") {
       if (!data.handoffAt || body.handoffAt !== data.handoffAt)
         return json({ error: "반출 기록과 반납 시간을 다시 확인해 주세요." }, 409);

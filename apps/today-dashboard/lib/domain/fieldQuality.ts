@@ -53,13 +53,11 @@ export interface QualityData {
   checks: Record<string, FieldEvent>;
   shop: Record<string, FieldEvent>;
   issues: FieldEvent[][];
-  draft?: string;
   handoffAt?: string;
 }
 export type QualityCommand =
   | { action: "prep" | "shop"; topic: string; state: CheckState; note?: string }
   | { action: "issue"; issueId?: string; stage: string; note: string }
-  | { action: "draft"; reviewed: boolean }
   | { action: "print" | "handoff" };
 
 export function koreaDay(iso: string, addDays = 0) {
@@ -130,42 +128,18 @@ export function canPrint(data: QualityData) {
   });
 }
 
-export interface Bill {
-  trade_id: string;
-  billed_amount: number | null;
-  deposit_status: string;
-  contract_status: string;
-}
-export interface Balance {
-  status: string;
-  billed_amount: number | null;
-  balance: number | null;
-  credit: number | null;
-  needs_projection: boolean;
-  projection_error: string | null;
-  payment_method?: string | null;
-}
-export function resultBlock(t: Trade, data: QualityData, bill: Bill | undefined, balance: Balance | null,
-  ledgerRequired: boolean, promises: unknown, incidentOpen: boolean) {
-  if (!t.returnDone || t.contractStatus === "취소") return "반납 완료 기록이 필요합니다.";
-  const returned = aggregateReturns(t);
-  if (!returned.length || data.prepBlock || t.packing?.phase === "draft" ||
-      returned.some(({ expected, count }) => count.good !== expected || count.damaged || count.lost || count.reportedMissing) ||
+// 반납 알림은 실물 검수만 증명한다. 정산·증빙·기타 약속과 독립적으로 판단한다.
+export function returnNoticeBlock(t: Trade, incident: boolean) {
+  if (!t.returnDone || !t.returnDoneAt || t.contractStatus !== "반납완료") return "반납 미확정";
+  if (incident !== false) return "장비 사고 확인 필요";
+  if (t.packing && (t.packing.phase !== "sealed" || !Array.isArray(t.packing.sources) ||
+      !Array.isArray(t.packing.entries) || !t.packing.counts)) return "구성품 검수 미확정";
+  const items = aggregateReturns(t);
+  if (!items.length || fieldInventory(t).prepBlock)
+    return "장비·구성품 확인 필요";
+  if (items.some(({ expected, count }) => !Number.isSafeInteger(expected) || expected < 1 ||
+      count.good !== expected || count.damaged || count.lost || count.reportedMissing) ||
       [...Object.values(t.returnCounts ?? {}), ...Object.values(t.packing?.counts ?? {})]
-        .some(c => c.damaged || c.lost || c.reportedMissing)) return "실제 반납 수량·파손·분실·구성품 기록을 확인해 주세요.";
-  if (data.issues.some(list => list.at(-1)?.state !== RESOLVED) || incidentOpen) return "남은 고장·사건 후속 조치를 먼저 확인해 주세요.";
-  if (promises !== 0) return "고객에게 약속한 후속 업무가 남아 있거나 확인되지 않았습니다.";
-  if (!bill || bill.trade_id !== t.tradeId || !["예약", "반출", "반납완료"].includes(bill.contract_status) ||
-      t.amount == null || t.amount <= 0 || !Number.isSafeInteger(bill.billed_amount) || bill.billed_amount !== t.amount ||
-      bill.deposit_status !== "입금완료" || t.depositStatus !== "입금완료" || t.paymentWarning ||
-      (ledgerRequired && !balance) || (balance && (balance.status !== "입금완료" || balance.billed_amount !== bill.billed_amount ||
-        balance.balance !== 0 || balance.credit !== 0 || balance.needs_projection !== false || balance.projection_error))) {
-    return "거래내역과 수납 원장의 결제·잔액·반영 상태를 확인해 주세요.";
-  }
-  // 카드 승인 자동 반영은 기존 GAS 규약상 증빙 종류 '미발행', 발행 상태 '발행완료'다.
-  const card = ["카드결제", "카드"].includes(t.paymentMethod ?? "") && t.proofType === "미발행"
-    && balance?.payment_method === "카드";
-  const issued = /^(세금계산서|현금영수증(\(전화번호\)|\(사업자번호\))?)$/.test(t.proofType ?? "");
-  if (t.issueStatus !== "발행완료" || !(card || issued)) return "증빙 종류와 발행 완료 기록을 확인해 주세요.";
+        .some(c => c.damaged || c.lost || c.reportedMissing)) return "반납 수량·파손·분실 확인 필요";
   return "";
 }

@@ -6,7 +6,7 @@ import { authFetch } from "@/lib/data/authFetch";
 import { PREP, SHOP, STAGES, RESOLVED, canPrint, koreaDay,
   type FieldEvent, type QualityCommand, type QualityData } from "@/lib/domain/fieldQuality";
 
-const tabs = { prep: "최종 점검 · 인수표", shop: "매장 정리", issue: "고장 접수·처리", draft: "반납 안내" };
+const tabs = { prep: "최종 점검 · 인수표", shop: "매장 정리", issue: "고장 접수·처리" };
 type Section = keyof typeof tabs;
 type Run = (command?: QualityCommand) => Promise<boolean>;
 const action = "tap min-h-10 rounded-lg bg-ink px-3 py-2 text-[13px] font-bold text-white disabled:opacity-40";
@@ -35,7 +35,7 @@ export function FieldQuality({ tradeId, initialSection: mode, recent, hint, onDi
     setPrinting(undefined);
     try {
       const res = await authFetch("/api/field-quality" + (command ? "" : "?tradeId=" + encodeURIComponent(tradeId)), {
-        method: command ? "POST" : "GET", cache: "no-store", signal: AbortSignal.timeout(command?.action === "draft" ? 65000 : 20000),
+        method: command ? "POST" : "GET", cache: "no-store", signal: AbortSignal.timeout(20000),
         ...(command && {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ ...command, tradeId, handoffAt: data?.handoffAt, day: data?.day, snapshot: data?.snapshot,
@@ -45,7 +45,6 @@ export function FieldQuality({ tradeId, initialSection: mode, recent, hint, onDi
       const next = await res.json();
       if (!res.ok || next.tradeId !== tradeId) {
         if (res.status !== 422) setData(undefined);
-        else setData(old => old && { ...old, draft: undefined });
         setError(next.error || "새로 읽고 기록을 확인해 주세요.");
         return false;
       }
@@ -74,7 +73,7 @@ export function FieldQuality({ tradeId, initialSection: mode, recent, hint, onDi
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tradeId, section]);
   const ready = data?.tradeId === tradeId ? data : undefined;
-  const title = recent ? recent + " · " + (mode === "draft" ? "반납 안내" : "장비 인수표") : hint || tabs[mode];
+  const title = recent ? recent + " · 장비 인수표" : hint || tabs[mode];
   return <section aria-label={title} className="min-w-0 text-[13px]">
     <div className={recent ? "flex rounded-lg bg-paper px-3" : "flex"}>
       <button type="button" disabled={busy} aria-expanded={!!section}
@@ -96,7 +95,6 @@ export function FieldQuality({ tradeId, initialSection: mode, recent, hint, onDi
       {ready && <fieldset disabled={busy} className="min-w-0 space-y-2">
         {(section === "prep" || section === "shop") && <Preparation key={section} shop={section === "shop"} data={ready} run={run} />}
         {section === "issue" && <IssuePanel data={ready} run={run} />}
-        {section === "draft" && <DraftPanel data={ready} run={run} busy={busy} />}
       </fieldset>}
     </div>}
     {printing && <InspectionPrint slip={slip} data={printing} close={closePrint} />}
@@ -216,29 +214,6 @@ function IssuePanel({ data, run }: { data: QualityData; run: Run }) {
     <p className="text-xs text-ink-mute">접수하면 직원 할 일에 등록됩니다. 고객 연락과 퀵 요청은 직접 진행하세요.</p>
     {data.issues.map(history => <IssueRecord key={history[0].issue_id} history={history} day={data.day} run={run} />)}
     <IssueRecord day={data.day} run={run} />
-  </>;
-}
-
-function DraftPanel({ data, run, busy }: { data: QualityData; run: Run; busy: boolean }) {
-  const [reviewed, setReviewed] = useState(false);
-  const [copy, setCopy] = useState("");
-  if (!data.returned) return <p>반납 기록을 저장 중이면 잠시 후 새로 읽어 주세요.</p>;
-  if (data.draft && !busy) return <>
-    <p className="select-text whitespace-pre-line rounded-lg bg-paper p-3 leading-relaxed">{data.draft}</p>
-    <button type="button" className={action} onClick={async () => {
-      try {
-        await navigator.clipboard.writeText(data.draft!);
-        setCopy("복사했습니다. 고객 카톡에 붙여넣어 주세요.");
-      } catch { setCopy("문구를 직접 선택해 복사해 주세요."); }
-    }}>카톡 문구 복사</button>
-    <p role="status" className="text-xs text-ink-mute">{copy || "카톡은 직접 보내 주세요."}</p>
-  </>;
-  return <>
-    <label className="flex items-start gap-2 py-1 font-semibold">
-      <input type="checkbox" className="mt-0.5 h-4 w-4 shrink-0" checked={reviewed} onChange={e => setReviewed(e.target.checked)} />
-      결제·증빙을 확인했고 고객과 남은 약속이 없습니다.
-    </label>
-    <button type="button" disabled={!reviewed} className={action} onClick={() => void run({ action: "draft", reviewed })}>거래 확인하고 안내문 보기</button>
   </>;
 }
 

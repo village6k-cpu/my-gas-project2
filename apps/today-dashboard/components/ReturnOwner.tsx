@@ -20,6 +20,7 @@ type Card = {
   staff: Record<string, string>;
   choices: string[];
   events: Change[];
+  notices?: Record<string, { state: string; reason?: string }>;
 };
 type Result = Card | "unmapped" | "offline";
 const clock = new Intl.DateTimeFormat("ko-KR", {
@@ -100,6 +101,11 @@ export function ReturnOwner({ tradeId, expanded }: { tradeId: string; expanded: 
     </div>
   );
   const card = value;
+  const delivery = card.notices?.[tradeId];
+  const states: Record<string, string> = {
+    queued: "발송 대기", held: "보류", expired: "미발송", sending: "접수 확인 중",
+    accepted: "전송 결과 확인 중", delivered: "전송 완료", failed: "전송 실패", unknown: "결과 확인 필요",
+  };
   const current = card.events[0];
   const owner = current?.assigned_staff;
   const revision = current?.revision ?? 0;
@@ -147,6 +153,10 @@ export function ReturnOwner({ tradeId, expanded }: { tradeId: string; expanded: 
           </button>}
         </div>
       </div>
+      {delivery && (visible || expanded || ["expired","failed","unknown","held"].includes(delivery.state)) &&
+        <p className="pt-1 text-xs font-semibold text-ink-soft" role="status">
+          반납 알림톡 · {states[delivery.state] || "확인 필요"}{delivery.reason && " · " + delivery.reason}
+        </p>}
       {!owner && !form && <p className="pb-1 text-xs text-ink-mute">첫 반납 검수 저장 시 직원 계정으로 자동 배정됩니다.</p>}
       {form && <div className="space-y-3 border-t border-line py-3">
         <label className="block text-xs font-bold text-ink-soft">인수할 직원
