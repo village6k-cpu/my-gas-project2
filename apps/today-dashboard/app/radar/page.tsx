@@ -1,7 +1,5 @@
-"use client";
+import { redirect } from "next/navigation";
 
-import { RadarView } from "@/components/RadarView";
-
-export default function RadarPage() {
-  return <RadarView />;
+export default function LegacyOperationsPage() {
+  redirect("/operations");
 }

@@ -1,7 +1,5 @@
-"use client";
+import { redirect } from "next/navigation";
 
-import { AutopilotView } from "@/components/AutopilotView";
-
-export default function AutopilotPage() {
-  return <AutopilotView />;
+export default function LegacyOperationsPage() {
+  redirect("/operations");
 }

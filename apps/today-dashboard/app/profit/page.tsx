@@ -1,7 +1,5 @@
-"use client";
+import { redirect } from "next/navigation";
 
-import { ProfitView } from "@/components/ProfitView";
-
-export default function ProfitPage() {
-  return <ProfitView />;
+export default function LegacyOperationsPage() {
+  redirect("/operations");
 }

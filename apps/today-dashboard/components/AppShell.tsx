@@ -50,11 +50,6 @@ const InventoryView = dynamic(() => import("@/components/InventoryView").then((m
   loading: () => <PaneLoading label="재고" />,
 });
 
-const DojangView = dynamic(() => import("@/components/DojangView").then((mod) => mod.DojangView), {
-  ssr: false,
-  loading: () => <PaneLoading label="훈련소" />,
-});
-
 // keep-mounted pane 래퍼 — React.memo로 active가 안 바뀐 숨김 pane의 재조정(reconcile)을 건너뛴다.
 // 언마운트는 하지 않는다: 뷰 내부 상태 보존·전환 즉시성이 keep-mount의 의도.
 // passActive면 뷰에 active prop을 내려 숨김 상태에서 폴링을 멈추게 한다(후속업무·운영판).
@@ -126,7 +121,6 @@ export function AppShell({ initial = "today" }: { initial?: NavKey }) {
         {pane("payments", PaymentsView, true)}
         {pane("confirm", ConfirmView)}
         {pane("inventory", InventoryView)}
-        {pane("dojang", DojangView)}
       </main>
       {isLg && (
         <aside className="hidden w-[400px] shrink-0 overflow-y-auto border-l border-line/60 lg:block xl:w-[440px]">

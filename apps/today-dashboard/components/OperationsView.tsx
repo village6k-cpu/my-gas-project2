@@ -1,27 +1,40 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { GrowthPanel } from "./GrowthPanel";
+import { GrowthPanel, type BoardPage } from "./GrowthPanel";
 import { ReferralPanel } from "./ReferralPanel";
 import { authFetch } from "@/lib/data/authFetch";
 import { ViewHeader } from "@/components/ViewHeader";
 import { Refresh } from "@/components/icons";
 import { InventoryRiskPanel, type InventoryRiskViewData } from "@/components/InventoryRiskPanel";
 
-// 운영판 — GAS action=operations(/api/operations) 단일 응답을 네이티브로 렌더. 읽기전용 + 60초 폴링.
+// 예약·재고는 60초, 청구·수납과 장비 수요는 10분 간격으로 조회한다.
 // 디자인은 통합앱 토큰으로. 고객명 클릭 → 오늘일정(?tid=)로 이동.
 
 type Eq = { name: string; qty: number };
 type Row = { tid?: string; customer?: string; time?: string; items?: Eq[] };
 type Imm = Row & { date?: string; daysAway?: number };
-type Unconf = { reqID?: string; customer?: string; company?: string; checkoutDate?: string; checkoutTime?: string };
+type Unconf = {
+  reqID?: string;
+  customer?: string;
+  company?: string;
+  checkoutDate?: string;
+  checkoutTime?: string;
+};
 type Maint = { name?: string; status?: string; note?: string };
 type Ops = InventoryRiskViewData & {
   success?: boolean;
   date?: string;
   generatedAt?: string;
   week?: { start?: string; end?: string };
-  summary?: { todayCheckout?: number; todayCheckin?: number; unconfirmed?: number; imminent?: number; maintenance?: number; weeklyReservations?: number };
+  summary?: {
+    todayCheckout?: number;
+    todayCheckin?: number;
+    unconfirmed?: number;
+    imminent?: number;
+    maintenance?: number;
+    weeklyReservations?: number;
+  };
   health?: {
     utilization?: { inUse?: number; total?: number; percent?: number };
     checkoutPace?: { thisWeek?: number; avg4Week?: number; percent?: number | null };
@@ -88,7 +101,13 @@ export function OperationsView({ active = true }: { active?: boolean }) {
     try {
       const res = await authFetch("/api/operations");
       const json = await res.json();
-      if (!res.ok || !json.success) throw new Error(json.error || "운영판 불러오기 실패");
+      if (res.status === 401) {
+        setData(null);
+        try {
+          window.sessionStorage.removeItem(OPS_CACHE_KEY);
+        } catch {}
+      }
+      if (!res.ok || !json.success) throw new Error("운영판 불러오기 실패");
       setData(json);
       writeOpsCache(json);
     } catch (e) {
@@ -119,39 +138,119 @@ export function OperationsView({ active = true }: { active?: boolean }) {
     };
   }, [load, active]);
 
+  const [page, setPage] = useState<BoardPage>("sales");
+  const [refresh, setRefresh] = useState(0);
+  const top = useRef<HTMLDivElement>(null);
+  function navigate(next: BoardPage) {
+    setPage(next);
+    top.current?.scrollIntoView({ block: "start" });
+  }
   const s = data?.summary || {};
   const util = data?.health?.utilization;
   const pace = data?.health?.checkoutPace;
 
   return (
-    <div className="flex min-h-screen flex-col bg-paper">
-      <header className="safe-top sticky top-0 z-40 bg-paper/90 backdrop-blur-md ring-1 ring-line/70">
+    <div ref={top} className="flex min-h-screen flex-col bg-paper text-ink">
+      <header className="safe-top sticky top-0 z-40 border-b border-line bg-paper">
         <ViewHeader title="운영판">
-          <button onClick={load} className={`tap flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white ring-1 ring-line/60 text-ink-soft ${loading ? "animate-spin" : ""}`} title="새로고침">
-            <Refresh className="h-4 w-4" />
+          <span className="hidden text-sm font-extrabold lg:inline">운영판</span>
+          <button
+            aria-label="운영판 새로고침"
+            disabled={loading}
+            onClick={() => {
+              void load();
+              setRefresh((n) => n + 1);
+            }}
+            className="tap flex h-9 w-9 items-center justify-center rounded-full bg-white ring-1 ring-line text-ink-soft"
+          >
+            <Refresh className={loading ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
           </button>
         </ViewHeader>
-        {data?.generatedAt && <div className="px-4 pb-1.5 text-[11px] text-ink-faint">마지막 업데이트 {fmtClock(data.generatedAt)}</div>}
+        <nav aria-label="운영판 보기" className="mx-auto flex max-w-5xl gap-6 px-4">
+          {(
+            [
+              ["sales", "매출 현황"],
+              ["demand", "장비 수요"],
+              ["field", "예약·재고"],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              onClick={() => navigate(key)}
+              aria-pressed={page === key}
+              className={
+                "-mb-px border-b-2 pb-2.5 pt-1 text-sm font-bold " +
+                (page === key ? "border-brand-500 text-ink" : "border-transparent text-ink-mute hover:text-ink")
+              }
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
       </header>
 
-      <main className="flex-1 space-y-3.5 p-3 pb-24">
-        {/* 도구 & 성장 — 반출/반납 같은 메인 업무가 아닌 분석·성장·교육 도구 모음 */}
-        <GrowthPanel active={active} />
-        <ToolsHub active={active} />
-        <ReferralPanel />
+      <div className="mx-auto w-full min-w-0 max-w-5xl space-y-3 p-3 pb-28 sm:p-4 sm:pb-28">
+        <div hidden={page === "field"}>
+          <GrowthPanel
+            active={active && page !== "field"}
+            page={page}
+            navigate={navigate}
+            refresh={refresh}
+            pending={error ? undefined : s.unconfirmed}
+            risks={error ? undefined : data?.inventoryAlerts?.length}
+          />
+        </div>
+        <div hidden={page === "demand"}>
+          <ReferralPanel />
+        </div>
+        {error && (
+          <div role="alert" className="rounded-lg bg-attention-bg p-3 text-[13px] text-attention-fg">
+            예약·재고를 갱신하지 못했습니다. {data && "직전 조회 결과입니다."}
+            <button className="ml-2 underline" onClick={load}>
+              다시 조회
+            </button>
+          </div>
+        )}
 
-        {error && <div className="rounded-xl bg-attention-bg px-3.5 py-2.5 text-[13px] font-medium text-attention-fg ring-1 ring-attention-ring">{error}</div>}
-        {!data && !error && <div className="py-16 text-center text-[14px] text-ink-faint">불러오는 중…</div>}
-
-        {data && (
+        {page === "field" && !data && !error && (
+          <p role="status" className="py-12 text-center text-sm text-ink-mute">
+            예약·재고를 확인하고 있습니다.
+          </p>
+        )}
+        {page === "field" && data && (
           <>
+            <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-ink-mute">
+              <span>
+                {mdDow(data.date)} · {fmtClock(data.generatedAt)} 기준
+              </span>
+              <ReviewLink active={active} />
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <h2 className="text-base font-extrabold">미확정 예약 {s.unconfirmed ?? "—"}건</h2>
+              <a href="/confirm" className="py-2 text-[13px] font-bold text-brand-700">
+                확인요청 관리 →
+              </a>
+            </div>
+            {!!data.unconfirmed?.length && (
+              <div className="divide-y divide-line rounded-xl border border-line bg-white">
+                {data.unconfirmed.map((r, i) => (
+                  <OpsRow
+                    key={r.reqID || i}
+                    left={`${md(r.checkoutDate)} ${r.checkoutTime || ""}`}
+                    who={r.customer}
+                    sub={r.company}
+                    pill={r.reqID}
+                    pillTone="normal"
+                  />
+                ))}
+              </div>
+            )}
             <InventoryRiskPanel data={data} />
 
-            {/* KPI 4칸 */}
-            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+            {/* 현장 일정 */}
+            <div className="grid grid-cols-3 gap-2.5">
               <Kpi label="오늘 반출" value={s.todayCheckout ?? 0} bar="bg-checkout-fg" />
               <Kpi label="오늘 반납" value={s.todayCheckin ?? 0} bar="bg-checkin-fg" />
-              <Kpi label="미확정 예약" value={s.unconfirmed ?? 0} bar="bg-attention-fg" alert={(s.unconfirmed ?? 0) > 0} />
               <Kpi label="임박 반출" value={s.imminent ?? 0} bar="bg-brand-500" />
             </div>
 
@@ -175,12 +274,15 @@ export function OperationsView({ active = true }: { active?: boolean }) {
               </Section>
               <Section title="임박 반출" count={data.imminent?.length || 0} empty="임박 반출 없음">
                 {(data.imminent || []).map((r, i) => (
-                  <OpsRow key={i} left={`${md(r.date)} ${r.time || ""}`} who={r.customer} tid={r.tid} pill={`D-${r.daysAway}`} pillTone={r.daysAway === 1 ? "urgent" : "high"} date={r.date} />
-                ))}
-              </Section>
-              <Section title="미확정 예약" count={data.unconfirmed?.length || 0} empty="미확정 예약 없음">
-                {(data.unconfirmed || []).map((r, i) => (
-                  <OpsRow key={i} left={`${md(r.checkoutDate)} ${r.checkoutTime || ""}`} who={r.customer} sub={r.company} pill={r.reqID} pillTone="normal" />
+                  <OpsRow
+                    key={i}
+                    left={`${md(r.date)} ${r.time || ""}`}
+                    who={r.customer}
+                    tid={r.tid}
+                    pill={`D-${r.daysAway}`}
+                    pillTone={r.daysAway === 1 ? "urgent" : "high"}
+                    date={r.date}
+                  />
                 ))}
               </Section>
               {(data.maintenance?.length || 0) > 0 && (
@@ -196,62 +298,39 @@ export function OperationsView({ active = true }: { active?: boolean }) {
             <div className="flex items-center justify-between rounded-xl bg-white p-3.5 shadow-card ring-1 ring-line/70">
               <div>
                 <div className="text-[12px] font-semibold text-ink-mute">이번주 신규 예약</div>
-                <div className="text-[11.5px] text-ink-faint">{md(data.week?.start)} ~ {md(data.week?.end)}</div>
+                <div className="text-[11.5px] text-ink-faint">
+                  {md(data.week?.start)} ~ {md(data.week?.end)}
+                </div>
               </div>
               <div className="text-[24px] font-extrabold tabular-nums text-ink">{s.weeklyReservations ?? 0}건</div>
             </div>
           </>
         )}
-      </main>
+      </div>
     </div>
   );
 }
 
-// 반출/반납 같은 메인 업무 프로세스가 아닌 분석·성장·교육 도구는 하단탭에서 빼고 여기로 모았다.
-// 각 도구는 자체 라우트(/autopilot·/radar·/profit·/dojang) — 전체 페이지 이동.
-const TOOLS: { href: string; emoji: string; title: string; desc: string; primary?: boolean }[] = [
-  { href: "/autopilot", emoji: "🚀", title: "오토파일럿", desc: "이번 주 할 일 자동 조립", primary: true },
-  { href: "/radar", emoji: "🎯", title: "재방문 레이더", desc: "연락 적기·이탈위험 고객" },
-  { href: "/profit", emoji: "💰", title: "장비 수익 레이더", desc: "효자·노는 장비 분석" },
-  { href: "/dojang", emoji: "🎓", title: "훈련소", desc: "신입 교육 모듈" },
-];
-
-function ToolsHub({active}: {active:boolean}) {
+function ReviewLink({ active }: { active: boolean }) {
   const [canReview, setCanReview] = useState(false);
   useEffect(() => {
     if (!active) return;
     const controller = new AbortController();
-    authFetch("/api/incidents?access=only", {cache:"no-store",signal:controller.signal})
-      .then(async r => r.ok && (await r.json()).canReview === true)
-      .then(ok => { if (!controller.signal.aborted) setCanReview(ok); })
-      .catch(() => { if (!controller.signal.aborted) setCanReview(false); });
+    authFetch("/api/incidents?access=only", { cache: "no-store", signal: controller.signal })
+      .then(async (r) => r.ok && (await r.json()).canReview === true)
+      .then((ok) => {
+        if (!controller.signal.aborted) setCanReview(ok);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setCanReview(false);
+      });
     return () => controller.abort();
   }, [active]);
-  return (
-    <section>
-      <div className="mb-2 flex items-baseline justify-between px-1">
-        <h2 className="text-[14px] font-bold text-ink-soft">도구 & 성장</h2>
-        {canReview && <a className="tap py-2 text-[13px] font-bold text-brand-700" href="/follow-ups?section=repeats">반복 문제 품목 →</a>}
-      </div>
-      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-        {TOOLS.map((t) => (
-          <a
-            key={t.href}
-            href={t.href}
-            className={`tap flex flex-col gap-1 rounded-xl p-3 shadow-card transition active:scale-[0.98] ${
-              t.primary
-                ? "bg-brand-600 text-white ring-1 ring-brand-600"
-                : "bg-white text-ink ring-1 ring-line/70 hover:ring-line"
-            }`}
-          >
-            <span className="text-[20px] leading-none">{t.emoji}</span>
-            <span className={`text-[13.5px] font-extrabold leading-tight ${t.primary ? "text-white" : "text-ink"}`}>{t.title}</span>
-            <span className={`text-[11px] leading-snug ${t.primary ? "text-white/85" : "text-ink-mute"}`}>{t.desc}</span>
-          </a>
-        ))}
-      </div>
-    </section>
-  );
+  return canReview ? (
+    <a className="tap py-2 text-[13px] font-bold text-brand-700" href="/follow-ups?section=repeats">
+      반복 문제 품목 →
+    </a>
+  ) : null;
 }
 
 function Kpi({ label, value, bar, alert }: { label: string; value: number; bar: string; alert?: boolean }) {
@@ -259,7 +338,12 @@ function Kpi({ label, value, bar, alert }: { label: string; value: number; bar: 
     <div className="relative overflow-hidden rounded-xl bg-white p-3.5 shadow-card ring-1 ring-line/70">
       <span className={`absolute inset-y-0 left-0 w-[3px] ${bar}`} aria-hidden />
       <div className="text-[12px] font-semibold text-ink-mute">{label}</div>
-      <div className={`mt-1 text-[24px] font-extrabold leading-none tabular-nums ${alert ? "text-attention-fg" : "text-ink"}`}>{value}<span className="text-[13px] font-bold text-ink-faint">건</span></div>
+      <div
+        className={`mt-1 text-[24px] font-extrabold leading-none tabular-nums ${alert ? "text-attention-fg" : "text-ink"}`}
+      >
+        {value}
+        <span className="text-[13px] font-bold text-ink-faint">건</span>
+      </div>
     </div>
   );
 }
@@ -271,11 +355,16 @@ function Gauge({ util }: { util?: { inUse?: number; total?: number; percent?: nu
   return (
     <div className="rounded-xl bg-white p-3.5 shadow-card ring-1 ring-line/70">
       <div className="text-[12px] font-semibold text-ink-mute">장비 가동률</div>
-      <div className={`mt-1 text-[34px] font-extrabold leading-none tabular-nums ${tone}`}>{pct}<span className="text-[16px]">%</span></div>
+      <div className={`mt-1 text-[34px] font-extrabold leading-none tabular-nums ${tone}`}>
+        {pct}
+        <span className="text-[16px]">%</span>
+      </div>
       <div className="mt-2 h-2 overflow-hidden rounded-full bg-line/40">
         <div className={`h-full rounded-full ${barColor}`} style={{ width: `${Math.min(100, pct)}%` }} />
       </div>
-      <div className="mt-1.5 text-[11.5px] text-ink-mute">대여 중 {util?.inUse ?? 0}개 / 전체 보유 {util?.total ?? 0}개</div>
+      <div className="mt-1.5 text-[11.5px] text-ink-mute">
+        대여 중 {util?.inUse ?? 0}개 / 전체 보유 {util?.total ?? 0}개
+      </div>
     </div>
   );
 }
@@ -284,23 +373,53 @@ function Pace({ pace }: { pace?: { thisWeek?: number; avg4Week?: number; percent
   const pct = pace?.percent;
   const na = pct == null;
   const arrow = na ? "" : pct >= 110 ? "▲" : pct >= 80 ? "▬" : "▼";
-  const tone = na ? "text-ink-faint" : pct! >= 110 ? "text-checkin-fg" : pct! >= 80 ? "text-ink-soft" : "text-attention-fg";
+  const tone = na
+    ? "text-ink-faint"
+    : pct! >= 110
+      ? "text-checkin-fg"
+      : pct! >= 80
+        ? "text-ink-soft"
+        : "text-attention-fg";
   return (
     <div className="rounded-xl bg-white p-3.5 shadow-card ring-1 ring-line/70">
       <div className="text-[12px] font-semibold text-ink-mute">이번주 출고 페이스</div>
-      <div className={`mt-1 text-[34px] font-extrabold leading-none tabular-nums ${tone}`}>{na ? "데이터 부족" : <>{arrow} {pct}<span className="text-[16px]">%</span></>}</div>
+      <div className={`mt-1 text-[34px] font-extrabold leading-none tabular-nums ${tone}`}>
+        {na ? (
+          "데이터 부족"
+        ) : (
+          <>
+            {arrow} {pct}
+            <span className="text-[16px]">%</span>
+          </>
+        )}
+      </div>
       {!na && (
         <div className="relative mt-2 h-2 overflow-hidden rounded-full bg-line/40">
           <div className="absolute inset-y-0 left-1/2 w-px bg-black/20" aria-hidden />
-          <div className="h-full rounded-full bg-ink-soft" style={{ width: `${Math.min(200, Math.max(0, pct!)) / 2}%` }} />
+          <div
+            className="h-full rounded-full bg-ink-soft"
+            style={{ width: `${Math.min(200, Math.max(0, pct!)) / 2}%` }}
+          />
         </div>
       )}
-      <div className="mt-1.5 text-[11.5px] text-ink-mute">이번주 {pace?.thisWeek ?? 0}건 / 4주 평균 {pace?.avg4Week ?? 0}건</div>
+      <div className="mt-1.5 text-[11.5px] text-ink-mute">
+        이번주 {pace?.thisWeek ?? 0}건 / 4주 평균 {pace?.avg4Week ?? 0}건
+      </div>
     </div>
   );
 }
 
-function Section({ title, count, empty, children }: { title: string; count: number; empty: string; children: ReactNode }) {
+function Section({
+  title,
+  count,
+  empty,
+  children,
+}: {
+  title: string;
+  count: number;
+  empty: string;
+  children: ReactNode;
+}) {
   const arr = Array.isArray(children) ? children : [children];
   const has = count > 0;
   return (
@@ -310,30 +429,60 @@ function Section({ title, count, empty, children }: { title: string; count: numb
         <span className="text-[12px] text-ink-mute">{count}건</span>
       </div>
       <div className="overflow-hidden rounded-xl bg-white shadow-card ring-1 ring-line/70">
-        {has ? <div className="divide-y divide-line/60">{arr}</div> : <div className="px-3 py-5 text-center text-[12.5px] font-semibold text-ink-faint">{empty}</div>}
+        {has ? (
+          <div className="divide-y divide-line/60">{arr}</div>
+        ) : (
+          <div className="px-3 py-5 text-center text-[12.5px] font-semibold text-ink-faint">{empty}</div>
+        )}
       </div>
     </section>
   );
 }
 
-function OpsRow({ left, who, sub, tid, pill, pillTone, date }: { left?: string; who?: string; sub?: string; tid?: string; pill?: string; pillTone?: "urgent" | "high" | "normal"; date?: string }) {
+function OpsRow({
+  left,
+  who,
+  sub,
+  tid,
+  pill,
+  pillTone,
+  date,
+}: {
+  left?: string;
+  who?: string;
+  sub?: string;
+  tid?: string;
+  pill?: string;
+  pillTone?: "urgent" | "high" | "normal";
+  date?: string;
+}) {
   const tonecls =
-    pillTone === "urgent" ? "bg-attention-bg text-attention-fg"
-    : pillTone === "high" ? "bg-warn-bg text-warn-fg"
-    : pillTone === "normal" ? "bg-checkout-bg text-checkout-fg"
-    : "bg-line/40 text-ink-mute";
+    pillTone === "urgent"
+      ? "bg-attention-bg text-attention-fg"
+      : pillTone === "high"
+        ? "bg-warn-bg text-warn-fg"
+        : pillTone === "normal"
+          ? "bg-checkout-bg text-checkout-fg"
+          : "bg-line/40 text-ink-mute";
   return (
     <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2.5 px-3 py-2.5">
       <span className="text-[12.5px] font-bold tabular-nums text-ink-soft">{left || ""}</span>
       <div className="min-w-0">
         {tid ? (
-          <a href={`/?tid=${encodeURIComponent(tid)}`} className="truncate text-[14px] font-bold text-ink underline decoration-dotted underline-offset-2">{who || "—"}</a>
+          <a
+            href={`/?tid=${encodeURIComponent(tid)}`}
+            className="truncate text-[14px] font-bold text-ink underline decoration-dotted underline-offset-2"
+          >
+            {who || "—"}
+          </a>
         ) : (
           <span className="truncate text-[14px] font-bold text-ink">{who || "—"}</span>
         )}
         {sub && <div className="truncate text-[11.5px] text-ink-mute">{sub}</div>}
       </div>
-      {pill && <span className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-bold ${tonecls}`}>{pill}</span>}
+      {pill && (
+        <span className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-bold ${tonecls}`}>{pill}</span>
+      )}
     </div>
   );
 }
