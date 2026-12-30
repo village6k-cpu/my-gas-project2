@@ -18,11 +18,18 @@ function setup() {
     deposit_status:'미입금',issue_status:'미발행',payment_warning:true};
   const seen={trade:row,items:[item],incident:false,revision:2};
   const calls=[];
+  const bank={digest:'a'.repeat(64),count:12,start:'20261203',end:'20261230',checked:stamp(3000)};
   const env={now,domain,mapper,code,
     async db(path,body,method) {
       if (path==='rpc/return_notice_snapshot') return seen;
+      if (path==='rpc/return_notice_payment_candidate') {
+        assert.equal(body.p_id,trade);
+        if(env.lookupFailed) throw Error('ledger');
+        return env.candidate??env.confirmedBalance??null;
+      }
       if (path==='rpc/claim_return_notice_variant') {
         assert.deepEqual(body.p_seen,seen);
+        assert.equal(Boolean(body.p_payment_code),Boolean(body.p_bank));
         if(job.request_num) return null;
         Object.assign(job,{state:'sending',attempted_at:stamp(0),request_num:'VR1-'+trade});
         const balance=body.p_payment_code ? env.confirmedBalance??null : null;
@@ -35,10 +42,16 @@ function setup() {
       return [job];
     },
     async provider(req) {
+      if(req.op==='bank') {
+        assert.deepEqual(req,{op:'bank'});
+        env.lookups=(env.lookups||0)+1;
+        if(env.bankFailed) throw Error('timeout');
+        return bank;
+      }
       calls.push(req);
       return req.op==='send'?{receipt:'receipt'}:{result:'delivered'};
     }};
-  return {row,job,seen,env,calls,run:()=>processNotice({...job},env)};
+  return {row,job,seen,env,bank,calls,run:()=>processNotice({...job},env)};
 }
 test('미입금·미발행도 실물 검수로 발송. 접수와 도착 구분',async()=>{
   const {run,calls,job}=setup();
@@ -96,8 +109,81 @@ test('결제 양식 심사 중에는 반납만, 잘못된 잔액에는 결제 �
   for(const amount of [0,-1,0.1,'2000']) {
     const broken=setup();
     broken.env.paymentCode='026120000002';
+    broken.env.candidate=10000;
     broken.env.confirmedBalance=amount;
     await assert.rejects(broken.run(),/claim/);
     assert.equal(broken.calls.length,0);
   }
+});
+
+test('계좌 조회 누락·장애·과거 결과가 30분까지 계속되면 반납만 한 번 보낸다',async()=>{
+  for (const change of [f=>f.env.lookupFailed=true,f=>f.env.bankFailed=true,f=>f.bank.checked=null,
+    f=>f.bank.checked=stamp(180000),f=>f.bank.count=0,f=>f.bank.digest='invalid',
+    f=>f.row.return_done_at=stamp(1000),f=>f.env.candidate=0]) {
+    const f=setup();
+    f.env.paymentCode='026120000002';
+    f.env.confirmedBalance=10000;
+    change(f);
+    if(!f.env.lookupFailed && f.env.candidate!==0) {
+      assert.equal(await f.run(),'queued');
+      assert.equal(f.job.request_num,undefined);
+      assert.equal(f.calls.length,0);
+      f.env.now=now+28*60000;
+    }
+    assert.equal(await f.run(),'accepted');
+    assert.equal(await f.run(),'delivered');
+    assert.deepEqual(f.calls.map(c=>c.op),['send','status']);
+    assert.equal(f.calls[0].code,code);
+    assert.equal(f.calls[0].balance,null);
+    assert.ok((f.env.lookups||0)<=2);
+  }
+});
+test('계좌 조회 중 입금·카드 승인이 들어오면 발송 직전 대조 결과를 따른다',async()=>{
+  const f=setup();
+  f.env.paymentCode='026120000002';
+  f.env.candidate=3500;
+  f.env.confirmedBalance=null;
+  await f.run();
+  assert.equal(f.env.lookups,1);
+  assert.equal(f.calls[0].code,code);
+  assert.equal(f.calls[0].balance,null);
+});
+
+test('반납 기준 30분을 넘기지 않으며 대기 중 수납 후보가 생기면 즉시 반납만 처리한다',async()=>{
+  for(const next of ['입금','카드','미결제','반납취소','기한경과']) {
+    const f=setup();
+    f.env.paymentCode='026120000002';
+    f.env.confirmedBalance=3500;
+    f.bank.checked=null;
+    assert.equal(await f.run(),'queued');
+    assert.equal(f.calls.length,0);
+    f.env.now=now+27*60000;
+    assert.equal(await f.run(),'queued');
+    assert.equal(Date.parse(f.job.next_at),now+28*60000);
+    assert.equal(f.calls.length,0);
+    f.env.now=now+28*60000;
+    if(next==='반납취소') {
+      f.row.return_done=false;
+      assert.equal(await f.run(),'void');
+      assert.equal(f.calls.length,0);
+      continue;
+    }
+    if(['입금','카드'].includes(next)) f.env.candidate=0;
+    if(next==='미결제') f.bank.checked=new Date(f.env.now).toISOString();
+    if(next==='기한경과') f.env.now+=120000;
+    assert.equal(await f.run(),'accepted');
+    assert.equal(f.calls[0].balance,next==='미결제'?3500:null);
+    assert.equal(await f.run(),'delivered');
+    assert.deepEqual(f.calls.map(x=>x.op),['send','status']);
+  }
+});
+
+test('다음 실행이 30분을 넘길 때는 기다리지 않고 반납만 안내한다',async()=>{
+  const f=setup();
+  f.env.paymentCode='026120000002';
+  f.env.confirmedBalance=10000;
+  f.env.now=now+27*60000+35000;
+  f.bank.checked=null;
+  assert.equal(await f.run(),'accepted');
+  assert.equal(f.calls[0].balance,null);
 });

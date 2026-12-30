@@ -135,4 +135,107 @@ begin
   decision:=village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),pay);
   assert decision->>'code'=ch and decision->>'balance' is null;
 end $$;
+-- Pre-allocation evidence. All bank, card and SMS records below are synthetic.
+create schema finance;
+create table finance.sms_inbox(raw_text text, status text, created_at timestamptz);
+create table finance.toss_webhook_inbox(created_at timestamptz,signature_ok boolean,event_type text,payload jsonb,writeback jsonb);
+create table village.payment_receipt_aliases(source text,source_id text,receipt_id uuid);
+create table village.payment_receipts(id uuid default gen_random_uuid(),source text,source_id text,amount bigint,
+  occurred_at timestamptz,status text default 'active');
+alter table village.payment_receipt_balances add column amount bigint;
+\ir ../../supabase/migrations/20261230041059_return_notice_payment_sources.sql
+\ir ../../supabase/migrations/20261230041244_return_payment_candidate_matching.sql
+insert into village.trades(trade_id,customer_name,customer_phone,contract_status,checkout_at,return_at)
+ select '261230-0'||n,'예시 '||n,'010999900'||n,'반출',now()-interval '1 day',now() from generate_series(10,16)n;
+insert into village.payment_accounts
+ select trade_id,10000,10000,0,0,'미입금','미입금','반출',customer_name,customer_name,2,2,false,false,null,now()
+ from village.trades where trade_id>='261230-010';
+do $$
+declare tid text='261230-010'; ch text='026120000001'; pay text='026120000002'; decision jsonb;
+  id1 uuid:=gen_random_uuid(); proof jsonb; checked timestamptz; today date:=(now() at time zone 'Asia/Seoul')::date;
+begin
+  assert not has_function_privilege('authenticated','village.claim_return_notice_variant(text,bigint,text,jsonb,text,jsonb)','EXECUTE');
+  assert not has_function_privilege('service_role','village.return_notice_sources_ok(jsonb,timestamptz)','EXECUTE');
+  assert to_regprocedure('village.claim_return_notice_variant(text,bigint,text,jsonb,text)') is null;
+  for i in 10..16 loop
+    perform village.apply_staff_return_completion('261230-0'||i,'return',true,clock_timestamp(),'반납완료',1,auth.uid());
+  end loop;
+  update village.return_notices set next_at=now()-interval '1 minute';
+  insert into village.payment_receipts(source,source_id,amount,occurred_at)
+    values ('bank','0020:test:abc',5000,now());
+  checked:=clock_timestamp();
+  proof:=jsonb_build_object('checked',checked,'start',to_char(today-27,'YYYYMMDD'),'end',to_char(today,'YYYYMMDD'),
+    'count',1,'digest',encode(sha256(convert_to('0020:test:abc|5000|'||
+      to_char(now() at time zone 'Asia/Seoul','YYYYMMDDHH24MISS'),'UTF8')),'hex'));
+  assert not village.return_notice_sources_ok(proof,now());
+  insert into finance.toss_webhook_inbox values(now(),true,'payment.payment.approved.v1',
+    '{"data":{"payment":{"merchantId":"m","id":"p","amount":1234}}}', '{"status":"queued"}');
+  assert not village.return_notice_sources_ok(proof,now());
+  insert into village.payment_receipts(id,source,source_id,amount,occurred_at) values(id1,'front','test',1234,now());
+  insert into village.payment_receipt_aliases values('toss','m:p',id1);
+  assert not village.return_notice_sources_ok(proof,now());
+  update finance.toss_webhook_inbox set writeback=jsonb_build_object('success',true,'receiptId',id1,'status','unmatched');
+  assert village.return_notice_sources_ok(proof,now());
+  assert not village.return_notice_sources_ok(null,now());
+  assert not village.return_notice_sources_ok(proof,checked+interval '1 second');
+  assert not village.return_notice_sources_ok(proof||'{"count":2}',now());
+  assert not village.return_notice_sources_ok(proof||'{"digest":"wrong"}',now());
+  assert not village.return_notice_sources_ok(proof||jsonb_build_object('checked',now()-interval '4 minutes'),now()-interval '5 minutes');
+  insert into finance.sms_inbox values ('입금', 'parsed', now());
+  assert not village.return_notice_sources_ok(proof,now());
+  delete from finance.sms_inbox;
+  update finance.toss_webhook_inbox set created_at=now()-interval '25 hours';
+  assert not village.return_notice_sources_ok(proof,now());
+  update finance.toss_webhook_inbox set created_at=now();
+  insert into village.payment_receipts(source,source_id,amount,occurred_at) values('front','orphan',6000,now());
+  assert not village.return_notice_sources_ok(proof,now());
+  delete from village.payment_receipts where source_id='orphan';
+
+  assert village.return_notice_payment_candidate(tid)=10000;
+  insert into village.payment_receipt_balances(status,source,occurred_at,amount,remaining_amount,payer_name)
+    values('active','bank',now(),2000,2000,'제삼자');
+  assert village.return_notice_payment_candidate(tid) is null;
+  decision:=village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),pay,proof);
+  assert decision->>'code'=ch and decision->>'balance' is null;
+  update village.payment_receipt_balances set id=gen_random_uuid(),occurred_at=now()-interval '36 hours';
+  update village.trades set created_at=now()-interval '2 days' where trade_id=tid;
+  assert village.return_notice_payment_candidate(tid)=10000;
+  insert into village.payment_receipt_balances(id,status,source,occurred_at,amount,remaining_amount,payer_name)
+    values(gen_random_uuid(),'active','front',now()-interval '30 hours',8000,8000,null);
+  assert village.return_notice_payment_candidate(tid) is null;
+  delete from village.payment_receipt_balances where source='front';
+  update village.payment_receipt_balances set payer_name='예시(10)';
+  assert village.return_notice_payment_candidate(tid) is null;
+  update village.payment_receipt_balances set payer_name='제삼자',occurred_at=now()-interval '24 hours';
+  assert village.return_notice_payment_candidate(tid) is null;
+  update village.trades set created_at=now() where trade_id=tid;
+  update village.payment_receipt_balances set source='front',occurred_at=now()-interval '36 hours',amount=10000;
+  assert village.return_notice_payment_candidate(tid) is null;
+  delete from village.payment_receipt_balances;
+
+  tid:='261230-011';
+  decision:=village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),pay);
+  assert decision->>'code'=ch and decision->>'balance' is null;
+  tid:='261230-012';
+  decision:=village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),pay,proof||'{"checked":"invalid"}');
+  assert decision->>'code'=ch and decision->>'balance' is null;
+  tid:='261230-013';
+  update village.payment_receipts set amount=7500 where source='bank';
+  decision:=village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),pay,proof);
+  assert decision->>'code'=ch and decision->>'balance' is null;
+  update village.payment_receipts set amount=5000 where source='bank';
+  tid:='261230-014';
+  update village.trades set created_at=now()-interval '30 days' where trade_id=tid;
+  decision:=village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),pay,proof);
+  assert decision->>'code'=ch and decision->>'balance' is null;
+  tid:='261230-015';
+  decision:=village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),pay,proof);
+  assert decision->>'code'=pay and decision->>'balance'='10000';
+  assert village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),pay,proof) is null;
+  tid:='261230-016';
+  update village.trades set deposit_status='부분입금' where trade_id=tid;
+  update village.payment_accounts set status='부분입금',deposit_status='부분입금',balance=3500,paid_amount=6500 where trade_id=tid;
+  decision:=village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),pay,proof);
+  assert decision->>'code'=pay and decision->>'balance'='3500';
+end $$;
 rollback;

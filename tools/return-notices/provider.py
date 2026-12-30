@@ -1,5 +1,9 @@
 """Popbill SDK adapter. Request bodies arrive on stdin, never through launch arguments."""
+import hashlib
 import json
+import time
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 import re
 import sys
 from pathlib import Path
@@ -13,7 +17,7 @@ TEMPLATE = """안녕하세요. 빌리지 렌탈샵입니다.
 이용해 주셔서 감사합니다."""
 
 
-def service():
+def service(factory=None):
     from popbill import KakaoService
     path = Path.home() / "village-tax/.env.local"
     cfg = {k.strip(): v.strip().strip("'\"") for k, v in
@@ -21,7 +25,7 @@ def service():
             if line.startswith("POPBILL_") and "=" in line)}
     if cfg.get("POPBILL_IS_TEST") == "1":
         raise ValueError("not production")
-    api = KakaoService(cfg["POPBILL_LINK_ID"], cfg["POPBILL_SECRET_KEY"])
+    api = (factory or KakaoService)(cfg["POPBILL_LINK_ID"], cfg["POPBILL_SECRET_KEY"])
     api.IsTest = False
     return api, re.sub(r"\D", "", cfg["POPBILL_CORP_NUM"])
 
@@ -40,6 +44,85 @@ def payment_template():
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         pass
     return None
+
+
+def bank_page_digest(page, account, start, end):
+    # Compare the entire set of deposits, including transfers not assigned to a rental yet.
+    # Only a digest and count leave the adapter. No raw remitter, account or transaction IDs.
+    if (str(page.code) != "1" or int(page.pageNum) != 1 or int(page.pageCount) != 1
+            or not page.list or len(page.list) != int(page.total) or len(page.list) > 1000):
+        raise ValueError("incomplete bank history")
+    entries = {}
+    for row in page.list:
+        tid, stamp, amount = row.tid, row.trdt, str(row.accIn).replace(",", "")
+        if (not re.fullmatch(r"[A-Za-z0-9_-]+", tid) or tid in entries
+                or not re.fullmatch(r"[0-9]{14}", stamp) or not start <= stamp[:8] <= end
+                or not re.fullmatch(r"[0-9]+", amount) or int(amount) <= 0):
+            raise ValueError("unverified deposit")
+        entries[tid] = f"0020:{account}:{tid}|{int(amount)}|{stamp}"
+    content = "\n".join(sorted(entries.values()))
+    return {"digest": hashlib.sha256(content.encode()).hexdigest(), "count": len(entries)}
+
+
+def bank_snapshot(bank, corp, account, now):
+    kst = timezone(timedelta(hours=9))
+    now = now.astimezone(kst)
+    start = (now - timedelta(days=27)).strftime("%Y%m%d")
+    end = now.strftime("%Y%m%d")
+    job = bank.requestJob(corp, "0020", account, start, end)
+    for attempt in range(12):
+        if attempt:
+            time.sleep(1)
+        state = bank.getJobState(corp, job)
+        if str(state.jobState) == "3":
+            break
+    if (str(state.jobState) != "3" or str(state.errorCode) != "1" or state.jobID != job
+            or state.startDate != start or state.endDate != end):
+        raise ValueError("bank collection failed")
+    page = bank.search(corp, job, ["I"], "", 1, 1000, "D")
+    proof = bank_page_digest(page, account, start, end)
+
+    # Popbill can complete a new request using an older collection (regDT only).
+    # Never treat request time or the timestamp of the latest deposit as live coverage.
+    def observation(s):
+        if not getattr(s, "jobStartDT", None) or not getattr(s, "jobEndDT", None):
+            return None
+        begun, finished = [datetime.strptime(ts, "%Y%m%d%H%M%S").replace(tzinfo=kst)
+                           for ts in (s.jobStartDT, s.jobEndDT)]
+        if begun > finished or begun < now - timedelta(seconds=90) or finished > now + timedelta(seconds=25):
+            return None
+        return begun.isoformat()
+
+    checked = observation(state)
+    if not checked:
+        # Another collector can have just refreshed the same account. Only reuse a
+        # timed job if its entire 28-day result is identical to our own account.
+        for other in bank.listActiveJob(corp):
+            if (str(other.jobState) != "3" or str(other.errorCode) != "1"
+                    or other.startDate > start or other.endDate != end or not observation(other)):
+                continue
+            prior = bank.search(corp, other.jobID, ["I"], "", 1, 1000, "D")
+            if (str(prior.code) != "1" or int(prior.pageNum) != 1 or int(prior.pageCount) != 1
+                    or len(prior.list) != int(prior.total)):
+                continue
+            recent = [r for r in prior.list if r.trdt[:8] >= start]
+            if any(r.accountID != page.list[0].accountID for r in recent):
+                continue
+            if bank_page_digest(SimpleNamespace(code=1, pageNum=1, pageCount=1, total=len(recent),
+                                                list=recent), account, start, end) == proof:
+                checked = observation(other)
+                break
+    return dict(proof, start=start, end=end, checked=checked)
+
+
+def live_bank():
+    from popbill import EasyFinBankService
+    pin = payment_template()
+    match = pin and re.search(r"^입금 계좌: 우리은행 ([0-9-]+) ", pin["body"], re.M)
+    if not match or not re.fullmatch(r"[0-9]{13}", match[1].replace("-", "")):
+        raise ValueError("unverified account")
+    bank, corp = service(EasyFinBankService)
+    return bank_snapshot(bank, corp, match[1].replace("-", ""), datetime.now(timezone.utc))
 
 
 def matches(t, expected=TEMPLATE):
@@ -100,7 +183,8 @@ def invoke(api, corp, req):
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(invoke(*service(), json.load(sys.stdin))))
+        req = json.load(sys.stdin)
+        print(json.dumps(live_bank() if req["op"] == "bank" else invoke(*service(), req)))
     except Exception:
         # The SDK can include private account or recipient data in its error text.
         print(json.dumps({"error": True}))

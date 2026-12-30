@@ -1,4 +1,4 @@
-import {realpathSync,readFileSync,writeFileSync,renameSync} from 'node:fs';
+import {realpathSync,statSync,readFileSync,writeFileSync,renameSync} from 'node:fs';
 import {execFileSync} from 'node:child_process';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
@@ -73,13 +73,36 @@ export async function processNotice(job, {db, provider, domain, mapper, code, pa
   const t=mapper.tradeFromRow(row,mapper.dedupeOnsiteItems(seen.items.map(mapper.itemFromRow)));
   const reason=domain.returnNoticeBlock(t,seen.incident);
   if (reason) return update('held',reason);
+  // Only look up the business account for a plausible payment request. If collection
+  // fails or Popbill returns cached results, the equipment receipt is still independent.
+  const completed=Date.parse(row.return_done_at);
+  const deadline=Math.min(completed,Date.parse(job.queued_at))+30*minute;
+  let bank=null, needsBank=false;
+  if (paymentCode && Number.isFinite(deadline) && now<=deadline) {
+    try {
+      const candidate=await db('rpc/return_notice_payment_candidate',{p_id:trade});
+      if (Number.isSafeInteger(candidate) && candidate>0) {
+        needsBank=true;
+        const result=await provider({op:'bank'});
+        const checked=Date.parse(result?.checked);
+        if (Number.isFinite(checked) && checked>=completed
+            && checked>=now-90000 && checked<=now+30000 && /^[0-9a-f]{64}$/.test(result.digest)
+            && Number.isSafeInteger(result.count) && result.count>0) bank=result;
+      }
+    } catch { /* Collection errors suppress payment instructions only. */ }
+  }
+  // No claim and no message during the wait. Re-read the trade and ledger on
+  // every tick. A payment candidate or a reversal ends the wait immediately.
+  if (needsBank && !bank && now+minute<=deadline) {
+    return update('queued','입금 내역 재확인 중',{next_at:stamp(now+minute)});
+  }
   const choice=await db('rpc/claim_return_notice_variant',{
-    p_id:trade,p_revision:revision,p_code:code,p_seen:seen,p_payment_code:paymentCode
+    p_id:trade,p_revision:revision,p_code:code,p_seen:seen,p_payment_code:bank ? paymentCode : null,p_bank:bank
   });
   if (!choice) return update('held','최신 반납 기록 재확인');
   const {request,balance,code:selected}=choice;
   if (request!=='VR1-'+trade || (balance===null ? selected!==code :
-      !Number.isSafeInteger(balance)||balance<=0||!paymentCode||selected!==paymentCode||selected===code))
+      !Number.isSafeInteger(balance)||balance<=0||!bank||!paymentCode||selected!==paymentCode||selected===code))
     throw Error('claim');
   // No transport retry: a timeout or lost response can mean the provider accepted the message.
   const result=await provider({...payload,op:'send',request,balance,code:selected});
@@ -102,7 +125,8 @@ async function main() {
   try { last=JSON.parse(readFileSync(statusPath,'utf8')); } catch {}
   const pending=due.some(j=>['queued','held'].includes(j.state));
   let checked=last?.checked||0, code=last?.code||null, paymentCode=last?.paymentCode||null, errors=0;
-  if (mode==='preview' || pending || !checked || now-checked>=10*minute) {
+  const installed=statSync(fileURLToPath(import.meta.url)).mtimeMs;
+  if (mode==='preview' || pending || !checked || checked<installed || now-checked>=10*minute) {
     code=null; paymentCode=null;
     try {
       const status=popbill({op:'approved'});
@@ -113,10 +137,17 @@ async function main() {
     } catch { errors++;code=null;paymentCode=null;checked=0; }
   }
   const states={};
+  // One business account per worker. Reuse only within this tick, never across ticks.
+  let snapshot;
+  function provide(req) {
+    if (req.op!=='bank') return popbill(req);
+    if (!snapshot) snapshot=Promise.resolve().then(()=>popbill(req));
+    return snapshot;
+  }
   if (mode==='tick') {
     for (const job of due) {
       try {
-        const state=await processNotice(job,{db,provider:popbill,domain,mapper,code,paymentCode,now:Date.now()});
+        const state=await processNotice(job,{db,provider:provide,domain,mapper,code,paymentCode,now:Date.now()});
         states[state]=(states[state]||0)+1;
       } catch { errors++; }
     }

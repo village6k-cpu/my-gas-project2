@@ -1,7 +1,9 @@
+import hashlib
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace as Obj
 from unittest.mock import Mock, patch
-from provider import CHANNEL, TEMPLATE, invoke
+from provider import CHANNEL, TEMPLATE, bank_snapshot, invoke
 
 
 class AdapterTest(unittest.TestCase):
@@ -75,6 +77,57 @@ class AdapterTest(unittest.TestCase):
         msg.result = 400
         self.assertEqual(self.op("status")["result"], "failed")
         self.api.sendATS.assert_not_called()
+
+
+class BankTest(unittest.TestCase):
+    def setUp(self):
+        self.api = Mock()
+        self.now = datetime(2026, 12, 30, 5, 0, tzinfo=timezone.utc)
+        self.state = Obj(jobID="job", jobState=3, errorCode=1, startDate="20261203", endDate="20261230",
+                         jobStartDT="20261230140000", jobEndDT="20261230140002")
+        self.api.requestJob.return_value = "job"
+        self.api.getJobState.return_value = self.state
+        self.api.listActiveJob.return_value = []
+        self.page = Obj(pageNum=1, pageCount=1, total=2, code=1, list=[
+            Obj(accIn="500", trdt="20261230120000", tid="b", accountID="test"),
+            Obj(accIn="1,500", trdt="20261230122500", tid="a", accountID="test")])
+        self.api.search.return_value = self.page
+
+    def snapshot(self):
+        return bank_snapshot(self.api, "corp", "test", self.now)
+
+    def test_exact_window_and_no_private_fields(self):
+        data = self.snapshot()
+        self.api.requestJob.assert_called_with("corp", "0020", "test", "20261203", "20261230")
+        self.api.search.assert_called_with("corp", "job", ["I"], "", 1, 1000, "D")
+        self.assertEqual(data, dict(checked="2026-12-30T14:00:00+09:00", count=2,
+           start="20261203", end="20261230",
+           digest=hashlib.sha256(b"0020:test:a|1500|20261230122500\n0020:test:b|500|20261230120000").hexdigest()))
+
+    def test_cached_bank_job_not_current(self):
+        old = Obj(**vars(self.state))
+        del self.state.jobStartDT
+        self.state.regDT = "20261230140000"
+        self.assertIsNone(self.snapshot()["checked"])
+        old.jobID = "other"
+        self.api.listActiveJob.return_value = [old]
+        self.assertIsNotNone(self.snapshot()["checked"])
+        old.jobStartDT = "20261230135000"
+        self.assertIsNone(self.snapshot()["checked"])
+        old.jobStartDT = "20261230140000"
+        other = Obj(**vars(self.page))
+        other.list = [Obj(**vars(item)) for item in self.page.list]
+        other.list[0].accountID = "different"
+        self.api.search.side_effect = [self.page, other]
+        self.assertIsNone(self.snapshot()["checked"])
+
+    def test_incomplete_bank_results(self):
+        for obj, key, invalid in [(self.state, "errorCode", -1), (self.state, "jobID", "other"),
+                (self.state, "startDate", "20261211"), (self.page, "total", 1001),
+                (self.page, "pageCount", 2), (self.page.list[0], "tid", "a"),
+                (self.page.list[0], "accIn", "0"), (self.page.list[0], "trdt", "20261201100000")]:
+            with patch.object(obj, key, invalid), self.assertRaises(ValueError):
+                self.snapshot()
 
 
 if __name__ == "__main__":
