@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { FieldQuality } from "./FieldQuality";
 import { createPortal } from "react-dom";
 import { supabase } from "@/lib/supabase/client";
 import { normalizeStockName } from "@/lib/data/equipmentStock";
@@ -253,7 +254,7 @@ export function ClosingView({ onClose }: { onClose: () => void }) {
         <div className="flex items-baseline justify-between">
           <h2 className="text-[20px] font-extrabold text-ink">마감 <span className="text-[13px] font-bold text-ink-mute">{today}</span></h2>
         </div>
-        <p className="mt-0.5 text-[12px] text-ink-mute">오늘 정리하고, 내일 꺼내놓고 퇴근 — 특이사항은 그날 밤에 보고.</p>
+        <FieldQuality tradeId="shop" initialSection="shop" />
 
         {trades === "failed" && <p className="mt-6 rounded-xl bg-warn-bg p-3 text-[12.5px] font-semibold text-warn-fg ring-1 ring-warn-ring">마감 데이터를 불러오지 못했어요 — 새로고침 후 다시 열어주세요.</p>}
         {!view && trades !== "failed" && <p className="mt-6 text-center text-[13px] font-bold text-ink-faint">오늘 하루 모으는 중...</p>}

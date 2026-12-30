@@ -4,6 +4,7 @@ import { dedupeFollowUpItems, duplicateFollowUpIdsForItem, duplicateFollowUpIdsF
 
 // 후속조치(카톡 AI봇) 보드 API — ai_follow_up_items(public 스키마).
 // 로그인 게이트(사용자 토큰 검증, 공유 authCache) + DB는 service-role(서버 전용, 브라우저 노출 없음).
+import { serviceAccess } from "@/lib/server/serviceAccess";
 const SUPA_URL = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const ANON = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -454,6 +455,7 @@ export async function PATCH(req: NextRequest) {
     if (!V2_UUID.test(authUserId)) {
       return NextResponse.json({ error: "후속조치를 변경하지 못했습니다" }, { status: 503 });
     }
+    if (!(await serviceAccess(authUserId))?.manager) return NextResponse.json({error:"근무자 후속업무에서 처리 근거를 남겨주세요."},{status:403});
     const requestedBy = `heybilli:${authUserId}`;
     try {
       const isCompletion = request.action.type === "complete";

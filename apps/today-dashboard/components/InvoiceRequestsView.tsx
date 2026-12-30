@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BankCheck } from "./BankCheck";
 import { authFetch } from '@/lib/data/authFetch';
 import { invoiceRequestSummary } from '@/lib/followups/invoice-model.mjs';
 import { shortDate, timeLabel } from '@/lib/domain/status';
@@ -63,6 +64,7 @@ export function InvoiceRequestsView({ active, refreshVersion, onCount }: { activ
     document.addEventListener('visibilitychange', tick);
     return () => { clearInterval(timer); document.removeEventListener('visibilitychange', tick); requestId.current++; };
   }, [active, refreshVersion, load]);
+  useEffect(()=>{const refresh=()=>{if(active)void load();};window.addEventListener('bank-matched',refresh);return ()=>window.removeEventListener('bank-matched',refresh);},[active,load]);
   const updateRow = useCallback((row: RequestRow, message?: string) => {
     requestId.current++;
     setLoading(false);
@@ -79,7 +81,7 @@ export function InvoiceRequestsView({ active, refreshVersion, onCount }: { activ
   }), [payload, filter, search]);
   return <section aria-label="계산서 요청 작업대" className="flex-1 p-3 pb-24 lg:p-4">
     <div className="mb-4 flex flex-wrap items-end justify-between gap-2">
-      <div><h2 className="text-lg font-extrabold text-ink">계산서 요청</h2><p className="mt-1 text-[13px] text-ink-mute">발행처와 금액을 확인하고 바로 발행하세요. 발행 후 요청도 자동으로 완료됩니다.</p></div>
+      <div><h2 className="text-lg font-extrabold text-ink">계산서 요청</h2><p className="mt-1 text-[13px] text-ink-mute">발행처·금액·청구 또는 영수 구분을 확인하세요. 필요한 경우 아래 입금 확인에서 대조하세요. 발행 후에는 전달 여부까지 확인해 주세요.</p></div>
       <span className="text-[11px] text-ink-faint">{payload ? `원장 확인 ${dateLabel(payload.observedAt)}` : '원장 확인 중'}</span>
     </div>
     <div className="mb-4 grid grid-cols-3 gap-2">
@@ -131,7 +133,7 @@ function InvoiceCard({ row, buyers, disabled, onUpdate, onBusy }: { row: Request
       try {
         const data = await api({ action: 'issue', id: row.id, expectedVersion: row.version,
           tradeId: item.tradeId, fingerprint: item.fingerprint, buyer: item.buyer });
-        onUpdate(data.row, data.warning || `${row.customerLabel} · ${money(data.row.item.amount)} 세금계산서 발행 완료`);
+        onUpdate(data.row, data.warning || `${row.customerLabel} · ${money(data.row.item.amount)} 발행 완료 · 후속업무에서 전달 확인까지 마치세요.`);
       } catch (e) {
         onUpdate({ ...row, canIssue: false, status: 'needs_info', blockers: ['발행 상태를 새로 확인해주세요. 확인 전에는 재발행하지 마세요.'] });
         throw e;
@@ -159,6 +161,7 @@ function InvoiceCard({ row, buyers, disabled, onUpdate, onBusy }: { row: Request
         <div className="flex items-center justify-between gap-2"><strong className="text-xl tabular-nums text-ink">{money(item.amount)}</strong><span className="rounded-md bg-white px-2 py-1 text-xs font-bold text-ink-soft">{item.purposeType} · VAT 포함</span></div>
         <p className="mt-1 text-[12px] text-ink-mute">공급가 {money(item.supplyCost)} + 부가세 {money(item.tax)}</p>
         <p className="mt-2 text-[12px] text-ink-mute">{item.paymentMethod || '결제수단 미입력'} · {item.depositStatus || '미입금'}</p>
+        {item.depositStatus!=='입금완료' && row.status!=='issued' && <BankCheck key={item.tradeId} tradeId={item.tradeId} onSaved={()=>window.dispatchEvent(new Event('bank-matched'))}/>}
       </div>
       <dl className="mt-3 grid grid-cols-[64px_minmax(0,1fr)] gap-x-2 gap-y-1.5 text-[13px]">
         <dt className="text-ink-faint">발행처</dt><dd className="font-bold text-ink">{item.buyer.corpName || '선택 필요'}</dd>
@@ -191,12 +194,7 @@ function InvoiceCard({ row, buyers, disabled, onUpdate, onBusy }: { row: Request
       <button type="button" disabled={busy || !tradeId} onClick={() => void prepare()} className="tap w-full rounded-lg bg-ink px-3 py-2 text-sm font-bold text-white disabled:opacity-40">{busy ? '확인 중…' : '이 정보로 발행 준비'}</button>
     </div>}
     <div className="mt-4 flex flex-wrap gap-2">
-      {row.status === 'issued' && !['resolved', 'dismissed'].includes(row.workState) && <button type="button" disabled={busy || disabled} onClick={() => void run(async () => {
-        const response = await authFetch('/api/follow-ups', { method: 'PATCH', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ id: row.id, expectedVersion: row.version, action: { type: 'complete' } }) });
-        const data = await response.json(); if (!response.ok || !data.ok) throw new Error(data.error || '업무 완료 반영 실패');
-        onUpdate({ ...row, version: data.item.version, workState: 'resolved' }, `${row.customerLabel} 계산서 요청을 완료로 반영했습니다.`);
-      })} className="tap flex-1 rounded-xl bg-checkin-bg px-3 py-3 text-sm font-bold text-checkin-fg">업무 완료 반영</button>}
+      {row.status === 'issued' && !['resolved', 'dismissed'].includes(row.workState) && <a href="/follow-ups" className="tap flex-1 rounded-xl bg-checkin-bg px-3 py-3 text-sm font-bold text-checkin-fg">후속업무에서 기발행·전달 확인 기록</a>}
       {row.status !== 'issued' && <button type="button" disabled={busy || disabled || editing || !row.canIssue} onClick={() => void issue()} className="tap flex-1 rounded-xl bg-brand-600 px-3 py-3 text-sm font-extrabold text-white disabled:bg-line/70 disabled:text-ink-faint">
         {busy ? '처리 중…' : row.complexReason ? '합산·정정 확인 필요' : editing ? '수정한 정보를 먼저 적용해주세요' : row.canIssue ? '세금계산서 발행' : '발행 정보 확인 필요'}</button>}
       {row.status !== 'issued' && !['resolved', 'dismissed'].includes(row.workState) && <button type="button" disabled={busy || disabled} onClick={() => { if (!editing) editVersion.current = row.version; setEditing(v => !v); }} className="tap rounded-xl border border-line px-3 py-3 text-sm font-bold text-ink-soft">{editing ? '접기' : item ? '정보 수정' : '거래 연결'}</button>}

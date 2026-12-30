@@ -114,30 +114,20 @@ export function receiptCandidates(receipt: Row, accounts: Row[]) {
     return a.balance === receipt.remaining_amount && Number.isFinite(checkout) && Math.abs(at - checkout) <= 2 * 86400000;
   });
 }
-export function selectAutomaticBankAccount(receipt: Row, accounts: Row[]) {
-  const candidates = receiptCandidates(receipt, accounts);
-  if (candidates.length === 1) {
-    return receipt.remaining_amount <= candidates[0].balance ? candidates[0] : undefined;
+// Bank allocation is serialized with all other payment mutations in PostgreSQL.
+// The same policy runs on import and on retry. Never infer payment from SMS.
+export async function reconcileBank(db = paymentDb(), project = true) {
+  const result = checked(await db.rpc("service_bank_sweep", { p_auto: true })) as Row;
+  if (!result || !Array.isArray(result.project)) throw new Error("입금 대조 결과 미확인");
+  const warnings: string[] = [];
+  if (project && result.project.length) {
+    warnings.push(...await projectPaymentBalances(result.project, db));
+    const after = await paymentBalances(result.project, db);
+    if (after.length !== result.project.length || after.some(a => a.needs_projection))
+      warnings.push("수납 장부 반영 재시도 대기");
+    if (!warnings.length) checked(await db.rpc("service_bank_sweep", { p_auto: false }));
   }
-  // Compare the actual sender display, separate from bank channel and transfer-type remarks.
-  const sender = String(receipt.raw?.remark1 ?? "").trim();
-  const senderNames = [normalizedName(sender), normalizedName(sender.replace(/\s*\([^()]+\)\s*$/, ""))];
-  const occurredAt = Date.parse(receipt.occurred_at);
-  const sameRecentPayer = (account: Row) =>
-    !["취소", "계약누락"].includes(account.contract_status) &&
-    Math.abs(Date.parse(account.checkout_at ?? "") - occurredAt) <= 14 * 86400000 &&
-    [account.payer_name, account.customer_name].some(value => {
-      const name = normalizedName(value);
-      return name.length >= 2 && senderNames.includes(name);
-    });
-  const samePayer = candidates.filter(sameRecentPayer);
-  if (samePayer.length < 2) return;
-  const exact = samePayer.filter(account => account.balance === receipt.remaining_amount);
-  if (exact.length !== 1) return;
-  const alreadyPaid = accounts.some(account =>
-    account.balance === 0 && account.billed_amount === receipt.remaining_amount && sameRecentPayer(account)
-  );
-  if (!alreadyPaid) return exact[0];
+  return { enabled: result.enabled === true, matched: result.matched ?? 0, warnings };
 }
 export async function allocatePayment(input: Row, actor: string, allowOverpay = false, db = paymentDb()) {
   if (!Array.isArray(input.allocations) || typeof input.requestId !== "string" || !input.requestId.trim()) throw new Error("배분 요청 형식 오류");
@@ -269,15 +259,8 @@ export async function ingestPayment(input: Row, actor: string, options: { refres
   const cutover = Date.parse(process.env.PAYMENT_LEDGER_CUTOVER_AT ?? "");
   const newReceipt = Number.isFinite(cutover) && Date.parse(occurredAt) >= cutover;
   if (options.auto !== false && stored.source === "bank" && stored.revision === 1 && stored.status === "active" && !stored.review_reason && stored.allocated_amount === 0 && newReceipt) {
-    const account = selectAutomaticBankAccount(stored, await paymentBalances(undefined, db));
-    if (account) {
-      checked(await db.rpc("payment_set_allocations", {
-        p_receipt_id: stored.id, p_allocations: [{ trade_id: account.trade_id, amount: stored.amount }],
-        p_expected_revision: stored.revision, p_request_id: `auto:${stored.id}`,
-        p_actor: "automatic_unique_candidate", p_note: "현재 잔액과 유일한 입금 후보 확인", p_allow_overpay: false,
-      }));
-      stored = checked(await db.from("payment_receipt_balances").select("*").eq("id", stored.id).single()) as Row;
-    }
+    await reconcileBank(db, false);
+    stored = checked(await db.from("payment_receipt_balances").select("*").eq("id", stored.id).single()) as Row;
   }
   const tids = (stored.allocations ?? []).map((a: Row) => a.trade_id);
   const syncWarnings = options.project === false ? [] : await projectPaymentBalances(tids, db);

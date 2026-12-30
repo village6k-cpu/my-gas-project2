@@ -1,4 +1,6 @@
 "use client";
+import { FieldQuality } from "./FieldQuality";
+import { DeskBanner } from "./ServiceDesk";
 
 import { useEffect, useMemo, useState } from "react";
 import type { TabKey, Trade } from "@/lib/domain/types";
@@ -46,6 +48,11 @@ export function TodayView() {
   // 마감 조종석 — 오늘 정리 + 내일 준비 + 보고 복사
   const [closingOpen, setClosingOpen] = useState(false);
   const data = useDashboard();
+  // 완료되면 카드는 완료 목록으로 이동하므로 직전 작업의 다음 동작은 상단에서 유지한다.
+  const [recent, setRecent] = useState<{ tradeId: string; phase: "checkout" | "checkin" } | null>(null);
+  useEffect(() => { setRecent(null); }, [date, tab, q]);
+  const finished = recent && data.trades.find(t => t.tradeId === recent.tradeId &&
+    t.contractStatus !== "취소" && recent.phase === "checkout" && t.setupDone && !t.returnDone);
 
   // 마운트 시 오늘 날짜 로드 (하이드레이션 안전) + ?tid 로 진입 시 해당 거래 검색
   useEffect(() => {
@@ -171,7 +178,10 @@ export function TodayView() {
           </button>
         </ViewHeader>
 
-        <a href="/follow-ups?section=owner" className="mx-4 mt-2 block rounded-xl bg-warn-bg px-3 py-2 text-[12px] font-bold text-warn-fg ring-1 ring-warn-ring">대표 확인 → 고액 수납·분실·파손·분쟁</a>
+        {recent && finished ? <div className="mx-4 max-h-[44dvh] overflow-y-auto rounded-xl bg-white ring-1 ring-line">
+          <FieldQuality key={recent.tradeId+recent.phase} tradeId={recent.tradeId} recent={finished.customerName}
+            initialSection="prep" onDismiss={() => setRecent(null)} />
+        </div> : <DeskBanner />}
 
         {/* 날짜 내비 */}
         <div className="flex items-center gap-2 px-4 pt-2">
@@ -360,7 +370,7 @@ export function TodayView() {
         )}
 
         {/* ScheduleCard는 React.memo — 내려주는 props는 원시값(date/tab/defaultOpen)과
-            스토어의 안정 참조(trade)만 유지할 것. 렌더마다 새로 만든 객체/콜백을 내려주면 memo가 무력화된다. */}
+            안정 참조(trade, setRecent)만 유지할 것. 렌더마다 새로 만든 객체/콜백을 내려주면 memo가 무력화된다. */}
         {searching
           ? searchGroups.map(([group, events]) => (
               <div key={group} className="space-y-2.5">
@@ -372,7 +382,7 @@ export function TodayView() {
                 {events.map((event) => {
                   cardIndex += 1;
                   return (
-                    <ScheduleCard
+                    <ScheduleCard onFinished={setRecent}
                       key={event.key}
                       trade={event.trade}
                       date={event.date}
@@ -387,7 +397,7 @@ export function TodayView() {
             ? attentionInbox.current.map((t, index) => (
               <div key={t.tradeId} className="space-y-1.5">
                 <div className="pl-1 text-[11.5px] font-bold text-ink-faint">반납 {shortDate(t.returnAt)}</div>
-                <ScheduleCard
+                <ScheduleCard onFinished={setRecent}
                   trade={t}
                   date={date}
                   tab="attention"
@@ -402,18 +412,9 @@ export function TodayView() {
                   <span className="text-[11px] text-ink-faint">{items.length}건</span>
                   <span className="h-px flex-1 bg-line/60" />
                 </div>
-                {items.map((t) => {
-                  cardIndex += 1;
-                  return (
-                    <ScheduleCard
-                      key={t.tradeId}
-                      trade={t}
-                      date={date}
-                      tab={tab}
-                      defaultOpen={cardIndex === 0}
-                    />
-                  );
-                })}
+                {items.map(t => (
+                  <ScheduleCard key={t.tradeId} onFinished={setRecent} trade={t} date={date} tab={tab} />
+                ))}
               </div>
             ))}
 
@@ -435,7 +436,7 @@ export function TodayView() {
                 {attentionInbox.archived.length > 0 ? attentionInbox.archived.map((t) => (
                   <div key={`${t.tradeId}-archive`} className="space-y-1.5">
                     <div className="pl-1 text-[11.5px] font-bold text-ink-faint">반납 {shortDate(t.returnAt)}</div>
-                    <ScheduleCard trade={t} date={date} tab="attention" />
+                    <ScheduleCard onFinished={setRecent} trade={t} date={date} tab="attention" />
                   </div>
                 )) : (
                   <div className="rounded-xl bg-white py-8 text-center text-[13px] text-ink-faint ring-1 ring-line/70">
@@ -463,7 +464,7 @@ export function TodayView() {
             {showDone && (
               <div className="mt-2.5 space-y-2.5">
                 {doneList.map((t) => (
-                  <ScheduleCard
+                  <ScheduleCard onFinished={setRecent}
                     key={t.tradeId + "-done"}
                     trade={t}
                     date={date}

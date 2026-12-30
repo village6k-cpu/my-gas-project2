@@ -4,6 +4,7 @@ import { useMemo, useState, type ClipboardEvent, type DragEvent, type ReactNode 
 import { authFetch } from "@/lib/data/authFetch";
 import { exactEquipmentCatalogItem, retryEquipmentCatalog, searchEquipmentCatalog, useEquipmentCatalog } from "@/lib/data/equipmentCatalog";
 import { Camera, Check, Plus, Send } from "@/components/icons";
+import { CustomerContinuity } from "./CustomerContinuity";
 
 type EquipmentDraft = {
   name: string;
@@ -466,6 +467,16 @@ export function KakaoReservationInput({ onRequestCreated }: { onRequestCreated: 
                 <EntryField label="반납일"><input type="date" value={returnDate} onChange={(event) => setReturnDate(event.target.value)} className="entry-input" /></EntryField>
                 <EntryField label="반납시간"><input type="time" value={returnTime} onChange={(event) => setReturnTime(event.target.value)} className="entry-input" /></EntryField>
               </div>
+
+              {customerName.trim() && phone.trim() && (
+                <CustomerContinuity customerName={customerName} phone={phone} catalogNames={catalog.names}
+                  onUseKit={equipment.length || submitBusy || registerBusy || parseBusy || !catalog.ready || catalog.error
+                    ? undefined : kit => {
+                      setEquipment(previous => previous.length ? previous : kit);
+                      setResult(null);
+                      appendLog("이전 대여의 주 장비를 불러왔습니다. 이번 수량과 가용 여부를 확인해 주세요.");
+                    }} />
+              )}
 
               <EntryField label="비고">
                 <textarea value={note} onChange={(event) => setNote(event.target.value)} rows={2} className="entry-input resize-y" placeholder="무료 제공 품목, 특이사항 등" />

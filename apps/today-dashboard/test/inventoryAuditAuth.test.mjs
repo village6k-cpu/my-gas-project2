@@ -123,7 +123,7 @@ test("configured inventory guard trusts the verified user, not a spoofed request
   );
 });
 
-test("inventory guards fail closed while legacy boolean auth remains fail-open without Supabase config", async () => {
+test("without Supabase config only local seed mode permits legacy routes", async (t) => {
   const req = {
     headers: new Headers({
       authorization: "Bearer unverified-token",
@@ -134,6 +134,34 @@ test("inventory guards fail closed while legacy boolean auth remains fail-open w
   assert.equal(await authCache.isAuthedRequest(req), true);
   assert.equal(await auth.requireInventoryUser(req), null);
   assert.equal(await auth.requireInventoryOwner(req), null);
+  const nodeEnv = process.env.NODE_ENV;
+  t.after(() => { if (nodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = nodeEnv; });
+  process.env.NODE_ENV = "production";
+  assert.equal(await authCache.isAuthedRequest(req), false);
+});
+
+test("a valid login outside the dashboard roster cannot use staff routes; errors are retried", async (t) => {
+  process.env.NEXT_PUBLIC_SUPABASE_URL = "https://roster.example.supabase.co";
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = "test-anon-key";
+  const original = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = original;
+    clearInventoryAuthEnv();
+  });
+  let calls = 0;
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).endsWith("/rpc/dashboard_member")) return Response.json({id:"valid-login",aud:"authenticated"});
+    calls++;
+    assert.equal(init.headers["Content-Profile"], "village");
+    assert.equal(init.headers.Authorization, "Bearer unknown-user");
+    assert.equal(init.body, "{}");
+    return calls === 1 ? new Response(null, { status: 503 }) : Response.json(false);
+  };
+  const req = {headers:new Headers({authorization:"Bearer unknown-user"})};
+  assert.equal(await authCache.getAuthedUser(req), null);
+  assert.equal(await authCache.isAuthedRequest(req), false);
+  assert.equal(await authCache.getAuthedUser(req), null);
+  assert.equal(calls, 2);
 });
 
 test("verified user lookup returns and caches the Supabase user while boolean auth delegates", async (t) => {
@@ -142,7 +170,8 @@ test("verified user lookup returns and caches the Supabase user while boolean au
 
   const originalFetch = globalThis.fetch;
   let fetchCount = 0;
-  globalThis.fetch = async () => {
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("/rpc/dashboard_member")) return Response.json(true);
     fetchCount += 1;
     return new Response(
       JSON.stringify({
@@ -182,7 +211,8 @@ test("verified user cache stays capped at 300 entries and evicts the oldest toke
 
   const originalFetch = globalThis.fetch;
   let fetchCount = 0;
-  globalThis.fetch = async () => {
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("/rpc/dashboard_member")) return Response.json(true);
     fetchCount += 1;
     return new Response(
       JSON.stringify({

@@ -76,8 +76,25 @@ export async function getAuthedUser(req: NextRequest): Promise<User | null> {
       // 일시 장애(fetch 예외·5xx·상태 미상)를 '토큰 무효'로 60초 캐시하면 앱 전체가 401로 고정되므로
       // 확정 무효 토큰(401류, status 있는 4xx)만 null 캐시 대상으로 남긴다.
       transient = isAuthRetryableFetchError(error) || !error.status || error.status >= 500;
-    } else {
-      user = data.user;
+    } else if (data.user) {
+      // The RPC checks the same verified JWT as the request, never a client-supplied ID.
+      const membership = await fetch(`${authClientUrl}/rest/v1/rpc/dashboard_member`, {
+        method: "POST",
+        headers: {
+          apikey: authClientAnon!,
+          Authorization: "Bearer " + token,
+          "Content-Profile": "village",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+        signal: AbortSignal.timeout(AUTH_TIMEOUT_MS),
+        cache: "no-store",
+      });
+      if (membership.ok) {
+        if (await membership.json() === true) user = data.user;
+      } else {
+        transient = membership.status >= 500 || membership.status === 429;
+      }
     }
   } catch {
     transient = true; // 타임아웃·예상 밖 throw도 일시 장애로 취급
@@ -101,6 +118,6 @@ export async function getAuthedUser(req: NextRequest): Promise<User | null> {
 export async function isAuthedRequest(req: NextRequest): Promise<boolean> {
   // 기존 라우트의 로컬/시드 모드 계약은 유지한다. 민감한 신규 경로는
   // getAuthedUser를 직접 사용하는 fail-closed 가드를 거쳐야 한다.
-  if (!getAuthClient()) return true;
+  if (!getAuthClient()) return process.env.NODE_ENV !== "production";
   return !!(await getAuthedUser(req));
 }

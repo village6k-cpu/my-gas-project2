@@ -384,7 +384,11 @@ export async function persistReturnCounts(
       .select("trade_id")
       .maybeSingle();
     if (updateError) throw updateError;
-    if (updated) return;
+    if (updated) {
+      if (typeof window !== "undefined" && typeof CustomEvent !== "undefined")
+        window.dispatchEvent(new CustomEvent("village-return-saved", { detail: tradeId }));
+      return;
+    }
   }
   throw new Error(`반납 수량 동시 저장 충돌이 계속됩니다: ${tradeId}`);
 }

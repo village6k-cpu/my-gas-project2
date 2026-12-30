@@ -8,12 +8,29 @@ const work = { id: '11111111-1111-4111-8111-111111111111', version: 1, work_type
 const item = { tradeId: '261102-001', customerName: '고객', status: 'ready', canIssue: true, amount: 43890, buyer: { corpNum: '1234567890', email: 'invoice@example.com' }, fingerprint: 'a'.repeat(64), missing: [] };
 const body = { action: 'issue', id: work.id, expectedVersion: 1, tradeId: item.tradeId, fingerprint: item.fingerprint, buyer: item.buyer };
 async function harness(options = {}) {
-  const calls = { gas: [], rpc: [], updates: [], reads: 0 };
+  const calls = { claims: [], gas: [], rpc: [], updates: [], reads: 0 };
   const query = { select() { return this; }, eq() { return this; }, in() { return this; }, order() { return this; }, range() { return this; },
     update(data) { this.patch = clone(data); calls.updates.push(clone(data)); return this; }, maybeSingle() {
     calls.reads++; return Promise.resolve({ data: { ...clone(work), ...(options.work || {}), ...(this.patch || {}), ...(options.concurrent && calls.reads > 1 ? { version: 2 } : {}) }, error: null });
   }, then(resolve) { return Promise.resolve({ data: options.listWork || [], error: null }).then(resolve); } };
   const db = { from: () => ({ ...query }), async rpc(name, args) { calls.rpc.push({ name, args }); return { data: options.completionConflict ? { applied: false, row: null } : { applied: true, row: { state: 'resolved', version: 2, resolution_evidence: {} } }, error: null }; } };
+  db.schema = schema => {
+    assert.equal(schema, 'village');
+    return {
+      rpc: async (name, args) => {
+        assert.equal(name, 'service_claim_invoice');
+        calls.claims.push(clone(args));return {data: !options.denied,error:null};
+      },
+      from: name => {
+        assert.equal(name,'service_links');
+        return {...query,then(resolve) {
+          const data=(options.listWork||[]).filter(w=>w.state!=='resolved').map(w=>({
+            source_id:w.id,service_tasks:{lane:'staff',phase:'ready',next_at:options.nextAt||null}}));
+          return Promise.resolve({data,error:null}).then(resolve);
+        }};
+      }
+    };
+  };
   const module = { exports: {} }, m = await model;
   const source = fs.readFileSync(path.join(appRoot, 'lib/server/invoiceRequests.ts'), 'utf8');
   const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -35,6 +52,7 @@ async function harness(options = {}) {
 }
 test('real issuance verifies dry-run first and completes only after persisted provider evidence', async () => {
   const h = await harness(); const result = await h.api.processInvoiceRequest(body, 'heybilli:actor');
+  assert.deepEqual(h.calls.claims,[{p_source:work.id,p_version:1,p_trade:item.tradeId,p_actor:'actor',p_path:'staff'}]);
   assert.equal(result.issued, true); assert.equal(result.row.workState, 'resolved'); assert.equal(result.row.version, 2);
   assert.deepEqual(h.calls.gas.map(c => c.dryRun), [true, false]); assert.equal(h.calls.rpc.length, 1);
   assert.equal(h.calls.updates[0].resolution_evidence.taxInvoice.mgtKey, 'PROVIDER-1');
@@ -68,6 +86,7 @@ test('both HTTP methods authenticate before accessing work, finance or issuance'
   const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
   vm.runInNewContext(js, { module: mod, exports: mod.exports, require: id => {
     if (id === 'next/server') return next;
+    if (id.includes('serviceAccess')) return {serviceAccess:()=>calls++,invoiceAvailable:()=>calls++};
     if (id.includes('authCache')) return { getAuthedUser: async () => null };
     if (id.includes('invoiceRequests')) return { listInvoiceRequests: () => calls++, processInvoiceRequest: () => calls++, searchInvoiceTrades: () => calls++ };
     throw Error(id);
@@ -88,4 +107,15 @@ test('list refresh uses the prepared target and verified evidence instead of ori
   const prepared = { ...clone(work), resolution_evidence: { invoiceDraft: { tradeId: '261102-002', buyer: item.buyer } } };
   const h = await harness({ listWork: [prepared] }); const result = await h.api.listInvoiceRequests();
   assert.equal(result.rows[0].item.tradeId, '261102-002'); assert.equal(h.calls.gas[0].options.targets[0].key, work.id);
+});
+test('a denied invoice claim never reaches live issuance or marks the job complete',async()=>{
+  const h=await harness({denied:true});
+  await assert.rejects(h.api.processInvoiceRequest(body,'heybilli:actor'),/발행 보류/);
+  assert.equal(h.calls.claims.length,1);
+  assert.deepEqual(h.calls.gas.map(c=>c.dryRun),[true]);
+  assert.equal(h.calls.updates.length,0);assert.equal(h.calls.rpc.length,0);
+});
+test('staff invoice list excludes waiting tasks until their scheduled check',async()=>{
+  const h=await harness({listWork:[work],nextAt:new Date(Date.now()+3600000).toISOString()});
+  assert.equal((await h.api.listInvoiceRequests(true,false)).count,0);
 });

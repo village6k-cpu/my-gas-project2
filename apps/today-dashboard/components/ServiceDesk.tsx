@@ -1,0 +1,344 @@
+"use client";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { authFetch } from "@/lib/data/authFetch";
+import { ChevronRight, Plus, Search, Refresh } from "./icons";
+import { ViewHeader } from "./ViewHeader";
+import { BankCheck } from "./BankCheck";
+import { FieldQuality } from "./FieldQuality";
+
+type Brief = {
+  now:string; display:string; who:string; manager:boolean; names:Record<string,string>;
+  shift?:{staff:string; begins:string; ends:string}; issues:number; invoice:number;
+  counts:Record<string,number>; week:Record<string,number>;
+};
+type Task = {
+  id:string; v:number; title:string; detail:string; tip:string; actor:string; kind:string; phase:string;
+  tid?:string; old:boolean; bank:boolean; priority:string; origin:string; due:string; at?:string;
+  note:string; start:string; changed?:string; refs?:string[]; history?:{event:string;note:string;logged:string;actor:string}[];
+};
+type Inbox = Brief & {pageSize:number;view:string; count:number; total:number; cards:{room:string;steps:Task[]}[];
+  repairs:{trade_id:string;issue_id:string;due_date:string;stage:string;note:string}[]};
+const style="tap inline-flex items-center justify-center rounded-xl bg-white px-3 py-2 text-[13px] font-bold text-ink ring-1 ring-line disabled:opacity-40";
+const primary="tap rounded-xl bg-ink px-3 py-2 text-[13px] font-bold text-white disabled:opacity-40";
+const input="min-w-0 rounded-xl border border-line bg-white px-3 py-2 text-base text-ink";
+const path="/api/follow-ups/desk";
+const invoices="/follow-ups?section=invoices";
+const labels:Record<string,string>={invoice:"계산서 요청 등록",start:"처리 시작",wait:"재확인 예약",decision:"대표 판단 요청",deadline_repaired:"기한 조정",resume:"직원에게 돌려보내기",handover:"다음 근무 인계",done:"처리 완료",checked:"이미 처리됨·중복 등",interim:"고객에게 안내 후 기한 변경",create:"약속 등록",shift:"근무 인계",channel:"답변 확인 필요",promise:"후속 확인",manual:"직접 등록"};
+const tabs:Record<string,string>={staff:"할 일",waiting:"대기",decision:"대표 확인",legacy:"기존 미정산",archive:"이전 기록",closed:"완료"};
+function stamp(value?:string) {
+  if(!value) return "미정";
+  return new Date(value).toLocaleString("ko-KR",{timeZone:"Asia/Seoul",month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
+}
+function working(d:Brief) {
+  return d.shift && Date.parse(d.shift.begins)<=Date.parse(d.now)&&Date.parse(d.now)<Date.parse(d.shift.ends);
+}
+function useInbox<T extends Brief>(params:string,active:boolean) {
+  const [result,setData]=useState<{key:string;body:T}>(),[error,setError]=useState(""),[busy,setBusy]=useState(false);
+  const seq=useRef(0);
+  const load=useCallback(async()=>{
+    const n=++seq.current;
+    setBusy(true);
+    try {
+      const r=await authFetch(path+"?"+params,{cache:"no-store"});
+      const body=await r.json();
+      if(!r.ok||!body?.who) throw Error(r.status===403?"근무 명부에 등록된 계정으로 로그인해 주세요.":body?.error||"목록 확인 실패");
+      if(n===seq.current){setData({key:params,body});setError("");}
+    } catch(e) {
+      if(n===seq.current) setError(e instanceof Error?e.message:"다시 불러와 주세요.");
+    } finally { if(n===seq.current)setBusy(false); }
+  },[params]);
+  useEffect(()=>{setError("");},[params]);
+  useEffect(()=>{
+    if(!active)return;
+    const refresh=()=>{if(!document.hidden)void load();};
+    refresh();
+    const handle=setInterval(refresh,60000);
+    document.addEventListener("visibilitychange",refresh);
+    window.addEventListener("field-quality-changed",refresh);
+    return ()=>{seq.current++;clearInterval(handle);document.removeEventListener("visibilitychange",refresh);window.removeEventListener("field-quality-changed",refresh);};
+  },[load,active]);
+  return {data:result?.key===params?result.body:undefined,busy,error,load};
+}
+export function DeskBanner(){
+  const {data:d,error}=useInbox<Brief>("view=brief",true);
+  const title = d?.manager ? "대표 확인" : "후속업무";
+  const count = d && (d.manager ? d.counts.decision : d.counts.ready + d.issues);
+  return <a href="/follow-ups" className="mx-4 mt-2 flex min-h-10 items-center justify-between border-b border-line text-[14px] font-bold text-ink">
+    <span>{title} {error ? "다시 확인" : count != null && <span className="ml-1 text-brand-700">{count}건</span>}</span>
+    <ChevronRight className="h-4 w-4 text-ink-mute" />
+  </a>;
+}
+
+type Editor={action:string;task?:Task;room?:string;key:string};
+function Entry({edit,close,saved}:{edit:Editor;close:()=>void;saved:()=>void}){
+  const {action:a,task:t}=edit;
+  const [note,setNote]=useState(""),[time,setTime]=useState(""),[room,setRoom]=useState(edit.room||""),
+    [title,setTitle]=useState(""),[tid,setTid]=useState(t?.tid||""),[all,setAll]=useState(false),
+    [error,setError]=useState(""),[busy,setBusy]=useState(false);
+  const lock=useRef(false);
+  const timed=["create","interim","wait"].includes(a);
+  const merged=["done","checked"].includes(a)&&(t?.refs?.length||0)>1;
+  const next=time?new Date(time+":00+09:00"):null;
+  const draft=next&&a==="interim"?"기다리시게 해서 죄송합니다. "+stamp(next.toISOString())+"까지 진행 상황을 다시 알려드리겠습니다.":"";
+  async function submit(){
+    if(lock.current)return;
+    lock.current=true;setBusy(true);setError("");
+    try{
+      const body={action:a,id:t?.id||edit.key,v:t?.v,next:next?.toISOString(),room:room.trim().replace(/^(?:.*\/chats\/)?(\d{5,26})$/,"chat:$1"),trade:tid.trim(),title,
+        note:((merged&&all?"전체 대조 · ":"")+note.trim())};
+      const r=await authFetch(path,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});
+      const result=await r.json();
+      if(!r.ok||!result?.ok)throw Error(result?.error||"최신 이력을 확인해 주세요.");
+      saved();
+    }catch(e){setError(e instanceof Error?e.message:"처리 이력을 확인해 주세요.");}
+    finally {setBusy(false);lock.current=false;}
+  }
+  return <div className="fixed inset-0 z-[80] flex items-end justify-center bg-black/40 p-2 sm:items-center">
+    <form role="dialog" aria-modal="true" aria-label={labels[a]} onSubmit={e=>{e.preventDefault();void submit();}}
+      className="grid max-h-[90dvh] w-full max-w-lg gap-3 overflow-y-auto rounded-2xl bg-white p-5 text-sm shadow-xl">
+      <h2 className="text-lg font-extrabold">{labels[a]}</h2>
+      {t&&<p className="break-words font-bold">{taskName(t)}</p>}
+      {(a==="create"||a==="invoice")&&<>
+        {a==="create"?<input className={input} placeholder="무엇을 언제까지 해 주기로 했나요?" required maxLength={150} value={title} onChange={e=>setTitle(e.target.value)}/>:<p>이미 등록된 계산서인지 먼저 확인해 주세요.</p>}
+        <input className={input} required={a==="invoice"} placeholder="카톡 대화방 번호 또는 주소" value={room} onChange={e=>setRoom(e.target.value)}/>
+        <input className={input} required={a==="invoice"} placeholder={a==="invoice"?"거래번호 필수":"거래번호 260101-001 (있으면 입력)"} value={tid} onChange={e=>setTid(e.target.value)}/>
+      </>}
+      <p>{a==="decision"?"대표 판단이 필요한 사유와 제안을 함께 적어 주세요.":a==="checked"?"대화·원장을 확인한 근거와 기발행, 중복, 취소 등 사유를 10자 이상 적어 주세요.":a==="handover"?"진행한 조치와 남은 일, 약속한 시각을 적어 주세요. 기존 기한이 유지됩니다.":a==="interim"?"고객에게 직접 안내한 뒤 저장하세요. 자동 발송되지 않습니다.":a==="done"?"무엇을 처리했고 어떻게 확인했나요?":a==="wait"?"다음에 확인할 내용을 적어 주세요.":"진행 상황과 남은 일을 적어 주세요."}</p>
+      <textarea className={input} rows={3} required minLength={a==="checked"?10:a==="decision"||a==="interim"?8:a==="done"||a==="invoice"?6:3} maxLength={550}
+        aria-label="조치 내용" placeholder={a==="done"?"예) 요청한 견적서 카톡 전달 확인":undefined} value={note} onChange={e=>setNote(e.target.value)}/>
+      {timed&&<label>다음 확인 시각 (한국)<input type="datetime-local" className={input+" mt-1 w-full"} required value={time} onChange={e=>setTime(e.target.value)}/></label>}
+      {timed&&<div className="flex gap-2">{[10,30,60].map(m=><button type="button" className={style} key={m}
+        onClick={()=>setTime(new Date(Date.now()+(540+m)*60000).toISOString().slice(0,16))}>{m}분 후</button>)}</div>}
+      {draft&&<p className="select-text rounded-xl bg-paper p-3">안내 초안 · {draft}</p>}
+      {merged&&<label><input type="checkbox" required checked={all} onChange={e=>setAll(e.target.checked)}/> 묶인 원본 {t?.refs?.length}건을 전부 대조했습니다.</label>}
+      {error&&<p role="alert" className="text-attention-fg">{error}</p>}
+      <div className="flex justify-end gap-2"><button type="button" className={style} disabled={busy} onClick={close}>닫기</button>
+        <button disabled={busy} className={primary}>{busy?"저장 중…":a==="interim"?"안내 후 저장":labels[a]}</button></div>
+    </form>
+  </div>;
+}
+
+type Card = Inbox["cards"][number];
+type Open = (action: string, task?: Task, room?: string) => void;
+const chat = /^chat:\d{5,26}$/;
+
+function taskName(t: Task) {
+  return t.title.replace(/Hermes 결과 확인 필요/gi, "카톡 답변 확인")
+    .replace(/예약 자동 대조 · (\d+)건 검토 필요/, "예약 기록 $1건 확인")
+    .replace(/ · 반출반납 사진 확인 \(\d{6}-\d{3}\)$/, " · 반출·반납 사진 확인")
+    .trim() || "요청 내용 확인";
+}
+
+// 같은 대화의 여러 할 일은 함께 보이되 각각의 처리 기록과 기한을 유지한다.
+function internal(room: string, t: Task) {
+  if (t.at || t.phase === "working" || t.origin !== "work" || t.kind === "tax_invoice") return false;
+  return t.old || /^(accessory-photo|reservation-reconciliation|invoice-watch|operations):/.test(room);
+}
+function rank(room: string, t: Task) {
+  const group = internal(room, t) ? 2 : t.old && !t.at && t.phase !== "working" ? 1 : 0;
+  return group * 10 + (t.priority === "p0" ? 0 : t.priority === "urgent" ? 1 : 2);
+}
+export function groupCards(cards: Card[], focus: boolean) {
+  if (!focus) return { main: cards, checks: [] };
+  const compare = (a: Card, b: Card) => rank(a.room, a.steps[0]) - rank(b.room, b.steps[0])
+    || Date.parse(a.steps[0].due) - Date.parse(b.steps[0].due);
+  const main: Card[] = [], checks: Card[] = [];
+  for (const c of cards) {
+    const steps = [...c.steps].sort((a, b) => rank(c.room, a) - rank(c.room, b) || Date.parse(a.due) - Date.parse(b.due));
+    (internal(c.room, steps[0]) ? checks : main).push({ room: c.room, steps });
+  }
+  return { main: main.sort(compare), checks: checks.sort(compare) };
+}
+function canEnter(d: Brief) {
+  return d.manager || (working(d) && d.shift?.staff === d.who);
+}
+function TaskRow({ t, d, open, room }: { t: Task; d: Inbox; open: Open; room: string }) {
+  const closed = t.phase === "closed", decision = d.view === "decision", legacy = d.view === "legacy";
+  const invoice = t.kind === "tax_invoice";
+  const allowed = !closed && d.view !== "archive" && (d.manager || (working(d) && d.who === t.actor));
+  const main = decision ? "resume" : invoice ? "" : "done";
+  const late = Date.parse(t.due) < Date.parse(d.now) + 60000;
+  const actions = decision ? [...(main !== "done" && !invoice ? ["done"] : []), "checked"] :
+    [...(t.phase === "working" ? [] : ["start"]), ...(late && !legacy ? [] : ["wait"]), "interim",
+      ...(!legacy ? ["handover"] : []), ...(!d.manager ? ["decision"] : []), "checked"];
+  const instructions = t.note || t.detail || t.tip;
+  return <div className="space-y-3 pb-4 text-sm leading-relaxed">
+    {!closed && t.old && <p className="text-warn-fg">이전 요청입니다. 연락 전에 처리 이력을 확인해 주세요.</p>}
+    {instructions && instructions !== t.title && <p className="whitespace-pre-line break-words text-ink-soft">{instructions}</p>}
+    {!closed && invoice && <p className="font-semibold">기존 발행 내역과 전달 여부를 먼저 확인해 주세요.
+      {!d.manager && /입금|수납/.test(t.title+" "+t.detail) && " 입금 확인에서 거래별로 대조하세요."}</p>}
+    <div className="flex flex-wrap items-center gap-3 font-bold text-brand-700">
+      {chat.test(room) && <a href={"https://business.kakao.com/space/353491/channel/_xhPMls/chats/"+room.slice(5)}
+        target="_blank" rel="noopener noreferrer">카톡 열기 ↗</a>}
+      {t.tid && <a href={"/?tid="+encodeURIComponent(t.tid)}>거래 {t.tid}</a>}
+      {allowed && !legacy && (invoice||t.kind==="payment_check"||t.tid) && <BankCheck key={t.tid||t.id} tradeId={t.tid}/>}
+    </div>
+    {allowed && <div className="flex flex-wrap items-center gap-2">
+      {invoice && !decision && <a className={primary} href={invoices}>계산서 처리</a>}
+      {main && <button className={primary} onClick={() => open(main,t)}>{labels[main]}</button>}
+      <select aria-label="다른 처리 방법" value="" onChange={e => open(e.target.value,t)}
+        className="min-h-10 max-w-[7rem] rounded-lg bg-paper px-2 text-[13px] font-semibold text-ink-soft">
+        <option disabled value="">기타 처리</option>
+        {actions.map(a => <option key={a} value={a}>{labels[a]}</option>)}
+      </select>
+    </div>}
+    <details className="text-[13px] text-ink-mute">
+      <summary className="cursor-pointer py-1 font-semibold">{d.names[t.actor] || "배정 전"} · 상세 내용과 이력</summary>
+      <div className="mt-1 space-y-2 break-words">
+        <p>{t.title}</p>
+        {t.detail && instructions !== t.detail && <p className="whitespace-pre-line">{t.detail}</p>}
+        {t.tip && instructions !== t.tip && t.tip !== t.detail && <p>{t.tip}</p>}
+        <p>{stamp(t.start)} 접수 · {stamp(t.due)} 기한 {t.at && "· "+stamp(t.at)+" 재확인"}</p>
+        <p>원본 {t.refs?.length || 1}건　{t.refs?.map(stamp).join(" / ")}</p>
+        {t.history?.map((e,n) => <p key={n}>{stamp(e.logged)} · {d.names[e.actor]||"자동"} · {labels[e.event]||e.event} · {d.names[e.note]||e.note}</p>)}
+      </div>
+    </details>
+  </div>;
+}
+function When({ t, d }: { t: Task; d: Inbox }) {
+  if (d.view === "closed") return <span className="text-ink-mute">{stamp(t.changed)}</span>;
+  const waiting = d.view === "waiting" && t.at;
+  const at = waiting || t.due;
+  const mins = Math.ceil((Date.parse(at) - Date.parse(d.now)) / 60000);
+  const text = !waiting && mins < 0 ? stamp(at)+" 지남" : mins >= 0 && mins <= 60 ? mins+"분 후" : stamp(at);
+  return <span title={stamp(at)} className={!waiting && mins <= 10 ? "text-attention-fg" : "text-ink-mute"}>{text}</span>;
+}
+
+function Conversation({ card, d, open, selected, toggle }: {
+  card: Card; d: Inbox; open: Open; selected: boolean; toggle: () => void;
+}) {
+  const { room, steps } = card;
+  const [chosen, choose] = useState("");
+  const task = (selected && steps.find(t => t.id === chosen)) || steps[0];
+  return <article className="min-w-0 px-4">
+    <button className="tap flex min-h-16 w-full items-center gap-3 py-3 text-left" aria-expanded={selected}
+      onClick={() => { choose(""); toggle(); }}>
+      <span className="min-w-0 flex-1">
+        <span className="block break-words text-[15px] font-bold leading-snug text-ink">{taskName(task)}
+          {!selected && steps.length > 1 && <span className="ml-1.5 whitespace-nowrap text-sm text-brand-700">+{steps.length-1}</span>}
+        </span>
+        <span className="mt-1 flex flex-wrap gap-x-2 text-xs font-medium">
+          {task.phase === "working" && <span className="text-brand-700">처리 중</span>}
+          {task.kind === "tax_invoice" && !/계산서/.test(task.title) && <span>계산서</span>}
+          {task.old && d.view !== "closed" && <span className="text-ink-mute">이전 요청</span>}
+          <When t={task} d={d} />
+        </span>
+      </span>
+      <ChevronRight className={"h-4 w-4 shrink-0 text-ink-mute " + (selected ? "rotate-90" : "")} />
+    </button>
+    {selected && <>
+      <TaskRow key={task.id} t={task} d={d} open={open} room={room} />
+      {steps.filter(t => t.id !== task.id).map(t =>
+        <button key={t.id} onClick={() => choose(t.id)} className="flex min-h-11 w-full items-center justify-between gap-2 border-t border-line/60 py-2 text-left text-sm font-semibold">
+          <span className="break-words">{taskName(t)}</span><span className="shrink-0 text-xs"><When t={t} d={d} /></span>
+        </button>)}
+      {chat.test(room) && d.view === "staff" && canEnter(d) && <div className="flex gap-4 border-t border-line/60 py-3 text-[13px] font-semibold text-brand-700">
+        <button onClick={() => open("create",undefined,room)}>＋ 약속 추가</button>
+        {!steps.some(t => t.kind === "tax_invoice") && <button onClick={() => open("invoice",undefined,room)}>＋ 계산서 등록</button>}
+      </div>}
+    </>}
+  </article>;
+}
+
+export function DeskList({ d, search, open }: { d: Inbox; search: string; open: Open }) {
+  const [room, setRoom] = useState("");
+  const focus = d.view === "staff" && !search;
+  const { main, checks } = groupCards(d.cards, focus);
+  const repairs = focus ? d.repairs : [];
+  const rows = (cards: Card[]) => cards.map(c =>
+    <Conversation key={c.room} card={c} d={d} open={open} selected={room===c.room} toggle={() => setRoom(room===c.room ? "" : c.room)} />);
+  return <div className="min-w-0 divide-y divide-line/70 rounded-2xl bg-white shadow-sm ring-1 ring-line/60">
+    {repairs.map(i => <div key={i.issue_id} className="p-4 text-sm">
+      <p className="font-bold text-attention-fg">고장 후속 확인 · {i.trade_id} · {i.due_date}</p>
+      <p className="break-words">{i.note}</p>
+      <FieldQuality tradeId={i.trade_id} initialSection="issue" /></div>)}
+    {rows(main)}
+    {!main.length && !repairs.length && <p className="p-7 text-center text-sm font-semibold text-ink-mute">
+      {search ? "검색 결과가 없습니다." : focus ? "지금 답할 고객 요청이 없습니다." : "이 목록에 업무가 없습니다."}
+    </p>}
+    {!!checks.length && <details onToggle={e => { if (!e.currentTarget.open && checks.some(c => c.room === room)) setRoom(""); }}>
+      <summary className="cursor-pointer px-4 py-4 text-sm font-semibold text-ink-soft">내부 확인 {checks.length}개</summary>
+      <div className="divide-y divide-line/70 border-t border-line/70">{rows(checks)}</div>
+    </details>}
+  </div>;
+}
+export function ServiceDesk({ active }: { active: boolean }) {
+  const [view,setView] = useState("home"), [q,setQ] = useState(""), [search,setSearch] = useState(""), [page,setPage] = useState(0);
+  const [edit,setEdit] = useState<Editor>(), [notice,setNotice] = useState("");
+  const [finding,showSearch] = useState(false), [more,showMore] = useState(false);
+  const params = new URLSearchParams({view,q:search,page:String(page),group:"shift"}).toString();
+  const {data:d,busy,error,load} = useInbox<Inbox>(params,active&&!edit);
+  function open(action:string,task?:Task,room?:string) {
+    setNotice(""); showMore(false); setEdit({action,task,room,key:crypto.randomUUID()});
+  }
+  function select(v:string) {
+    setPage(0); setQ(""); setSearch(""); setView(v); setNotice(""); showMore(false); showSearch(false);
+  }
+  const nav = d?.manager ? ["decision","staff","closed"] : ["staff","waiting","closed"];
+  const size = d?.pageSize || 18;
+  const icon = "tap grid h-9 w-9 place-items-center rounded-full text-ink-soft hover:bg-paper";
+  return <div className="min-h-screen bg-paper pb-28 text-ink">
+    <header className="safe-top border-b border-line bg-white">
+      <ViewHeader title="후속업무">
+        <button className={icon} aria-label="업무 검색" aria-expanded={finding} onClick={() => {
+          if (finding) {setQ(""); setSearch(""); setPage(0);}
+          showSearch(!finding); showMore(false);
+        }}><Search className="h-5 w-5" /></button>
+        {d && <button className={icon} title="업무 추가 및 더보기" aria-label="업무 추가 및 더보기" aria-expanded={more} onClick={() => showMore(!more)}>
+          <Plus className={"h-5 w-5 " + (more ? "rotate-45" : "")} />
+        </button>}
+        <button className={icon} aria-label="새로고침" disabled={busy} onClick={() => void load()}>
+          <Refresh className={"h-4 w-4 " + (busy ? "animate-spin" : "")} />
+        </button>
+      </ViewHeader>
+    </header>
+    <main className="mx-auto max-w-2xl space-y-3 px-3 pt-4 sm:px-5">
+      {error && <p role="alert" className="rounded-xl bg-warn-bg p-4 text-warn-fg">{error} · <a href={invoices} className="underline">계산서 보기</a></p>}
+      {finding && <form onSubmit={e => {e.preventDefault();setPage(0);setSearch(q.trim());}} className="flex gap-2">
+        <input className={input+" flex-1"} aria-label="현재 목록 검색" placeholder="고객명, 거래번호, 대화방" maxLength={70} value={q} onChange={e=>setQ(e.target.value)}/>
+        <button className={primary}>검색</button>
+      </form>}
+      {d && more && <section className="space-y-3 rounded-xl bg-white p-4 text-sm text-ink-soft ring-1 ring-line">
+        <div className="flex flex-wrap gap-2">
+          <button className={style} onClick={() => open("create")}>약속 등록</button>
+          {canEnter(d) && <BankCheck/>}
+          {canEnter(d) && <button className={style} onClick={() => open("invoice")}>계산서 등록</button>}
+        </div>
+        {d.manager && <div className="flex flex-wrap gap-4 border-t border-line pt-3 font-semibold">
+          {["waiting","legacy","archive"].map(v => <button key={v} onClick={() => select(v)}>{tabs[v]}</button>)}
+          <a href="/payments">입금 대조</a><a href="/follow-ups?section=original">원본과 자동화</a>
+        </div>}
+        <p>{d.display} · {d.shift ? (working(d)?"근무 중":"다음 근무")+" "+d.names[d.shift.staff]+" "+stamp(d.shift.begins)+" – "+stamp(d.shift.ends) : "근무표 확인 필요"}</p>
+        <details><summary className="cursor-pointer">최근 7일 처리 기록</summary>
+          <p className="mt-2">완료 {d.week.done} · 기처리 확인 {d.week.checked} · 중간 안내 {d.week.interim} · 대표 요청 {d.week.escalated}</p>
+          <p>현재 기한 경과 {d.counts.overdue}건 · 자동 종료와 원본 작업대 완료 제외</p>
+        </details>
+      </section>}
+      {!d && !error && <p className="py-5 text-center text-sm text-ink-mute">업무를 불러오는 중…</p>}
+      {d && !error && <>
+        <nav aria-label="후속업무 목록" className="flex flex-wrap items-center gap-x-4 px-1 text-[15px] font-bold">
+          {nav.map(v => <button key={v} onClick={() => select(v)} aria-current={d.view===v?"page":undefined}
+            className={"tap min-h-11 border-b-2 " + (d.view===v?"border-ink text-ink":"border-transparent text-ink-mute")}>
+            {v==="staff" && d.manager ? "직원 업무" : tabs[v]}</button>)}
+          <a className="ml-auto inline-flex min-h-11 items-center gap-1 text-sm text-brand-700" href={invoices}>
+            계산서{d.invoice>0 && " "+d.invoice}<ChevronRight className="h-3.5 w-3.5" />
+          </a>
+        </nav>
+        {!nav.includes(d.view) && <h2 className="px-1 font-bold">{tabs[d.view]}</h2>}
+        {d.view==="staff" && !d.manager && !canEnter(d) && <p className="px-1 text-[13px] text-ink-mute">
+          {working(d) ? d.names[d.shift!.staff]+"님 근무 중" : "근무가 시작되면 처리할 수 있습니다."}
+        </p>}
+        {notice && <p role="status" className="rounded-lg bg-checkin-bg p-3 text-sm text-checkin-fg">{notice}</p>}
+        <DeskList key={params} d={d} open={open} search={search} />
+        {(page>0 || d.total>size) && <div className="flex items-center justify-center gap-4 text-sm">
+          <button className={style} disabled={busy||page===0} onClick={() => {setView(d.view);setPage(page-1);}}>이전</button>
+          {page+1} / {Math.max(1,Math.ceil(d.total/size))}
+          <button className={style} disabled={busy||(page+1)*size>=d.total} onClick={() => {setView(d.view);setPage(page+1);}}>다음</button>
+        </div>}
+      </>}
+    </main>
+    {edit && <Entry edit={edit} close={()=>setEdit(undefined)} saved={() => {
+      setEdit(undefined); setNotice(labels[edit.action]+" 기록을 저장했습니다.");
+    }} />}
+  </div>;
+}

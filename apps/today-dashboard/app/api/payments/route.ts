@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getAuthedUser } from "@/lib/server/authCache";
 import { allocatePayment, getPaymentWorkspace, paymentDb, paymentLedgerEnabled, projectPaymentBalances, refreshPaymentAccounts } from "@/lib/server/paymentLedger";
 
+import { serviceAccess } from "@/lib/server/serviceAccess";
 export const dynamic = "force-dynamic";
 export const maxDuration = 180;
 const json = (body: unknown, status = 200) => NextResponse.json(body, { status, headers: { "Cache-Control": "no-store" } });
@@ -10,7 +11,9 @@ function failure(error: unknown) {
   return json({ error: message }, /revision|stale|conflict|payload mismatch/i.test(message) ? 409 : 400);
 }
 export async function GET(req: NextRequest) {
-  if (!await getAuthedUser(req)) return json({ error: "직원 로그인이 필요합니다." }, 401);
+  const user=await getAuthedUser(req);
+  if (!user) return json({ error: "직원 로그인이 필요합니다." }, 401);
+  if (!(await serviceAccess(user.id))?.manager) return json({ error: "전체 원장은 대표 전용입니다. 근무 중에는 후속업무에서 거래별 입금 확인을 이용하세요." }, 403);
   if (!paymentLedgerEnabled()) return json({ error: "수납 관리 전환 준비 중입니다." }, 503);
   try { return json(await getPaymentWorkspace(req.nextUrl.searchParams.get("search") ?? "")); }
   catch (error) { return failure(error); }
@@ -18,6 +21,7 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   const user = await getAuthedUser(req);
   if (!user) return json({ error: "직원 로그인이 필요합니다." }, 401);
+  if (!(await serviceAccess(user.id))?.manager) return json({ error: "전체 원장은 대표 전용입니다. 근무 중에는 후속업무에서 거래별 입금 확인을 이용하세요." }, 403);
   if (!paymentLedgerEnabled()) return json({ error: "수납 관리 전환 준비 중입니다." }, 503);
   try {
     const body = await req.json();

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { acknowledgePaymentProjections, ingestPayment, paymentBalances, paymentDb, projectPaymentBalances, projectionItem, refreshPaymentAccounts, validPaymentInternalKey } from "@/lib/server/paymentLedger";
+import { reconcileBank, acknowledgePaymentProjections, ingestPayment, paymentBalances, paymentDb, projectPaymentBalances, projectionItem, refreshPaymentAccounts, validPaymentInternalKey } from "@/lib/server/paymentLedger";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 180;
@@ -10,6 +10,10 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("요청 형식 오류");
     const db = paymentDb();
+    if (body.action === "bankSweep") {
+      const outcome = await reconcileBank(db);
+      return json({ success: true, enabled: outcome.enabled, matched: outcome.matched, pending: outcome.warnings.length });
+    }
     if (body.action === "ingest") {
       const result = await ingestPayment(body, "provider_bridge", {}, db);
       const { receipt: _privateReceipt, ...safe } = result;
@@ -20,9 +24,23 @@ export async function POST(req: NextRequest) {
       await refreshPaymentAccounts(undefined, undefined, db);
       const results = [];
       for (const receipt of body.receipts) {
-        const result = await ingestPayment(receipt, "bank_bridge", { refresh: false, project: false }, db);
+        const result = await ingestPayment(receipt, "bank_bridge", { refresh: false, project: false, auto: false }, db);
         const { receipt: _privateReceipt, ...safe } = result;
         results.push(safe);
+      }
+      // A second receipt in this batch may rule out an otherwise unique candidate.
+      if (results.length) {
+        await reconcileBank(db, false);
+        const { data, error } = await db.from("payment_receipt_balances")
+          .select("id,revision,status,remaining_amount,review_reason").in("id", results.map(r => r.receiptId));
+        if (error || !data || data.length !== new Set(results.map(r => r.receiptId)).size)
+          throw new Error("입금 재조회 실패");
+        for (const row of results) {
+          const current = data.find(r => r.id === row.receiptId)!;
+          row.revision = current.revision;
+          row.reviewReason = current.review_reason;
+          row.status = current.status === "cancelled" ? "cancelled" : current.remaining_amount === 0 ? "allocated" : "unmatched";
+        }
       }
       const pending = (await paymentBalances(undefined, db)).filter(a => a.needs_projection).slice(0, 50).map(a => a.trade_id);
       return json({ success: true, results, syncWarnings: await projectPaymentBalances(pending, db) });
@@ -46,6 +64,7 @@ export async function POST(req: NextRequest) {
     }
     if (body.action === "sync") {
       await refreshPaymentAccounts(undefined, undefined, db);
+      await reconcileBank(db, false);
       const pending = (await paymentBalances(undefined, db)).filter(a => a.needs_projection).slice(0, 50).map(a => a.trade_id);
       return json({ success: true, syncWarnings: await projectPaymentBalances(pending, db) });
     }

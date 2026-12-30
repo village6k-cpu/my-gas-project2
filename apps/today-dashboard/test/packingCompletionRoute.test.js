@@ -8,16 +8,16 @@ const crypto = require('node:crypto');
 const code = ts.transpileModule(fs.readFileSync(path.join(__dirname,'../app/api/gas/route.ts'),'utf8'), {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
 class Req extends Request { get nextUrl() { return new URL(this.url); } }
 function harness(leaseError, authed=true, gasResult={setupDone:true,completionRevision:1,setupDoneAt:'2026-10-28T00:00:00Z'}) {
-  let gasCalls=0, releases=0, authorityCalls=0; const tokens=[]; const loaded={exports:{}};
+  let gasCalls=0, releases=0, authorityCalls=0; const tokens=[],calls=[]; const loaded={exports:{}};
   const db={rpc:async(name,args)=>{
     if(name==='lock_packing_completion'){tokens.push(args.p_token);return {data:!leaseError,error:leaseError};}
-    authorityCalls++; return {data:{done:true,doneAt:'2026-10-28T00:00:00Z',revision:1}};
+    calls.push({name,args});authorityCalls++; return {data:{done:true,doneAt:'2026-10-28T00:00:00Z',revision:1}};
   },from:()=>({update:()=>({eq:()=>({eq:async()=>{releases++;return {error:null};}})})})};
   const deps={'next/server':{NextRequest:Req,NextResponse:Response},'next/cache':{revalidateTag:()=>{},unstable_cache:f=>f},'node:crypto':crypto,
-    '@/lib/server/authCache':{isAuthedRequest:async()=>authed},'@/lib/server/inventoryAuditDb':{getInventoryAuditServiceClient:()=>db},'@/lib/server/gasInternalKey.mjs':{getVillageGasInternalKey:()=> 'test-only'}};
+    '@/lib/server/authCache':{isAuthedRequest:async()=>authed,getAuthedUser:async()=>authed?{id:'verified-staff'}:null},'@/lib/server/inventoryAuditDb':{getInventoryAuditServiceClient:()=>db},'@/lib/server/gasInternalKey.mjs':{getVillageGasInternalKey:()=> 'test-only'}};
   vm.runInNewContext(code,{module:loaded,exports:loaded.exports,require:n=>deps[n],URL,URLSearchParams,Request,Response,AbortSignal,Date,Map,Set,process:{env:{}},console:{error:()=>{},warn:()=>{}},fetch:async()=>{gasCalls++;return gasResult instanceof Error ? Promise.reject(gasResult) : Response.json(gasResult);}});
   const post = () => loaded.exports.POST(new Req('https://example.test/api/gas',{method:'POST',body:JSON.stringify({action:'toggleSetup',tid:'261028-999',done:true,mutationId:'same-outbox-request'})}));
-  return {post,get:()=>loaded.exports.GET(new Req('https://example.test/api/gas?action=toggleReturn&tid=261028-999&done=true&mutationId=same-outbox-request')),tokens,gasCalls:()=>gasCalls,releases:()=>releases,authorityCalls:()=>authorityCalls};
+  return {post,calls,get:()=>loaded.exports.GET(new Req('https://example.test/api/gas?action=toggleReturn&tid=261028-999&done=true&returnActor=wrong&mutationId=same-outbox-request')),tokens,gasCalls:()=>gasCalls,releases:()=>releases,authorityCalls:()=>authorityCalls};
 }
 test('draft/shortage rejection never calls GAS, including legacy GET',async()=>{
   const h=harness({code:'P0001',message:'구성품 준비 미확정'});
@@ -55,4 +55,15 @@ test('definite GAS rejection releases only its own lease; outcome-unknown and ne
   for (const payload of [{error:'pending',code:'BUSY',retryable:true},{error:'unknown',outcomeUnknown:true},new Error('response lost')]) {
     const h=harness(null,true,payload); await h.post(); assert.equal(h.releases(),0); assert.equal(h.authorityCalls(),0);
   }
+});
+
+test('반납 완료 시 검증된 세션의 직원으로만 저장하고, 반출에는 기존 함수를 유지한다',async()=>{
+  const h=harness(null,true,{returnDone:true,completionRevision:1,returnDoneAt:'2026-10-28T00:00:00Z'});
+  assert.equal((await h.get()).status,200);
+  assert.equal(h.calls[0].name,'apply_staff_return_completion');
+  assert.equal(h.calls[0].args.p_actor,'verified-staff');
+  const setup=harness(null);
+  await setup.post();
+  assert.equal(setup.calls[0].name,'apply_trade_completion');
+  assert.equal(setup.calls[0].args.p_actor,undefined);
 });

@@ -22,7 +22,7 @@ import { equipmentActualTakenQty } from "../domain/equipmentActual";
 import { packingBlockers, optimisticPackingCheck, packingPreparationCommand, packingPreparationTrade, transitionPacking, type PackingCommand, type PackingManifest } from "../domain/packing";
 import { authFetch } from "./authFetch";
 import { buildSeed } from "./seed";
-import { isSupabase, supabase } from "../supabase/client";
+import { employeeStorageKey, isSupabase, supabase } from "../supabase/client";
 import { categoryOf } from "../domain/catalog";
 import { isCheckoutBaselineLocked, returnCompletionBlockers, type ReturnCompletionBlocker } from "../domain/status";
 import {
@@ -904,7 +904,7 @@ function normalizeReturnCountOutboxEntry_(raw: unknown): ReturnCountOutboxEntry 
 function readReturnCountOutbox(): ReturnCountOutbox {
   if (typeof window === "undefined") return {};
   try {
-    const parsed = JSON.parse(window.localStorage.getItem(RETURN_COUNT_OUTBOX_KEY) || "{}");
+    const parsed = JSON.parse(window.localStorage.getItem(employeeStorageKey(RETURN_COUNT_OUTBOX_KEY)) || "{}");
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
     const outbox: ReturnCountOutbox = {};
     for (const [tradeId, raw] of Object.entries(parsed as Record<string, unknown>)) {
@@ -920,8 +920,8 @@ function readReturnCountOutbox(): ReturnCountOutbox {
 function writeReturnCountOutbox(outbox: ReturnCountOutbox): void {
   if (typeof window === "undefined") return;
   try {
-    if (Object.keys(outbox).length) window.localStorage.setItem(RETURN_COUNT_OUTBOX_KEY, JSON.stringify(outbox));
-    else window.localStorage.removeItem(RETURN_COUNT_OUTBOX_KEY);
+    if (Object.keys(outbox).length) window.localStorage.setItem(employeeStorageKey(RETURN_COUNT_OUTBOX_KEY), JSON.stringify(outbox));
+    else window.localStorage.removeItem(employeeStorageKey(RETURN_COUNT_OUTBOX_KEY));
   } catch {
     // localStorage가 막힌 환경에서도 기존 온라인 저장 경로는 계속 동작한다.
   }
@@ -1433,7 +1433,7 @@ function completionMutationOutboxEntryKey(kind: CompletionMutationKind, tradeId:
 function readCompletionMutationOutbox(): Record<string, CompletionMutationOutboxEntry> {
   if (typeof window === "undefined") return {};
   try {
-    const parsed = JSON.parse(window.localStorage.getItem(COMPLETION_MUTATION_OUTBOX_KEY) || "{}");
+    const parsed = JSON.parse(window.localStorage.getItem(employeeStorageKey(COMPLETION_MUTATION_OUTBOX_KEY)) || "{}");
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
     const safe: Record<string, CompletionMutationOutboxEntry> = {};
     for (const [key, raw] of Object.entries(parsed as Record<string, unknown>)) {
@@ -1469,9 +1469,9 @@ function writeCompletionMutationOutbox(outbox: Record<string, CompletionMutation
   if (typeof window === "undefined") return;
   try {
     if (Object.keys(outbox).length) {
-      window.localStorage.setItem(COMPLETION_MUTATION_OUTBOX_KEY, JSON.stringify(outbox));
+      window.localStorage.setItem(employeeStorageKey(COMPLETION_MUTATION_OUTBOX_KEY), JSON.stringify(outbox));
     } else {
-      window.localStorage.removeItem(COMPLETION_MUTATION_OUTBOX_KEY);
+      window.localStorage.removeItem(employeeStorageKey(COMPLETION_MUTATION_OUTBOX_KEY));
     }
   } catch { /* private mode/quota: 현재 탭의 메모리 재시도는 계속 동작 */ }
 }
@@ -2376,6 +2376,8 @@ const packingCheckQueue = createPackingCheckQueue({
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "구성품 저장 실패");
     if (!result.packing || !Number.isSafeInteger(result.packing.version) || result.packing.version !== version + 1 || !Array.isArray(result.packing.entries)) throw new Error("구성품 저장 응답을 확인할 수 없습니다");
+    if (command.action === "receive" && typeof window !== "undefined" && typeof CustomEvent !== "undefined")
+      window.dispatchEvent(new CustomEvent("village-return-saved", { detail: tradeId }));
     return result.packing;
   },
   recover: async id => {
@@ -3831,6 +3833,8 @@ async function replayCompletionMutationEntry_(entry: CompletionMutationOutboxEnt
         : null;
       mutateTrade(latest.tradeId, (trade) => ({ ...trade, setupDone: confirmedDone, setupDoneAt: doneAt }), false);
     } else {
+      if (typeof window !== "undefined" && typeof CustomEvent !== "undefined")
+        window.dispatchEvent(new CustomEvent("village-return-saved", { detail: latest.tradeId }));
       const confirmedDone = typeof res?.returnDone === "boolean" ? res.returnDone : latest.target;
       const doneAt = confirmedDone
         ? String(res?.returnDoneAt || res?.doneAt || latest.optimisticDoneAt || "")
