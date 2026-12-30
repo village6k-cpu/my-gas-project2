@@ -13,7 +13,7 @@ type Brief = {
 };
 type Task = {
   id:string; v:number; title:string; detail:string; tip:string; actor:string; kind:string; phase:string;
-  tid?:string; old:boolean; bank:boolean; priority:string; origin:string; due:string; at?:string;
+  tid?:string|null; old:boolean; bank:boolean; priority:string; origin:string; due:string; at?:string;
   note:string; start:string; changed?:string; refs?:string[]; history?:{event:string;note:string;logged:string;actor:string}[];
 };
 type Inbox = Brief & {pageSize:number;view:string; count:number; total:number; cards:{room:string;steps:Task[]}[];
