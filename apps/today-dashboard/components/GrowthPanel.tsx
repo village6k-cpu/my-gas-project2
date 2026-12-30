@@ -19,7 +19,7 @@ import { EquipmentDemand } from "./EquipmentDemand";
 import { rankModels } from "@/lib/domain/growthPlan";
 
 export type BoardPage = "sales" | "demand" | "field";
-type Navigation = { navigate: (page: BoardPage) => void; pending?: number; risks?: number };
+type Navigation = { navigate: (page: BoardPage) => void; fieldLine: string };
 
 const num = (value: number) => value.toLocaleString("ko-KR");
 const won = (v: number | null) => (v === null ? "—" : num(Math.round(v)) + "원");
@@ -84,8 +84,7 @@ export function GrowthComparison({
   length,
   page,
   navigate,
-  pending,
-  risks,
+  fieldLine,
 }: Navigation & { report: GrowthData; mode: Mode; length: Length; page: BoardPage }) {
   const row = report[mode].find((r) => r.length === length)!;
   const { before: a, after: b, days } = row;
@@ -239,10 +238,7 @@ export function GrowthComparison({
               onClick={() => navigate("field")}
               className="flex w-full items-center justify-between gap-3 py-3 text-left"
             >
-              <span>
-                미확정 예약 <b>{pending == null ? "—" : pending + "건"}</b> · 재고 경고{" "}
-                <b>{risks == null ? "—" : risks + "건"}</b>
-              </span>
+              <span className="break-keep">{fieldLine}</span>
               <span className="shrink-0 font-bold text-brand-700">확인 →</span>
             </button>
             <button
@@ -351,8 +347,7 @@ export function GrowthPanel({
   page,
   navigate,
   refresh,
-  pending: unconfirmed,
-  risks,
+  fieldLine,
 }: Navigation & { active: boolean; page: BoardPage; refresh: number }) {
   const lastRefresh = useRef(refresh);
   const [mode, setMode] = useState<Mode>("recent");
@@ -482,8 +477,7 @@ export function GrowthPanel({
           length={length}
           page={page}
           navigate={navigate}
-          pending={unconfirmed}
-          risks={risks}
+          fieldLine={fieldLine}
         />
       )}
     </section>

@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { koreaDay } from "@/lib/domain/growth";
 import { GrowthPanel, type BoardPage } from "./GrowthPanel";
 import { ReferralPanel } from "./ReferralPanel";
 import { authFetch } from "@/lib/data/authFetch";
@@ -70,7 +71,8 @@ function readOpsCache(): Ops | null {
   if (typeof window === "undefined") return null;
   try {
     const raw = window.sessionStorage.getItem(OPS_CACHE_KEY);
-    return raw ? (JSON.parse(raw) as Ops) : null;
+    const data = raw ? (JSON.parse(raw) as Ops) : null;
+    return data?.date === koreaDay() ? data : null;
   } catch {
     return null;
   }
@@ -97,7 +99,6 @@ export function OperationsView({ active = true }: { active?: boolean }) {
     if (loadingRef.current) return;
     loadingRef.current = true;
     setLoading(true);
-    setError("");
     try {
       const res = await authFetch("/api/operations");
       const json = await res.json();
@@ -108,6 +109,7 @@ export function OperationsView({ active = true }: { active?: boolean }) {
         } catch {}
       }
       if (!res.ok || !json.success) throw new Error("운영판 불러오기 실패");
+      setError("");
       setData(json);
       writeOpsCache(json);
     } catch (e) {
@@ -148,6 +150,23 @@ export function OperationsView({ active = true }: { active?: boolean }) {
   const s = data?.summary || {};
   const util = data?.health?.utilization;
   const pace = data?.health?.checkoutPace;
+  const alerts = data?.inventoryAlerts;
+  const conflicts = alerts?.filter((a) => a.severity === "conflict").length;
+  const fieldLine = error
+    ? "예약·재고 갱신 실패 · 다시 확인"
+    : !data
+      ? "미확정 예약과 재고를 조회하고 있습니다."
+      : data.date !== koreaDay()
+        ? "날짜가 바뀌어 새 조회가 필요합니다."
+        : [
+            s.unconfirmed == null ? "미확정 예약 확인 필요" : "미확정 예약 " + s.unconfirmed + "건",
+            !alerts || conflicts == null || !data.inventoryCoverage?.complete
+              ? "재고 점검 필요"
+              : "재고 부족 " + conflicts + "건 · 기타 경고 " + (alerts.length - conflicts) + "건",
+            fmtClock(data.generatedAt),
+          ]
+            .filter(Boolean)
+            .join(" · ");
 
   return (
     <div ref={top} className="flex min-h-screen flex-col bg-paper text-ink">
@@ -156,7 +175,7 @@ export function OperationsView({ active = true }: { active?: boolean }) {
           <span className="hidden text-sm font-extrabold lg:inline">운영판</span>
           <button
             aria-label="운영판 새로고침"
-            disabled={loading}
+            disabled={loading && page === "field"}
             onClick={() => {
               void load();
               setRefresh((n) => n + 1);
@@ -196,8 +215,7 @@ export function OperationsView({ active = true }: { active?: boolean }) {
             page={page}
             navigate={navigate}
             refresh={refresh}
-            pending={error ? undefined : s.unconfirmed}
-            risks={error ? undefined : data?.inventoryAlerts?.length}
+            fieldLine={fieldLine}
           />
         </div>
         <div hidden={page === "demand"}>
@@ -206,8 +224,8 @@ export function OperationsView({ active = true }: { active?: boolean }) {
         {error && (
           <div role="alert" className="rounded-lg bg-attention-bg p-3 text-[13px] text-attention-fg">
             예약·재고를 갱신하지 못했습니다. {data && "직전 조회 결과입니다."}
-            <button className="ml-2 underline" onClick={load}>
-              다시 조회
+            <button className="ml-2 underline" disabled={loading} onClick={load}>
+              {loading ? "다시 확인 중…" : "다시 조회"}
             </button>
           </div>
         )}
