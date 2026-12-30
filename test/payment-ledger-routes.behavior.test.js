@@ -42,25 +42,35 @@ function request(name, body, token = 'terminal-token') {
 const row = (id, status = '입금완료') => ({ trade_id: id, customer_name: '수납 테스트', customer_phone: '010-1234-5678', amount: 10000, checkout_at: '2026-10-20', deposit_status: status, contract_status: '예약' });
 const payment = { tradeId: '261020-001', paidAmount: 26400, paymentKey: 'approval-key', approvalNumber: '12345678', timestamp: '2026-10-20T09:10:11+09:00', method: '카드결제' };
 
-test('lookup returns current remaining balance after onsite additions even if mirror says fully paid', async () => {
+const lookup = (route, query) => route.GET(new next.NextRequest('https://dashboard.test/api/lookup?' + query, { headers: { 'x-lookup-token': 'terminal-token' } }));
+const unpaid = id => ({trade_id:id, balance:10000, billed_amount:10000, paid_amount:0, status:'미입금'});
+test('both lookup paths exclude completed or partial mirror records even with a positive ledger balance', async () => {
   for (const query of ['phone=01012345678', 'reservation=261020-001']) {
-    const { route, calls } = loadRoute('', { rows: [row('261020-001'), row('PAID')], balances: [{ trade_id: '261020-001', balance: 26400, billed_amount: 126400, paid_amount: 100000, status: '부분입금' }] });
-    const response = await route.GET(new next.NextRequest('https://dashboard.test/api/lookup?' + query, { headers: { 'x-lookup-token': 'terminal-token' } }));
-    assert.equal(response.status, 200);
-    assert.deepEqual((await response.json()).matches.map(({ tradeId, amount, paidAmount, billedAmount }) => ({ tradeId, amount, paidAmount, billedAmount })), [{ tradeId: '261020-001', amount: 26400, paidAmount: 100000, billedAmount: 126400 }]);
-    assert.deepEqual(calls.balances, [['261020-001', 'PAID']]);
-    assert.equal(calls.gas.length, 0);
-    assert.equal(calls.queries.some(call => call.method === 'or' && String(call.args).includes('deposit_status')), false, 'stale paid status must not hide an outstanding balance before canonical lookup');
-    assert.match(response.headers.get('cache-control'), /no-store/);
+    for (const status of ['입금완료', '결제 완료', '결제완료', '일부입금', '부분입금', '확인필요']) {
+      const { route, calls } = loadRoute('', { rows: [row('261020-001', status)], balances: [unpaid('261020-001')] });
+      const response = await lookup(route, query);
+      assert.equal(response.status, 200);
+      assert.deepEqual((await response.json()).matches, []);
+      assert.equal(calls.balances.length, 0);
+      assert.match(response.headers.get('cache-control'), /no-store/);
+    }
   }
 });
+test('return the latest checkout first regardless of balance query order, breaking ties by descending ID', async () => {
+  const rows = ['NEW-B','NEW-A','OLD'].map(id => ({...row(id,null),checkout_at:id==='OLD'?'2026-10-10T23:00:00+09:00':'2026-11-01T10:00:00+09:00'}));
+  const { route, calls } = loadRoute('', { rows, balances: ['OLD','NEW-A','NEW-B'].map(unpaid) });
+  const response = await lookup(route,'phone=01012345678');
+  assert.deepEqual(calls.queries.filter(q => q.table === 'trades' && q.method === 'order').map(q=>structuredClone(q.args)),
+    [['checkout_at',{ascending:false,nullsFirst:false}],['trade_id',{ascending:false}]]);
+  assert.deepEqual((await response.json()).matches.map(t=>t.tradeId),['NEW-B','NEW-A','OLD']);
+});
 test('lookup hides zero-balance or uncertain accounts omitted by authoritative ledger', async () => {
-  const { route } = loadRoute('', { rows: [row('PAID'), row('REVIEW', '부분입금')], balances: [] });
+  const { route } = loadRoute('', { rows: [row('PAID',null), row('REVIEW', '미입금')], balances: [] });
   const response = await route.GET(new next.NextRequest('https://dashboard.test/api/lookup?phone=01012345678', { headers: { 'x-lookup-token': 'terminal-token' } }));
   assert.deepEqual((await response.json()).matches, []);
 });
 test('lookup blocks stale amounts if canonical balance lookup fails', async () => {
-  const { route } = loadRoute('', { rows: [row('OPEN')], balances: new Error('balance unavailable') });
+  const { route } = loadRoute('', { rows: [row('OPEN',null)], balances: new Error('balance unavailable') });
   assert.equal((await route.GET(new next.NextRequest('https://dashboard.test/api/lookup?reservation=OPEN', { headers: { 'x-lookup-token': 'terminal-token' } }))).status, 502);
 });
 test('enabled confirmation forwards immutable approval identity and amount to receipt ledger', async () => {
