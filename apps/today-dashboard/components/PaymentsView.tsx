@@ -11,7 +11,7 @@ type Receipt = {
   unallocatedAmount: number; occurredAt: string; payerName: string; status: string;
   revision: number; reviewReason?: string; allocations: Allocation[]; candidates: string[];
 };
-type Trade = { tradeId: string; customerName: string; billedAmount: number | null; paidAmount: number; balance: number | null; credit: number | null; status: string; revision: number; openingPaid: number; reviewRequired: boolean };
+type Trade = { tradeId: string; supplyAdjustment?: number; customerName: string; billedAmount: number | null; paidAmount: number; balance: number | null; credit: number | null; status: string; revision: number; openingPaid: number; reviewRequired: boolean };
 type Workspace = { receipts: Receipt[]; trades: Trade[]; counts: { unmatched: number; partial: number; credit: number }; syncWarnings: string[] };
 type Filter = "unmatched" | "partial" | "all";
 const money = (amount: number | null | undefined) => amount == null ? "금액 확인 필요" : `${amount.toLocaleString("ko-KR")}원`;
@@ -220,9 +220,9 @@ export function PaymentsView({ active = true }: { active?: boolean }) {
                 {rows.map((row, index) => {
                   const trade = tradeMap.get(row.tradeId);
                   const previous = selected.allocations.find((a) => a.tradeId === row.tradeId)?.amount || 0;
-                  const after = trade && trade.billedAmount !== null ? trade.billedAmount - trade.paidAmount + previous - (Number(row.amount) || 0) : null;
+                  const after = trade && trade.billedAmount !== null ? trade.billedAmount - trade.paidAmount + previous - (Number(row.amount) || 0) - (previous === Number(row.amount) ? trade.supplyAdjustment || 0 : 0) : null;
                   return <div key={row.tradeId} className="rounded-lg border border-line p-3"><div className="flex justify-between gap-2"><div><p className="text-sm font-bold">{trade?.customerName || row.tradeId}</p><p className="mt-0.5 text-[11px] text-ink-faint">{row.tradeId}</p></div><button type="button" className="self-start text-xs text-ink-mute underline" onClick={() => setRows((current) => current.filter((_, i) => i !== index))}>연결 해제</button></div>
-                    {trade ? <p className="my-2 text-[11px] leading-5 text-ink-mute">청구 {money(trade.billedAmount)} · 수납 {money(trade.paidAmount)}<br />현재 잔액 {money(trade.balance)}{(trade.credit ?? 0) > 0 ? ` · 초과 수납 ${money(trade.credit)}` : ""}</p> : <p className="my-2 text-xs text-attention-fg">예약 잔액을 확인하려면 검색을 비우고 새로고침하세요.</p>}
+                    {trade ? <p className="my-2 text-[11px] leading-5 text-ink-mute">청구 {money(trade.billedAmount)} · 수납 {money(trade.paidAmount)}<br />현재 잔액 {money(trade.balance)}{trade.supplyAdjustment ? " · 공급가액 마감" : ""}{(trade.credit ?? 0) > 0 ? ` · 초과 수납 ${money(trade.credit)}` : ""}</p> : <p className="my-2 text-xs text-attention-fg">예약 잔액을 확인하려면 검색을 비우고 새로고침하세요.</p>}
                     <label className="block text-xs font-bold">배분 금액 (원)<input className={`${field} mt-1 text-right tabular-nums`} inputMode="numeric" pattern="[0-9]*" value={row.amount} onChange={(event) => setRows((current) => current.map((value, i) => i === index ? { ...value, amount: event.target.value } : value))} /></label>
                     {after !== null && <p className={`mt-2 text-right text-xs font-bold ${after < 0 ? "text-attention-fg" : "text-ink-mute"}`}>{after < 0 ? `배분 후 초과 수납 ${money(-after)}` : `배분 후 잔액 ${money(after)}`}</p>}
                   </div>;
@@ -243,7 +243,7 @@ export function PaymentsView({ active = true }: { active?: boolean }) {
           </section>
         </div>
         {!!data?.trades.length && <section className="rounded-xl border border-line/70 bg-white p-4">
-          <h2 className="font-black">예약별 잔액</h2><p className="mt-1 text-xs text-ink-mute">현장 추가·제외가 반영된 청구 금액에서 실제 수납액을 뺀 금액입니다.</p>
+          <h2 className="font-black">예약별 잔액</h2><p className="mt-1 text-xs text-ink-mute">공급가액으로 마감한 거래는 실제 입금액만 수납으로 표시합니다.</p>
           {opening && <div className="my-4 rounded-xl border border-brand-200 bg-brand-50 p-4">
             <div className="flex items-start justify-between gap-2"><h3 className="text-sm font-black">{opening.customerName || opening.tradeId} · 기존 수납 기준 확인/조정</h3><button disabled={saving} className="shrink-0 text-xs underline" onClick={() => setOpening(null)}>닫기</button></div>
             <p className="mt-1 text-xs text-ink-mute">{opening.tradeId} · 현재 기준 {money(opening.openingPaid)}</p>
@@ -257,7 +257,7 @@ export function PaymentsView({ active = true }: { active?: boolean }) {
             <button disabled={saving || openingSaved || !!validateOpeningBalance(openingAmount, openingNote, opening.revision).error} className="mt-3 w-full rounded-lg bg-brand-600 py-2.5 text-sm font-bold text-white disabled:opacity-40" onClick={() => void saveOpening()}>{saving ? "저장 중…" : "근거와 함께 기준 저장"}</button>
           </div>}
           <div className="mt-3 max-h-80 overflow-auto"><table className="w-full min-w-[520px] text-xs"><thead className="sticky top-0 bg-white text-ink-mute"><tr><th className="py-2 text-left">예약</th><th className="text-right">청구</th><th className="text-right">수납</th><th className="text-right">잔액 / 초과</th></tr></thead><tbody>
-            {visibleTrades.map((trade) => <tr key={trade.tradeId} className="border-t border-line/60"><td className="py-3 font-bold">{trade.customerName}<span className="mt-0.5 block text-[10px] font-normal text-ink-faint">{trade.tradeId}</span>{trade.reviewRequired && <span className="mt-1 block text-[10px] text-attention-fg">기존 수납 확인 필요</span>}<button disabled={saving || !!opening} onClick={() => editOpening(trade)} className="mt-1 block text-[10px] font-normal text-brand-600 underline disabled:opacity-40">기존 수납 기준 확인/조정</button></td><td className="text-right tabular-nums">{money(trade.billedAmount)}</td><td className="text-right tabular-nums">{money(trade.paidAmount)}</td><td className={`text-right font-bold tabular-nums ${(trade.credit ?? 0) > 0 ? "text-attention-fg" : "text-brand-700"}`}>{(trade.credit ?? 0) > 0 ? `초과 ${money(trade.credit)}` : money(trade.balance)}</td></tr>)}
+            {visibleTrades.map((trade) => <tr key={trade.tradeId} className="border-t border-line/60"><td className="py-3 font-bold">{trade.customerName}<span className="mt-0.5 block text-[10px] font-normal text-ink-faint">{trade.tradeId}</span>{trade.supplyAdjustment ? <span className="mt-1 block text-[11px] text-brand-700">공급가액 마감 · 차액 {money(trade.supplyAdjustment)}</span> : null}{trade.reviewRequired && <span className="mt-1 block text-[10px] text-attention-fg">기존 수납 확인 필요</span>}<button disabled={saving || !!opening} onClick={() => editOpening(trade)} className="mt-1 block text-[10px] font-normal text-brand-600 underline disabled:opacity-40">기존 수납 기준 확인/조정</button></td><td className="text-right tabular-nums">{money(trade.billedAmount)}</td><td className="text-right tabular-nums">{money(trade.paidAmount)}</td><td className={`text-right font-bold tabular-nums ${(trade.credit ?? 0) > 0 ? "text-attention-fg" : "text-brand-700"}`}>{(trade.credit ?? 0) > 0 ? `초과 ${money(trade.credit)}` : money(trade.balance)}</td></tr>)}
           </tbody></table></div>
         </section>}
       </div>

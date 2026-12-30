@@ -68,3 +68,17 @@ test('문자는 현장 참고용이며 다른 거래에 연결되거나 중복�
   assert.match(show([row,row]),/여러 건/);
   assert.match(show([]),/미입금을 판단하지 마세요/);
 });
+
+test('공급가액 마감은 실입금액과 잔액을 구분하고 미확정이면 재청구를 막는다',()=>{
+  const {SmsEvidence}=setup();
+  const data={name:'테스트고객',trade:'261230-001',balance:0,checked:'2026-12-30T04:20:00Z',review:false,rows:[],paidAmount:332000};
+  const show=changes=>renderToStaticMarkup(React.createElement(SmsEvidence,{data:{...data,...changes}}));
+  const paid=show({supplyAdjustment:33200});
+  for(const label of ['공급가액 정산 완료','원청구액 365,200원','실입금 332,000원','남은 금액 0원'])assert(paid.includes(label));
+  assert(!paid.includes('일치하는 입금 문자가 없습니다'));
+  const pending=show({supplyPending:true,balance:33200});
+  assert.match(pending,/차액을 청구하지 마세요/);
+  assert.doesNotMatch(pending,/정산 완료/);
+  const early=show({balance:365200,paidAmount:0,rows:[{at:data.checked,received:data.checked,sender:data.name,amount:332000,named:true,stage:'sms',overlap:false}]});
+  assert.match(early,/공급가액과 일치/);assert.doesNotMatch(early,/정산 완료/);
+});

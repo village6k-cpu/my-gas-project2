@@ -19,6 +19,9 @@ type Snapshot = {
   checked: string;
   review: boolean;
   mirror: boolean;
+  paidAmount?: number;
+  supplyAdjustment?: number;
+  supplyPending?: boolean;
   rows: Alert[];
 };
 type State = { snapshot?: Snapshot; error?: string };
@@ -95,6 +98,18 @@ export function BankSms({trade, sender}: {trade: string; sender: string}) {
 
 export function SmsEvidence({data}: {data: Snapshot}) {
   const row = data.rows[0];
+  if (data.supplyAdjustment && data.balance === 0 && data.paidAmount) {
+    return <section role="status" className="rounded-xl bg-paper p-3">
+      <b>{data.name} · 공급가액 정산 완료</b>
+      <p>실입금 {won(data.paidAmount)} · 남은 금액 0원</p>
+      <p className="text-xs text-ink-mute">원청구액 {won(data.paidAmount + data.supplyAdjustment)} · 차액 {won(data.supplyAdjustment)}은 청구하지 마세요.</p>
+    </section>;
+  }
+  if (data.supplyPending && data.paidAmount) {
+    return <p role="status" className="rounded-xl bg-attention-bg p-3 text-attention-fg">
+      {data.name} · 공급가액 {won(data.paidAmount)} 입금 확인. 계산서 요청·후불·분할 여부를 확인하기 전에는 차액을 청구하지 마세요.
+    </p>;
+  }
   const duplicate = data.rows.length > 1 || row?.overlap;
   const exact = row && row.named && row.amount === data.balance && !duplicate && !data.review;
   const warning = !row ? "" :
@@ -102,6 +117,7 @@ export function SmsEvidence({data}: {data: Snapshot}) {
     duplicate ? "같은 조건의 거래나 입금이 여러 건입니다. 이체 내역을 대조하세요." :
     row.stage === "linked" ? "이 거래에 이미 연결된 입금입니다." :
     data.review || data.balance === null ? "장부 금액을 다시 확인하세요." :
+    row.amount * 11 === data.balance * 10 ? "공급가액과 일치합니다. 원장 대조 전에는 차액을 청구하지 마세요." :
     row.amount !== data.balance ? "남은 금액과 다릅니다. 이체 내역을 대조하세요." :
     !row.named ? "예약과 다른 입금자입니다. 이체 내역을 대조하세요." :
     row.stage === "ledger" ? "은행 원장에도 표시됐습니다. 수납 연결을 확인하세요." :
