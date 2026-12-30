@@ -73,28 +73,34 @@ export async function processNotice(job, {db, provider, domain, mapper, code, pa
   const t=mapper.tradeFromRow(row,mapper.dedupeOnsiteItems(seen.items.map(mapper.itemFromRow)));
   const reason=domain.returnNoticeBlock(t,seen.incident);
   if (reason) return update('held',reason);
-  // Only look up the business account for a plausible payment request. If collection
-  // fails or Popbill returns cached results, the equipment receipt is still independent.
+  // Only wait on the bank if the current ledger is eligible. Closing the wait
+  // relaxes freshness only. The final claim still checks deposits and card evidence.
   const completed=Date.parse(row.return_done_at);
-  const deadline=Math.min(completed,Date.parse(job.queued_at))+30*minute;
+  const deadline=completed+30*minute;
+  const timeout=now>=deadline;
   let bank=null, needsBank=false;
-  if (paymentCode && Number.isFinite(deadline) && now<=deadline) {
+  if (paymentCode && Number.isFinite(deadline)) {
     try {
       const candidate=await db('rpc/return_notice_payment_candidate',{p_id:trade});
       if (Number.isSafeInteger(candidate) && candidate>0) {
         needsBank=true;
         const result=await provider({op:'bank'});
         const checked=Date.parse(result?.checked);
-        if (Number.isFinite(checked) && checked>=completed
-            && checked>=now-90000 && checked<=now+30000 && /^[0-9a-f]{64}$/.test(result.digest)
-            && Number.isSafeInteger(result.count) && result.count>0) bank=result;
+        const fresh=Number.isFinite(checked) && checked>=completed &&
+          checked>=now-90000 && checked<=now+30000;
+        if (/^[0-9a-f]{64}$/.test(result?.digest) && Number.isSafeInteger(result.count) && result.count>0) {
+          if(fresh) bank=result;
+          else if(timeout) bank={...result,timeout:true};
+        }
       }
-    } catch { /* Collection errors suppress payment instructions only. */ }
+    } catch {
+      // Missing ledger data never authorizes a payment request. The explicit
+      // timeout flag is accepted by SQL only after 30 minutes from return.
+      if(needsBank && timeout) bank={timeout:true,unavailable:true};
+    }
   }
-  // No claim and no message during the wait. Re-read the trade and ledger on
-  // every tick. A payment candidate or a reversal ends the wait immediately.
-  if (needsBank && !bank && now+minute<=deadline) {
-    return update('queued','입금 내역 재확인 중',{next_at:stamp(now+minute)});
+  if (needsBank && !bank && !timeout) {
+    return update('queued','입금 내역 재확인 중',{next_at:stamp(Math.min(now+minute,deadline))});
   }
   const choice=await db('rpc/claim_return_notice_variant',{
     p_id:trade,p_revision:revision,p_code:code,p_seen:seen,p_payment_code:bank ? paymentCode : null,p_bank:bank

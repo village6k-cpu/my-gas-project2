@@ -145,8 +145,9 @@ create table village.payment_receipts(id uuid default gen_random_uuid(),source t
 alter table village.payment_receipt_balances add column amount bigint;
 \ir ../../supabase/migrations/20261230041059_return_notice_payment_sources.sql
 \ir ../../supabase/migrations/20261230041244_return_payment_candidate_matching.sql
+\ir ../../supabase/migrations/20261230042429_return_payment_after_wait.sql
 insert into village.trades(trade_id,customer_name,customer_phone,contract_status,checkout_at,return_at)
- select '261230-0'||n,'예시 '||n,'010999900'||n,'반출',now()-interval '1 day',now() from generate_series(10,16)n;
+ select '261230-0'||n,'예시 '||n,'010999900'||n,'반출',now()-interval '1 day',now() from generate_series(10,20)n;
 insert into village.payment_accounts
  select trade_id,10000,10000,0,0,'미입금','미입금','반출',customer_name,customer_name,2,2,false,false,null,now()
  from village.trades where trade_id>='261230-010';
@@ -157,7 +158,7 @@ begin
   assert not has_function_privilege('authenticated','village.claim_return_notice_variant(text,bigint,text,jsonb,text,jsonb)','EXECUTE');
   assert not has_function_privilege('service_role','village.return_notice_sources_ok(jsonb,timestamptz)','EXECUTE');
   assert to_regprocedure('village.claim_return_notice_variant(text,bigint,text,jsonb,text)') is null;
-  for i in 10..16 loop
+  for i in 10..20 loop
     perform village.apply_staff_return_completion('261230-0'||i,'return',true,clock_timestamp(),'반납완료',1,auth.uid());
   end loop;
   update village.return_notices set next_at=now()-interval '1 minute';
@@ -177,6 +178,14 @@ begin
   update finance.toss_webhook_inbox set writeback=jsonb_build_object('success',true,'receiptId',id1,'status','unmatched');
   assert village.return_notice_sources_ok(proof,now());
   assert not village.return_notice_sources_ok(null,now());
+  assert not village.return_notice_sources_ok('{"timeout":true,"unavailable":true}',now()-interval '29 minutes 59 seconds');
+  assert village.return_notice_sources_ok('{"timeout":true,"unavailable":true}',now()-interval '30 minutes');
+  assert village.return_notice_sources_ok(proof||'{"timeout":true,"checked":null}',now()-interval '30 minutes');
+  assert not village.return_notice_sources_ok(proof||'{"timeout":true,"checked":null,"count":3}',now()-interval '30 minutes');
+  assert not village.return_notice_sources_ok('{"timeout":true}',now()-interval '30 minutes');
+  insert into finance.sms_inbox values('입금','parsed',now()-interval '10 minutes');
+  assert not village.return_notice_sources_ok('{"timeout":true,"unavailable":true}',now()-interval '30 minutes');
+  delete from finance.sms_inbox;
   assert not village.return_notice_sources_ok(proof,checked+interval '1 second');
   assert not village.return_notice_sources_ok(proof||'{"count":2}',now());
   assert not village.return_notice_sources_ok(proof||'{"digest":"wrong"}',now());
@@ -185,6 +194,7 @@ begin
   assert not village.return_notice_sources_ok(proof,now());
   delete from finance.sms_inbox;
   update finance.toss_webhook_inbox set created_at=now()-interval '25 hours';
+  assert not village.return_notice_sources_ok('{"timeout":true,"unavailable":true}',now()-interval '30 minutes');
   assert not village.return_notice_sources_ok(proof,now());
   update finance.toss_webhook_inbox set created_at=now();
   insert into village.payment_receipts(source,source_id,amount,occurred_at) values('front','orphan',6000,now());
@@ -237,5 +247,25 @@ begin
   update village.payment_accounts set status='부분입금',deposit_status='부분입금',balance=3500,paid_amount=6500 where trade_id=tid;
   decision:=village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),pay,proof);
   assert decision->>'code'=pay and decision->>'balance'='3500';
+  -- Exercise the actual one-shot claim after the waiting period.
+  update village.return_notice_gate set enabled_from=now()-interval '1 hour';
+  update village.trades set return_done_at=now()-interval '30 minutes' where trade_id>='261230-017';
+  tid:='261230-017';
+  decision:=village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),pay,'{"timeout":true,"unavailable":true}');
+  assert decision->>'code'=pay and decision->>'balance'='10000';
+  assert village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),pay,proof) is null;
+  tid:='261230-018';
+  update village.trades set note_checkout='후불' where trade_id=tid;
+  decision:=village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),pay,'{"timeout":true,"unavailable":true}');
+  assert decision->>'code'=ch and decision->>'balance' is null;
+  tid:='261230-019';
+  update village.trades set return_done_at=now()-interval '29 minutes' where trade_id=tid;
+  decision:=village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),pay,'{"timeout":true,"unavailable":true}');
+  assert decision->>'code'=ch and decision->>'balance' is null;
+  tid:='261230-020';
+  insert into village.payment_receipt_balances(status,source,occurred_at,amount,remaining_amount)
+    values('active','bank',now(),10000,10000);
+  decision:=village.claim_return_notice_variant(tid,1,ch,village.return_notice_snapshot(tid),pay,'{"timeout":true,"unavailable":true}');
+  assert decision->>'code'=ch and decision->>'balance' is null;
 end $$;
 rollback;
