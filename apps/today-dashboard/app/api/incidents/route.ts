@@ -7,7 +7,9 @@ const json = (data: unknown, status=200) => NextResponse.json(data,{status,heade
 const states = ["확인 필요","처리 중","해결","제외"];
 
 export async function GET(req: NextRequest) {
-  if (!await requireInventoryOwner(req)) return json({error:"운영자 로그인이 필요합니다."},403);
+  const owner = await requireInventoryOwner(req);
+  if (req.nextUrl.searchParams.get("access")==="only") return json({canReview:!!owner});
+  if (!owner) return json({error:"운영자 로그인이 필요합니다."},403);
   try {
     const db=getInventoryAuditServiceClient();
     async function list(table: "incident_evidence"|"incident_reviews") {

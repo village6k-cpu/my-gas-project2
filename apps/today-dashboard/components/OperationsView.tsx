@@ -137,7 +137,7 @@ export function OperationsView({ active = true }: { active?: boolean }) {
       <main className="flex-1 space-y-3.5 p-3 pb-24">
         {/* 도구 & 성장 — 반출/반납 같은 메인 업무가 아닌 분석·성장·교육 도구 모음 */}
         <GrowthPanel active={active} />
-        <ToolsHub />
+        <ToolsHub active={active} />
         <ReferralPanel />
 
         {error && <div className="rounded-xl bg-attention-bg px-3.5 py-2.5 text-[13px] font-medium text-attention-fg ring-1 ring-attention-ring">{error}</div>}
@@ -216,12 +216,22 @@ const TOOLS: { href: string; emoji: string; title: string; desc: string; primary
   { href: "/dojang", emoji: "🎓", title: "훈련소", desc: "신입 교육 모듈" },
 ];
 
-function ToolsHub() {
+function ToolsHub({active}: {active:boolean}) {
+  const [canReview, setCanReview] = useState(false);
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    authFetch("/api/incidents?access=only", {cache:"no-store",signal:controller.signal})
+      .then(async r => r.ok && (await r.json()).canReview === true)
+      .then(ok => { if (!controller.signal.aborted) setCanReview(ok); })
+      .catch(() => { if (!controller.signal.aborted) setCanReview(false); });
+    return () => controller.abort();
+  }, [active]);
   return (
     <section>
       <div className="mb-2 flex items-baseline justify-between px-1">
         <h2 className="text-[14px] font-bold text-ink-soft">도구 & 성장</h2>
-        <span className="text-[11.5px] text-ink-faint">분석·성장·교육</span>
+        {canReview && <a className="tap py-2 text-[13px] font-bold text-brand-700" href="/follow-ups?section=repeats">반복 문제 품목 →</a>}
       </div>
       <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
         {TOOLS.map((t) => (

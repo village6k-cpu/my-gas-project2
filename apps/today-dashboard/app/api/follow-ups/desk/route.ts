@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { isInventoryOwner } from "@/lib/server/inventoryAuditAuth";
 import { getAuthedUser } from "@/lib/server/authCache";
 import { getInventoryAuditServiceClient } from "@/lib/server/inventoryAuditDb";
 
@@ -35,7 +36,7 @@ export async function GET(req:NextRequest) {
     const size = 18;
     const pages = view === "home" && page === 0 && data.view === "staff" ? groupSize : batch;
     const end = Math.min(start + pages, Math.ceil(data.total / size));
-    if (end <= start + 1) return reply({ ...data, pageSize: size * pages });
+    if (end <= start + 1) return reply({ ...data, canReview: isInventoryOwner(user), pageSize: size * pages });
     const rest = await Promise.all(Array.from({ length: end - start - 1 }, (_, i) => read(start + i + 1)));
     for (const part of rest) {
       if (part.error) return reject(part.error.code, part.error.message);
@@ -45,7 +46,7 @@ export async function GET(req:NextRequest) {
     }
     const rooms = new Set(data.cards.map((card: { room: string }) => card.room));
     if (rooms.size !== Math.min(size * pages, data.total - start * size)) return reject("40001", "");
-    return reply({ ...data, pageSize: size * pages });
+    return reply({ ...data, canReview: isInventoryOwner(user), pageSize: size * pages });
   } catch {return reject("","");}
 }
 export async function POST(req:NextRequest) {

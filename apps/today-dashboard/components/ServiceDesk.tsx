@@ -4,10 +4,11 @@ import { authFetch } from "@/lib/data/authFetch";
 import { ChevronRight, Plus, Search, Refresh } from "./icons";
 import { ViewHeader } from "./ViewHeader";
 import { BankCheck } from "./BankCheck";
+import { IncidentDialog, headline, isPending, isRecent, matchesCase, useIncidents, type DeskIncident } from "./IncidentView";
 import { FieldQuality } from "./FieldQuality";
 
 type Brief = {
-  now:string; display:string; who:string; manager:boolean; names:Record<string,string>;
+  now:string; display:string; who:string; manager:boolean; canReview?:boolean; names:Record<string,string>;
   shift?:{staff:string; begins:string; ends:string}; issues:number; invoice:number;
   counts:Record<string,number>; week:Record<string,number>;
 };
@@ -61,9 +62,9 @@ function useInbox<T extends Brief>(params:string,active:boolean) {
 }
 export function DeskBanner(){
   const {data:d,error}=useInbox<Brief>("view=brief",true);
-  const title = d?.manager ? "대표 확인" : "후속업무";
-  const count = d && (d.manager ? d.counts.decision : d.counts.ready + d.issues);
-  return <a href="/follow-ups" className="mx-4 mt-2 flex min-h-10 items-center justify-between border-b border-line text-[14px] font-bold text-ink">
+  const title = d?.manager && d.counts.decision ? "대표 확인" : "후속업무";
+  const count = d && (d.manager && d.counts.decision ? d.counts.decision : d.counts.ready + d.issues);
+  return <a href={d?.manager && d.counts.decision ? "/follow-ups?section=decision" : "/follow-ups"} className="mx-4 mt-2 flex min-h-10 items-center justify-between border-b border-line text-[14px] font-bold text-ink">
     <span>{title} {error ? "다시 확인" : count != null && <span className="ml-1 text-brand-700">{count}건</span>}</span>
     <ChevronRight className="h-4 w-4 text-ink-mute" />
   </a>;
@@ -210,7 +211,7 @@ function Conversation({ card, d, open, selected, toggle }: {
   const { room, steps } = card;
   const [chosen, choose] = useState("");
   const task = (selected && steps.find(t => t.id === chosen)) || steps[0];
-  return <article className="min-w-0 px-4">
+  return <>
     <button className="tap flex min-h-16 w-full items-center gap-3 py-3 text-left" aria-expanded={selected}
       onClick={() => { choose(""); toggle(); }}>
       <span className="min-w-0 flex-1">
@@ -237,44 +238,135 @@ function Conversation({ card, d, open, selected, toggle }: {
         {!steps.some(t => t.kind === "tax_invoice") && <button onClick={() => open("invoice",undefined,room)}>＋ 계산서 등록</button>}
       </div>}
     </>}
-  </article>;
+  </>;
 }
 
-export function DeskList({ d, search, open }: { d: Inbox; search: string; open: Open }) {
+type Repair = Inbox["repairs"][number];
+type Attention = { key:string; trade:string|null; incident?:DeskIncident; repairs:Repair[] };
+type DeskRow = { key:string; card?:Card; alerts:Attention[] };
+
+// 거래번호가 없는 Slack 기록은 스레드별로 유지한다. 대화방을 합치거나 다른 고객에게 연결하지 않는다.
+export function deskRows(d:Inbox, search:string, incidents:DeskIncident[], page=0) {
+  const focus = d.view==="staff" && !search;
+  const {main, checks} = groupCards(d.cards,focus);
+  const attention = new Map<string,Attention>();
+  const byTrade = new Map<string,DeskRow>();
+  const rows = (cards:Card[]) => cards.map(card => {
+    const row:DeskRow = {key:card.room, card, alerts:[]};
+    for (const t of card.steps) if (t.tid && !byTrade.has(t.tid)) byTrade.set(t.tid,row);
+    return row;
+  });
+  const primary=rows(main), internalRows=rows(checks);
+  const standalone:DeskRow[]=[];
+  if (d.view==="staff") {
+    const now=Date.parse(d.now);
+    for (const r of d.repairs) {
+      const id=r.trade_id;
+      if (search && !byTrade.has(id) && ![id,r.note,r.stage].join(" ").toLowerCase().includes(search.toLowerCase())) continue;
+      const group:Attention=attention.get(id) || {key:id,trade:id,repairs:[]};
+      group.repairs.push(r);
+      attention.set(id,group);
+    }
+    for (const c of d.canReview ? incidents : []) {
+      if (!isPending(c)) continue;
+      const id=c.trade_id || c.case_key;
+      const linked=byTrade.has(id) || attention.has(id);
+      if (search ? !linked && !matchesCase(c,search) :
+          !linked && !isRecent(c,now) && c.status!=="처리 중" && !c.next_at) continue;
+      const group:Attention=attention.get(id) || {key:id,trade:c.trade_id,repairs:[]};
+      group.incident=c;
+      attention.set(id,group);
+    }
+    for (const group of attention.values()) {
+      const match=group.trade && byTrade.get(group.trade);
+      if (match) match.alerts.push(group);
+      else if (!page) standalone.push({key:"alert:"+group.key,alerts:[group]});
+    }
+  }
+  // 과거 기록에 같은 품목명이 있어도 실제 반출 장비가 같다는 뜻은 아니다.
+  const historical=(r:DeskRow)=>{
+    const a=r.alerts[0], c=a?.incident;
+    return focus && !r.card && !a.repairs.length && c?.status==="검토 전" &&
+      !isRecent(c,Date.parse(d.now)) && !!c.next_at;
+  };
+  const next=(row:DeskRow)=>Math.min(...row.alerts.map(a=>a.incident?.next_at ? Date.parse(a.incident.next_at) : Infinity));
+  const all=[...primary,...internalRows.filter(r=>r.alerts.length),...standalone];
+  const unlinked=(r:DeskRow)=>focus && !r.card && !r.alerts[0].trade && !r.alerts[0].incident?.next_at;
+  const priority=(r:DeskRow)=>Number.isFinite(next(r)) ? 0 :
+    r.alerts.some(a=>a.repairs.length || a.incident?.status==="새 근거 확인") ? 1 : 2;
+  return {
+    older:standalone.filter(historical).sort((a,b)=>next(a)-next(b)),
+    visible:all.filter(r=>!unlinked(r) && !historical(r)).sort((a,b)=>priority(a)-priority(b) || next(a)-next(b)),
+    unlinked:all.filter(unlinked),
+    checks:internalRows.filter(r=>!r.alerts.length),
+  };
+}
+
+function AttentionRow({group, review}:{group:Attention;review:(c:DeskIncident)=>void}) {
+  const {trade,incident:c,repairs}=group;
+  return <div className="border-t border-line/60 py-2 text-sm first:border-0">
+    {c && <button type="button" className="tap flex w-full items-center gap-2 py-1.5 text-left" aria-haspopup="dialog" onClick={()=>review(c)}>
+      <span className="min-w-0 flex-1">
+        {c.next_at && <span className="mb-1 block break-words font-bold text-attention-fg">같은 품목 다음 반출 {stamp(c.next_at)} · {c.next_item}</span>}
+        <span className="line-clamp-2 break-words font-bold leading-snug text-ink">{headline(c)}</span>
+        <span className="mt-1 block text-xs text-ink-mute">사건 · {c.status} · {trade || "거래 미연결"} · {stamp(c.occurred_at)}</span>
+      </span>
+      <ChevronRight className="h-4 w-4 shrink-0 text-ink-mute" />
+    </button>}
+    {trade && repairs.length>0 && <>
+      {repairs.map(r=><div key={r.issue_id} className="py-1">
+        <p className="font-bold text-attention-fg">{r.stage} · {trade} · {r.due_date}까지</p>
+        <p className="break-words">{r.note}</p>
+      </div>)}
+      <FieldQuality tradeId={trade} initialSection="issue" />
+    </>}
+  </div>;
+}
+
+export function DeskList({ d, search, open, incidents=[], review=()=>{}, page=0 }: {
+  d: Inbox; search: string; open: Open; incidents?: DeskIncident[]; review?:(c:DeskIncident)=>void; page?:number;
+}) {
   const [room, setRoom] = useState("");
-  const focus = d.view === "staff" && !search;
-  const { main, checks } = groupCards(d.cards, focus);
-  const repairs = focus ? d.repairs : [];
-  const rows = (cards: Card[]) => cards.map(c =>
-    <Conversation key={c.room} card={c} d={d} open={open} selected={room===c.room} toggle={() => setRoom(room===c.room ? "" : c.room)} />);
+  const { visible, checks, unlinked, older } = deskRows(d,search,incidents,page);
+  const rows = (items:DeskRow[]) => items.map(({key,card,alerts}) =>
+    <article key={key} className="min-w-0 px-4">
+      {alerts.map(group=><AttentionRow key={group.key} group={group} review={review}/>)}
+      {card && <Conversation card={card} d={d} open={open} selected={room===card.room} toggle={() => setRoom(room===card.room ? "" : card.room)} />}
+    </article>);
   return <div className="min-w-0 divide-y divide-line/70 rounded-2xl bg-white shadow-sm ring-1 ring-line/60">
-    {repairs.map(i => <div key={i.issue_id} className="p-4 text-sm">
-      <p className="font-bold text-attention-fg">고장 후속 확인 · {i.trade_id} · {i.due_date}</p>
-      <p className="break-words">{i.note}</p>
-      <FieldQuality tradeId={i.trade_id} initialSection="issue" /></div>)}
-    {rows(main)}
-    {!main.length && !repairs.length && <p className="p-7 text-center text-sm font-semibold text-ink-mute">
-      {search ? "검색 결과가 없습니다." : focus ? "지금 답할 고객 요청이 없습니다." : "이 목록에 업무가 없습니다."}
+    {rows(visible)}
+    {!visible.length && !checks.length && !unlinked.length && !older.length && <p className="p-7 text-center text-sm font-semibold text-ink-mute">
+      {search ? "검색 결과가 없습니다." : d.view==="staff" ? "지금 할 일이 없습니다." : "이 목록에 업무가 없습니다."}
     </p>}
-    {!!checks.length && <details onToggle={e => { if (!e.currentTarget.open && checks.some(c => c.room === room)) setRoom(""); }}>
+    {!!older.length && <details>
+      <summary className="cursor-pointer px-4 py-4 text-sm font-semibold text-ink-soft">다음 반출 품목의 과거 기록 {older.length}건</summary>
+      <div className="divide-y divide-line/70 border-t border-line/70">{rows(older)}</div>
+    </details>}
+    {!!unlinked.length && <details>
+      <summary className="cursor-pointer px-4 py-4 text-sm font-semibold text-ink-soft">거래 미연결 · 사건 {unlinked.length}건</summary>
+      <div className="divide-y divide-line/70 border-t border-line/70">{rows(unlinked)}</div>
+    </details>}
+    {!!checks.length && <details onToggle={e => { if (!e.currentTarget.open && checks.some(c => c.key === room)) setRoom(""); }}>
       <summary className="cursor-pointer px-4 py-4 text-sm font-semibold text-ink-soft">내부 확인 {checks.length}개</summary>
       <div className="divide-y divide-line/70 border-t border-line/70">{rows(checks)}</div>
     </details>}
   </div>;
 }
-export function ServiceDesk({ active }: { active: boolean }) {
-  const [view,setView] = useState("home"), [q,setQ] = useState(""), [search,setSearch] = useState(""), [page,setPage] = useState(0);
+export function ServiceDesk({ active, initial }: { active: boolean; initial:string }) {
+  const [view,setView] = useState(initial), [q,setQ] = useState(""), [search,setSearch] = useState(""), [page,setPage] = useState(0);
   const [edit,setEdit] = useState<Editor>(), [notice,setNotice] = useState("");
   const [finding,showSearch] = useState(false), [more,showMore] = useState(false);
   const params = new URLSearchParams({view,q:search,page:String(page),group:"shift"}).toString();
-  const {data:d,busy,error,load} = useInbox<Inbox>(params,active&&!edit);
+  const [selected,review] = useState<DeskIncident>();
+  const {data:d,busy,error,load} = useInbox<Inbox>(params,active&&!edit&&!selected);
+  const ledger = useIncidents(!!(active && d?.canReview && d.view==="staff"),Math.floor((Date.parse(d?.now || "") || 0)/300000));
   function open(action:string,task?:Task,room?:string) {
     setNotice(""); showMore(false); setEdit({action,task,room,key:crypto.randomUUID()});
   }
   function select(v:string) {
     setPage(0); setQ(""); setSearch(""); setView(v); setNotice(""); showMore(false); showSearch(false);
   }
-  const nav = d?.manager ? ["decision","staff","closed"] : ["staff","waiting","closed"];
+  const nav = d?.manager ? ["staff","decision","waiting","closed"] : ["staff","waiting","closed"];
   const size = d?.pageSize || 18;
   const icon = "tap grid h-9 w-9 place-items-center rounded-full text-ink-soft hover:bg-paper";
   return <div className="min-h-screen bg-paper pb-28 text-ink">
@@ -287,7 +379,7 @@ export function ServiceDesk({ active }: { active: boolean }) {
         {d && <button className={icon} title="업무 추가 및 더보기" aria-label="업무 추가 및 더보기" aria-expanded={more} onClick={() => showMore(!more)}>
           <Plus className={"h-5 w-5 " + (more ? "rotate-45" : "")} />
         </button>}
-        <button className={icon} aria-label="새로고침" disabled={busy} onClick={() => void load()}>
+        <button className={icon} aria-label="새로고침" disabled={busy} onClick={() => { void load(); ledger.reload(); }}>
           <Refresh className={"h-4 w-4 " + (busy ? "animate-spin" : "")} />
         </button>
       </ViewHeader>
@@ -295,7 +387,7 @@ export function ServiceDesk({ active }: { active: boolean }) {
     <main className="mx-auto max-w-2xl space-y-3 px-3 pt-4 sm:px-5">
       {error && <p role="alert" className="rounded-xl bg-warn-bg p-4 text-warn-fg">{error} · <a href={invoices} className="underline">계산서 보기</a></p>}
       {finding && <form onSubmit={e => {e.preventDefault();setPage(0);setSearch(q.trim());}} className="flex gap-2">
-        <input className={input+" flex-1"} aria-label="현재 목록 검색" placeholder="고객명, 거래번호, 대화방" maxLength={70} value={q} onChange={e=>setQ(e.target.value)}/>
+        <input className={input+" flex-1"} aria-label="현재 목록 검색" placeholder={d?.canReview && d.view==="staff" ? "고객명, 거래번호, 장비명, 기록" : "고객명, 거래번호, 대화방"} maxLength={70} value={q} onChange={e=>setQ(e.target.value)}/>
         <button className={primary}>검색</button>
       </form>}
       {d && more && <section className="space-y-3 rounded-xl bg-white p-4 text-sm text-ink-soft ring-1 ring-line">
@@ -305,7 +397,7 @@ export function ServiceDesk({ active }: { active: boolean }) {
           {canEnter(d) && <button className={style} onClick={() => open("invoice")}>계산서 등록</button>}
         </div>
         {d.manager && <div className="flex flex-wrap gap-4 border-t border-line pt-3 font-semibold">
-          {["waiting","legacy","archive"].map(v => <button key={v} onClick={() => select(v)}>{tabs[v]}</button>)}
+          {["legacy","archive"].map(v => <button key={v} onClick={() => select(v)}>{tabs[v]}</button>)}
           <a href="/payments">입금 대조</a><a href="/follow-ups?section=original">원본과 자동화</a>
         </div>}
         <p>{d.display} · {d.shift ? (working(d)?"근무 중":"다음 근무")+" "+d.names[d.shift.staff]+" "+stamp(d.shift.begins)+" – "+stamp(d.shift.ends) : "근무표 확인 필요"}</p>
@@ -316,10 +408,11 @@ export function ServiceDesk({ active }: { active: boolean }) {
       </section>}
       {!d && !error && <p className="py-5 text-center text-sm text-ink-mute">업무를 불러오는 중…</p>}
       {d && !error && <>
-        <nav aria-label="후속업무 목록" className="flex flex-wrap items-center gap-x-4 px-1 text-[15px] font-bold">
+        <nav aria-label="후속업무 목록" className="flex flex-wrap items-center gap-x-3 px-1 text-sm font-bold">
           {nav.map(v => <button key={v} onClick={() => select(v)} aria-current={d.view===v?"page":undefined}
             className={"tap min-h-11 border-b-2 " + (d.view===v?"border-ink text-ink":"border-transparent text-ink-mute")}>
-            {v==="staff" && d.manager ? "직원 업무" : tabs[v]}</button>)}
+            {tabs[v]}{v==="decision" && d.counts.decision>0 ? " "+d.counts.decision : ""}</button>)}
+          {d.canReview && <a className="tap py-3 text-ink-mute" href="/follow-ups?section=history">이력</a>}
           <a className="ml-auto inline-flex min-h-11 items-center gap-1 text-sm text-brand-700" href={invoices}>
             계산서{d.invoice>0 && " "+d.invoice}<ChevronRight className="h-3.5 w-3.5" />
           </a>
@@ -329,7 +422,11 @@ export function ServiceDesk({ active }: { active: boolean }) {
           {working(d) ? d.names[d.shift!.staff]+"님 근무 중" : "근무가 시작되면 처리할 수 있습니다."}
         </p>}
         {notice && <p role="status" className="rounded-lg bg-checkin-bg p-3 text-sm text-checkin-fg">{notice}</p>}
-        <DeskList key={params} d={d} open={open} search={search} />
+        {d.view==="staff" && d.canReview && ledger.err && <p role="alert" className="text-sm text-attention-fg">{ledger.err} <button className="underline" onClick={ledger.reload}>사건 다시 조회</button></p>}
+        {d.view==="staff" && d.canReview && ledger.busy && !ledger.data && <p role="status" className="text-sm text-ink-mute">사건 확인 중…</p>}
+        <DeskList key={params} d={d} open={open} search={search} incidents={ledger.cases} review={review} page={page} />
+        {active && selected && d.canReview && <IncidentDialog current={selected} close={()=>review(undefined)}
+          saved={()=>{review(undefined);setNotice("사건 처리 기록을 저장했습니다.");ledger.reload();}}/>}
         {(page>0 || d.total>size) && <div className="flex items-center justify-center gap-4 text-sm">
           <button className={style} disabled={busy||page===0} onClick={() => {setView(d.view);setPage(page-1);}}>이전</button>
           {page+1} / {Math.max(1,Math.ceil(d.total/size))}
