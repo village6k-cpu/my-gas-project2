@@ -86,7 +86,7 @@ assert.throws(
 
 assert.match(
   source,
-  /function _insertAndCheckRequest\(req\)\s*\{\s*req = _normalizeConfirmRequestSchedule_\(req\);/,
+  /function _insertAndCheckRequest\(req, options\)\s*\{\s*req = _normalizeConfirmRequestSchedule_\(req, options && options\.preserveExactMinutes === true\);/,
   'the shared GAS boundary must normalize before duplicate checks or writes'
 );
 

@@ -31,7 +31,7 @@ const stagedWrite = insertRequestSource.indexOf('sheet.getRange(row, 1, 1, 18).s
 // The function also has an earlier "complete an existing schedule" branch.
 // Anchor every ordering assertion to the newly staged row so this check proves
 // the replacement path instead of accidentally matching that earlier branch.
-const stagedProcess = insertRequestSource.indexOf('_processByReqID(sheet, startRow)', stagedWrite);
+const stagedProcess = insertRequestSource.indexOf('_processByReqID(sheet, startRow, options)', stagedWrite);
 const stagedReadback = insertRequestSource.indexOf('var finalTopLevelPlan = []', stagedProcess);
 const oldDelete = insertRequestSource.indexOf('_deleteConfirmRequestGroups_(sheet, [cutoverFence.group])', stagedReadback);
 assert.ok(stagedWrite >= 0 && stagedProcess > stagedWrite && stagedReadback > stagedProcess && oldDelete > stagedReadback,
