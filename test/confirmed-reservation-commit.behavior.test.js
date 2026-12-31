@@ -36,7 +36,7 @@ test('registration revalidates the exact desired plan and all four period fields
     body.indexOf('_resolveStaffConfirmedPendingRequestFence_') < body.indexOf('_processByReqID'),
     'the exact pending baseline must be checked before availability processing or registration writes'
   );
-  const processIndex = body.indexOf('_processByReqID(sheet, triggerRow)');
+  const processIndex = body.indexOf('_processByReqID(sheet, triggerRow, scheduleOptions)');
   const postProcessFenceIndex = body.indexOf('_resolveStaffConfirmedPendingRequestFence_', processIndex);
   const businessGuardIndex = body.indexOf('requestHasDirectRegisterApproval_', processIndex);
   assert.ok(
@@ -53,10 +53,46 @@ test('automatic confirmed registration enables the normal deduplicated confirmat
 
   const commitBody = gas.slice(commitStart, commitEnd);
   const registerBody = gas.slice(commitEnd, registerEnd);
-  assert.match(commitBody, /suppressCustomerNotification:\s*false/);
+  assert.match(commitBody, /suppressCustomerNotification:\s*noSend/);
   assert.match(registerBody, /registerOptions\.suppressCustomerNotification\s*===\s*true/);
   assert.match(registerBody, /if\s*\(\s*!suppressCustomerNotification\s*\)\s*\{[\s\S]*?_postRegisterAlimtalk\s*=\s*\{/);
   assert.match(registerBody, /customerNotificationAttempted:\s*!suppressCustomerNotification/);
+});
+
+test('the explicit POST-only no-send entrypoint uses the same exact registration fence', () => {
+  assert.match(api, /runFuncName === "reconcilePendingRequest" \|\| runFuncName === "commitConfirmedReservationNoSend"/);
+  assert.match(api, /requireVillagePost_\(e, runFuncName\)/);
+  assert.match(api, /commitConfirmedReservation\(confirmedArgs, funcName === "commitConfirmedReservationNoSend"\)/);
+  const h = productionCommitContext();
+  h.normalized.desired_period.end_time = '21:30';
+  h.context.registerByReqID = (_sheet, _row, options) => {
+    assert.equal(options.suppressCustomerNotification, true);
+    assert.equal(options.confirmedReservationFence.expected_period.end_time, '21:30');
+    options.preAcquiredScriptLock.releaseLock();
+    return { success: true, customerNotificationAttempted: false, customerNotificationSent: false };
+  };
+  const result = h.context.commitConfirmedReservation({operation_id: '12345678-1234-4567-8123-123456789abc'}, true);
+  assert.equal(result.success, true);
+  assert.equal(h.scriptLock.releases, 1);
+});
+
+test('no-send preflight makes no writes and the standard request rounds its return time', () => {
+  const h = productionCommitContext({
+    _insertAndCheckRequest: () => assert.fail('dry run inserted a request'),
+    registerByReqID: () => assert.fail('dry run registered a request'),
+  });
+  h.normalized.desired_period.end_time = '21:30';
+  const result = h.context.commitConfirmedReservation({operation_id: '12345678-1234-4567-8123-123456789abc',dryRun:true}, true);
+  assert.equal(result.status, 'DRY_RUN');
+  assert.equal(result.final_period.end_time, '21:30');
+  assert.equal(result.customerNotificationAttempted, false);
+  const runtime = productionNormalizeContext();
+  const plan = {반출일:'2026-12-30',반출시간:'10:00',반납일:'2026-12-30',반납시간:'21:30'};
+  assert.equal(runtime._normalizeConfirmRequestSchedule_(plan, true).반납시간, '21:30');
+  assert.equal(runtime._normalizeConfirmRequestSchedule_(plan).반납시간, '22:00');
+  const period = {start_date:'2026-12-30',start_time:'10:00',end_date:'2026-12-30',end_time:'21:30'};
+  assert.equal(runtime._normalizeStaffConfirmedPendingPeriod_(period, true).end_time, '21:30');
+  assert.throws(() => runtime._normalizeStaffConfirmedPendingPeriod_(period), /HH:00/);
 });
 
 test('confirmed registration cannot be implemented as a Korean approval keyword router', () => {
@@ -232,6 +268,8 @@ function productionCommitContext(overrides = {}) {
       return projected;
     },
     _staffConfirmedSetComponentsEquivalent_: (left, right) => JSON.stringify(left) === JSON.stringify(right),
+    _confirmedReservationPlanForFence_: (plan) => structuredClone(plan),
+    _confirmedReservationPeriodForFence_: (period) => structuredClone(period),
     _confirmedReservationPlanEquivalent_: () => false,
     _confirmedReservationPeriodEquivalent_: () => true,
     _confirmedReservationRegisteredMatchRequest_: () => ({ 예약자명: '테스트 고객' }),

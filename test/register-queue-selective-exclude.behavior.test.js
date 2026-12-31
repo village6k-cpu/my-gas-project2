@@ -113,7 +113,7 @@ test('락 대기 중 생긴 자동등록 marker는 legacy 큐가 락 획득 후 
   const registerBody = extractFunction(backend, 'registerByReqID');
   const freshRead = registerBody.indexOf('reqID = allData[triggerIdx][0]');
   const postLockGuard = registerBody.indexOf('shouldSkipLegacyRegistrationAfterLock_(');
-  const firstBusinessStep = registerBody.indexOf('_processByReqID(sheet, triggerRow)');
+  const firstBusinessStep = registerBody.indexOf('_processByReqID(sheet, triggerRow, scheduleOptions)');
   assert.ok(freshRead >= 0 && postLockGuard > freshRead && postLockGuard < firstBusinessStep,
     'the guard must run on fresh post-lock sheet data before any registration business write');
 });

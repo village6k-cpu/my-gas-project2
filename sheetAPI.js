@@ -529,8 +529,8 @@ function handleRequestCore_(e) {
         var runParams = Object.assign({}, params);
         if (postBody.args) runParams.args = postBody.args;
         var runFuncName = String(params.func || postBody.func || "");
-        if (runFuncName === "reconcilePendingRequest") {
-          var reconciliationMethodError = requireVillagePost_(e, "reconcilePendingRequest");
+        if (runFuncName === "reconcilePendingRequest" || runFuncName === "commitConfirmedReservationNoSend") {
+          var reconciliationMethodError = requireVillagePost_(e, runFuncName);
           if (reconciliationMethodError) return reconciliationMethodError;
         }
         // 확인요청을 바꾸는 run 함수들은 목록 캐시를 무효화한다
@@ -1657,6 +1657,7 @@ function runFunction(funcName, params) {
     "syncAuditFromMaster",
     "insertAndCheckRequest",
     "commitConfirmedReservation",
+    "commitConfirmedReservationNoSend",
     "reconcilePendingRequest",
     "updateRequest",
     "lookupConfirmRequestCustomer",
@@ -1822,9 +1823,9 @@ function runFunction(funcName, params) {
       }
       return response;
     }
-    if (funcName === "commitConfirmedReservation" && params.args) {
+    if ((funcName === "commitConfirmedReservation" || funcName === "commitConfirmedReservationNoSend") && params.args) {
       var confirmedArgs = typeof params.args === "string" ? JSON.parse(params.args) : params.args;
-      var confirmedResult = commitConfirmedReservation(confirmedArgs);
+      var confirmedResult = commitConfirmedReservation(confirmedArgs, funcName === "commitConfirmedReservationNoSend");
       return {
         success: true,
         function: funcName,

@@ -12746,7 +12746,7 @@ function _projectStaffConfirmedDesiredSetComponents_(
   return _projectStaffConfirmedSetComponents_(projected, selections || []);
 }
 
-function _normalizeStaffConfirmedPendingPeriod_(period) {
+function _normalizeStaffConfirmedPendingPeriod_(period, preserveExactMinutes) {
   if (!period || typeof period !== "object" || Array.isArray(period)) {
     throw new Error("직원확정 확인요청의 기대 기간 baseline period가 필요합니다.");
   }
@@ -12760,7 +12760,8 @@ function _normalizeStaffConfirmedPendingPeriod_(period) {
       candidate.getUTCDate() === Number(match[3]) ? raw : "";
   }
   function exactTime(value) {
-    var match = String(value || "").trim().match(/^([01]\d|2[0-3]):(00)$/);
+    var timePattern = preserveExactMinutes ? /^([01]\d|2[0-3]):([0-5]\d)$/ : /^([01]\d|2[0-3]):(00)$/;
+    var match = String(value || "").trim().match(timePattern);
     return match ? { hour: Number(match[1]), minute: Number(match[2]) } : null;
   }
   var startDate = exactDate(period.start_date);
@@ -12768,7 +12769,7 @@ function _normalizeStaffConfirmedPendingPeriod_(period) {
   var startTime = exactTime(period.start_time);
   var endTime = exactTime(period.end_time);
   if (!startDate || !endDate || !startTime || !endTime) {
-    throw new Error("직원확정 기대 기간 baseline period는 YYYY-MM-DD HH:00 형식이어야 합니다.");
+    throw new Error("직원확정 기대 기간 baseline period는 YYYY-MM-DD " + (preserveExactMinutes ? "HH:MM" : "HH:00") + " 형식이어야 합니다.");
   }
   return {
     start_date: startDate,
@@ -12796,9 +12797,10 @@ function _resolveStaffConfirmedPendingRequestFence_(sheet, fence, options) {
     ? _normalizeStaffConfirmedSetComponents_(fence.expected_set_components)
     : null;
   var allowIncompleteExpectedPeriod = !(options && options.allowIncompleteExpectedPeriod === false);
+  var preserveExactMinutes = !!(options && options.preserveExactMinutes === true);
   var expectedPeriod = allowIncompleteExpectedPeriod
-    ? _normalizeCustomerRequestedPendingBaselinePeriod_(fence.expected_period)
-    : _normalizeStaffConfirmedPendingPeriod_(fence.expected_period);
+    ? _normalizeCustomerRequestedPendingBaselinePeriod_(fence.expected_period, preserveExactMinutes)
+    : _normalizeStaffConfirmedPendingPeriod_(fence.expected_period, preserveExactMinutes);
   var groups = _buildConfirmRequestGroups_(sheet).filter(function(group) {
     return String(group.reqID || "").trim().toUpperCase() === requestId;
   });
@@ -12880,7 +12882,7 @@ function _confirmRequestRoomMemoEvidence_(value) {
   return value.normalize("NFKC").trim();
 }
 
-function _normalizeCustomerRequestedPendingBaselinePeriod_(period) {
+function _normalizeCustomerRequestedPendingBaselinePeriod_(period, preserveExactMinutes) {
   var fields = ["start_date", "start_time", "end_date", "end_time"];
   if (!period || typeof period !== "object" || Array.isArray(period) || Object.keys(period).length !== fields.length) {
     throw new Error("고객 문의 수정 baseline period는 공란을 포함한 네 필드를 명시해야 합니다.");
@@ -12891,7 +12893,8 @@ function _normalizeCustomerRequestedPendingBaselinePeriod_(period) {
       throw new Error("고객 문의 수정 baseline period의 누락 필드는 추측하지 않습니다: " + field);
     }
     var value = period[field].trim();
-    if (value && (field.indexOf("date") >= 0 ? !_confirmRequestStrictDate_(value) : !/^([01]\d|2[0-3]):00$/.test(value))) {
+    var timePattern = preserveExactMinutes ? /^([01]\d|2[0-3]):[0-5]\d$/ : /^([01]\d|2[0-3]):00$/;
+    if (value && (field.indexOf("date") >= 0 ? !_confirmRequestStrictDate_(value) : !timePattern.test(value))) {
       throw new Error("고객 문의 수정 baseline period 형식 오류: " + field);
     }
     normalized[field] = value;
@@ -13143,7 +13146,7 @@ function _confirmRequestTimeParts_(value) {
  * 확인요청의 공통 시간 경계.
  * 반출 분은 내리고, 반납 분은 올리며, 날짜+24:00은 다음 날 00:00으로 넘긴다.
  */
-function _normalizeConfirmRequestSchedule_(request) {
+function _normalizeConfirmRequestSchedule_(request, preserveExactMinutes) {
   var req = Object.assign({}, request || {});
   if (String(req.입력모드 || "").trim() === "additions_only") {
     throw new Error("추가 장비는 기존 확인요청의 전체 목록과 병합한 뒤 입력해야 합니다.");
@@ -13188,7 +13191,7 @@ function _normalizeConfirmRequestSchedule_(request) {
   if (returnHour === 24) {
     returnHour = 0;
     endDate = _confirmRequestAddDays_(endDate, 1);
-  } else if (returned.minute > 0) {
+  } else if (!preserveExactMinutes && returned.minute > 0) {
     returnHour += 1;
     if (returnHour === 24) {
       returnHour = 0;
@@ -13196,9 +13199,9 @@ function _normalizeConfirmRequestSchedule_(request) {
     }
   }
   req.반출일 = startDate;
-  req.반출시간 = String(pickup.hour).padStart(2, "0") + ":00";
+  req.반출시간 = String(pickup.hour).padStart(2, "0") + ":" + String(preserveExactMinutes ? pickup.minute : 0).padStart(2, "0");
   req.반납일 = endDate;
-  req.반납시간 = String(returnHour).padStart(2, "0") + ":00";
+  req.반납시간 = String(returnHour).padStart(2, "0") + ":" + String(preserveExactMinutes ? returned.minute : 0).padStart(2, "0");
   req.입력모드 = "full_plan";
   delete req.일정미완성;
 
@@ -13231,13 +13234,13 @@ function _coerceConfirmRequestTimeText_(value) {
  * 등록·재확인·수정 경로가 이걸 거치지 않으면 수동 편집으로 들어온 24:00이나
  * 분 단위 시각이 계약마스터·계약서까지 원문 그대로 흘러간다.
  */
-function _normalizeConfirmRequestWindowFields_(반출일, 반출시간, 반납일, 반납시간) {
+function _normalizeConfirmRequestWindowFields_(반출일, 반출시간, 반납일, 반납시간, options) {
   var normalized = _normalizeConfirmRequestSchedule_({
     반출일: _coerceConfirmRequestDateText_(반출일),
     반출시간: _coerceConfirmRequestTimeText_(반출시간),
     반납일: _coerceConfirmRequestDateText_(반납일),
     반납시간: _coerceConfirmRequestTimeText_(반납시간)
-  });
+  }, options && options.preserveExactMinutes === true);
   return {
     반출일: normalized.반출일,
     반출시간: normalized.반출시간,
@@ -13276,8 +13279,8 @@ function insertAndCheckRequest(req) {
   }
 }
 
-function _insertAndCheckRequest(req) {
-  req = _normalizeConfirmRequestSchedule_(req);
+function _insertAndCheckRequest(req, options) {
+  req = _normalizeConfirmRequestSchedule_(req, options && options.preserveExactMinutes === true);
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheet = ss.getSheetByName("확인요청");
   if (!sheet) throw new Error("확인요청 시트 없음");
@@ -13298,7 +13301,8 @@ function _insertAndCheckRequest(req) {
   }).filter(function(item) { return item && item.name; });
   var staffConfirmedPendingFence = _resolveStaffConfirmedPendingRequestFence_(
     sheet,
-    req.staff_confirmed_pending_mutation
+    req.staff_confirmed_pending_mutation,
+    options
   );
   var customerPendingFence = req.customer_requested_pending_revision
     ? _resolveCustomerRequestedPendingRevision_(sheet, req) : null;
@@ -13564,7 +13568,7 @@ function _insertAndCheckRequest(req) {
   // 개별 가용성 계산만 날짜가 필요하며, 미정 일정은 그대로 남긴다.
   sheet.getRange(startRow, 8).setValue("확인");
   SpreadsheetApp.flush();
-  _processByReqID(sheet, startRow);
+  _processByReqID(sheet, startRow, options);
   if (Object.prototype.hasOwnProperty.call(req, "staff_confirmed_exact_set_components")) {
     _applyConfirmedReservationExactSetComponents_(
       sheet,
@@ -13637,7 +13641,7 @@ function _insertAndCheckRequest(req) {
     // staged RQ has been expanded, checked, and read back successfully.
     var cutoverFence = customerPendingFence
       ? _resolveCustomerRequestedPendingRevision_(sheet, req)
-      : _resolveStaffConfirmedPendingRequestFence_(sheet, req.staff_confirmed_pending_mutation);
+      : _resolveStaffConfirmedPendingRequestFence_(sheet, req.staff_confirmed_pending_mutation, options);
     _assertStaffConfirmedReplacementSourceUnchanged_(
       staffConfirmedPendingFence.group,
       cutoverFence.group
@@ -14507,7 +14511,7 @@ function processByReqID(sheet, triggerRowOrReqID) {
   }
 }
 
-function _processByReqID(sheet, triggerRow) {
+function _processByReqID(sheet, triggerRow, options) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const schedSheet = ss.getSheetByName("스케줄상세");
   const equipSheet = ss.getSheetByName("장비마스터");
@@ -14553,7 +14557,7 @@ function _processByReqID(sheet, triggerRow) {
   // 재확인은 가용성 계산이 목적이므로 형식이 깨진 값이면 기존 동작(원본 그대로)을 보존한다.
   if (반출일 && 반납일) {
     try {
-      const 확인시간창 = _normalizeConfirmRequestWindowFields_(반출일, 반출시간, 반납일, 반납시간);
+      const 확인시간창 = _normalizeConfirmRequestWindowFields_(반출일, 반출시간, 반납일, 반납시간, options);
       반출일 = 확인시간창.반출일;
       반출시간 = 확인시간창.반출시간;
       반납일 = 확인시간창.반납일;
@@ -16468,7 +16472,7 @@ function isRegisterMergeCandidate_(scheduleRow, candidateContract, expected) {
   return !!requestPhoneKey && !!candidatePhoneKey && requestPhoneKey === candidatePhoneKey;
 }
 
-function _normalizeConfirmedReservationCommit_(input) {
+function _normalizeConfirmedReservationCommit_(input, preserveExactMinutes) {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new Error("confirmed registration must be an object");
   }
@@ -16620,8 +16624,8 @@ function _normalizeConfirmedReservationCommit_(input) {
       throw new Error("set_component_selections[" + index + "] must target expected_set_components");
     }
   });
-  var expectedPeriod = _normalizeCustomerRequestedPendingBaselinePeriod_(input.expected_period);
-  var desiredPeriod = _normalizeStaffConfirmedPendingPeriod_(input.desired_period);
+  var expectedPeriod = _normalizeCustomerRequestedPendingBaselinePeriod_(input.expected_period, preserveExactMinutes);
+  var desiredPeriod = _normalizeStaffConfirmedPendingPeriod_(input.desired_period, preserveExactMinutes);
   var desiredStart = Date.parse(desiredPeriod.start_date + "T" + desiredPeriod.start_time + ":00Z");
   var desiredEnd = Date.parse(desiredPeriod.end_date + "T" + desiredPeriod.end_time + ":00Z");
   if (!Number.isFinite(desiredStart) || !Number.isFinite(desiredEnd) || desiredEnd <= desiredStart) {
@@ -17103,7 +17107,9 @@ function _confirmedReservationResult_(normalized, effectiveRequestId, replacedRe
 // 획득한 ScriptLock을 registerByReqID에 단 한 번 넘겨 RQ 교체와 등록을 한 임계구역으로 묶는다.
 var CONFIRMED_RESERVATION_LOCK_CAPABILITY_ = {};
 
-function commitConfirmedReservation(args) {
+function commitConfirmedReservation(args, suppressCustomerNotification) {
+  var noSend = suppressCustomerNotification === true;
+  var scheduleOptions = noSend ? { preserveExactMinutes: true } : undefined;
   var normalized;
   var effectiveRequestId = "";
   var replacedReqIDs = [];
@@ -17138,7 +17144,7 @@ function commitConfirmedReservation(args) {
       throw busyError;
     }
     scriptLockHeld = true;
-    normalized = _normalizeConfirmedReservationCommit_(args && args.registration ? args.registration : args);
+    normalized = _normalizeConfirmedReservationCommit_(args && args.registration ? args.registration : args, noSend);
     var operationId = String(args && args.operation_id || "").trim().toLowerCase();
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(operationId)) {
       throw new Error("operation_id must be a canonical UUID v4");
@@ -17148,6 +17154,9 @@ function commitConfirmedReservation(args) {
     if (!sheet) throw new Error("확인요청 시트 없음");
     var catalogReviewIssues = _collectConfirmedReservationCatalogIssues_(ss, normalized.desired_after);
     var initialFence;
+    if (noSend && normalized.request_id === null) {
+      throw new Error("알림톡 생략 등록에는 기존 확인요청 번호가 필요합니다.");
+    }
     if (normalized.request_id === null) {
       if (normalized.billing_rounds !== undefined) {
         var billingBootstrap = _confirmedReservationBootstrapRequest_(normalized);
@@ -17189,7 +17198,7 @@ function commitConfirmedReservation(args) {
         expected_before: normalized.expected_before,
         expected_set_components: normalized.expected_set_components,
         expected_period: normalized.expected_period
-      });
+      }, scheduleOptions);
     }
     if (normalized.customer_identity_update) {
       _assertPendingCustomerIdentityUpdate_(initialFence.group, normalized.customer_identity_update,
@@ -17234,6 +17243,15 @@ function commitConfirmedReservation(args) {
       registeredError.code = "registered_trade_exists";
       throw registeredError;
     }
+    if (noSend && args.dryRun === true) {
+      return {
+        success: true, status: "DRY_RUN", request_id: normalized.request_id,
+        final_plan: _confirmedReservationPlanForFence_(normalized.desired_after),
+        final_set_components: expectedFinalSetComponents,
+        final_period: _confirmedReservationPeriodForFence_(normalized.desired_period),
+        customerNotificationAttempted: false, customerNotificationSent: false
+      };
+    }
     if (!effectiveRequestId) effectiveRequestId = normalized.request_id;
     var needsReplacement = normalized.request_id !== null &&
       (normalized.customer_identity_update || !_confirmedReservationPlanEquivalent_(normalized.expected_before, normalized.desired_after) ||
@@ -17246,7 +17264,8 @@ function commitConfirmedReservation(args) {
           initialFence,
           normalized,
           expectedFinalSetComponents
-        )
+        ),
+        scheduleOptions
       );
       effectiveRequestId = String(replacement.reqID || "").trim().toUpperCase();
       replacedReqIDs = Array.isArray(replacement.replacedReqIDs) ? replacement.replacedReqIDs.slice() : [];
@@ -17272,7 +17291,7 @@ function commitConfirmedReservation(args) {
       expected_before: normalized.desired_after,
       expected_set_components: expectedFinalSetComponents,
       expected_period: normalized.desired_period
-    });
+    }, scheduleOptions);
     // registerByReqID가 이 lock을 finally에서 해제한다. 호출 직전에 소유권을 넘겨
     // 예외/early return에서도 중복 release 없이 교체→등록 전체를 한 ScriptLock으로 유지한다.
     scriptLockHeld = false;
@@ -17281,9 +17300,8 @@ function commitConfirmedReservation(args) {
       failIfBusy: true,
       forbidRegisteredMerge: true,
       noAutomaticReplay: true,
-      // 대화의 확정 답변과 별도로 내 예약·견적서 링크를 안내한다.
-      // 수동 등록과 같은 거래별 중복 방지 경로가 발송을 담당한다.
-      suppressCustomerNotification: false,
+      // 알림톡 생략은 명시적인 내부 무발송 진입점에서만 적용한다.
+      suppressCustomerNotification: noSend,
       preAcquiredScriptLock: scriptLock,
       confirmedReservationLockCapability: CONFIRMED_RESERVATION_LOCK_CAPABILITY_,
       confirmedReservationFence: {
@@ -17385,6 +17403,7 @@ function registerByReqID(sheet, triggerRow, registerOptions) {
     typeof registerOptions.preAcquiredScriptLock.releaseLock === "function";
   var suppressCustomerNotification = hasTransferredConfirmedLock &&
     registerOptions.suppressCustomerNotification === true;
+  var scheduleOptions = suppressCustomerNotification ? { preserveExactMinutes: true } : undefined;
   if (registerOptions.billingRounds !== undefined &&
       (!hasTransferredConfirmedLock || !isApprovedBillingRounds_(registerOptions.billingRounds))) {
     throw new Error('승인회차는 검증된 confirmed 등록 경로에서만 지정할 수 있습니다');
@@ -17487,7 +17506,7 @@ function registerByReqID(sheet, triggerRow, registerOptions) {
         expected_before: requestedConfirmedFence.expected_before,
         expected_set_components: requestedConfirmedFence.expected_set_components,
         expected_period: requestedConfirmedFence.expected_period
-      }
+      }, scheduleOptions
     );
     if (!exactConfirmedReservationFence || exactConfirmedReservationFence.group.reqID !== reqID) {
       throw new Error("confirmed reservation exact request fence mismatch");
@@ -17496,7 +17515,7 @@ function registerByReqID(sheet, triggerRow, registerOptions) {
 
   // 등록 직전 세트 펼침/가용확인을 한 번 더 보장한다.
   // 배치 입력 중 확인 락이 밀리면 I열이 비어 세트가 단품으로 등록될 수 있다.
-  _processByReqID(sheet, triggerRow);
+  _processByReqID(sheet, triggerRow, scheduleOptions);
   SpreadsheetApp.flush();
   lastRow = sheet.getLastRow();
   allData = sheet.getRange(2, 1, lastRow - 1, 18).getValues();
@@ -17514,7 +17533,7 @@ function registerByReqID(sheet, triggerRow, registerOptions) {
         expected_before: requestedConfirmedFence.expected_before,
         expected_set_components: requestedConfirmedFence.expected_set_components,
         expected_period: requestedConfirmedFence.expected_period
-      }
+      }, scheduleOptions
     );
     if (!postProcessConfirmedFence || postProcessConfirmedFence.group.reqID !== reqID) {
       throw new Error("confirmed reservation post-process exact request fence mismatch");
@@ -17745,7 +17764,7 @@ function registerByReqID(sheet, triggerRow, registerOptions) {
   // 수동 편집으로 시트에 남은 24:00·분 단위 시각도 입력 경로와 같은 경계로
   // 정규화한 뒤에만 스케줄상세·계약마스터·계약서에 기록한다.
   try {
-    const 등록시간창 = _normalizeConfirmRequestWindowFields_(반출일str, 반출시간str, 반납일str, 반납시간str);
+    const 등록시간창 = _normalizeConfirmRequestWindowFields_(반출일str, 반출시간str, 반납일str, 반납시간str, scheduleOptions);
     반출일str = 등록시간창.반출일;
     반출시간str = 등록시간창.반출시간;
     반납일str = 등록시간창.반납일;
