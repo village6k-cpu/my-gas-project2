@@ -14,7 +14,7 @@ const id = '261225-001';
 function fixture(overrides={}) {
   let row, release;
   const ready = new Promise(resolve => release=resolve);
-  const counts = {refresh:0, gas:0};
+  const counts = {refresh:0, gas:0, direct:0};
   const db = { from(table) {
     assert.equal(table,'terminal_lookup_handoff');
     let filters=[],action='select',patch,single=false;
@@ -42,11 +42,13 @@ function fixture(overrides={}) {
     return chain;
   }};
   const mod={exports:{}};
-  vm.runInNewContext(code,{module:mod,exports:mod.exports,Date,AbortSignal,clearTimeout,setTimeout:(f,ms)=>setTimeout(f,ms===1600?60:3),
+  const accelerated=(callback,ms)=>setTimeout(callback,ms/25);
+  vm.runInNewContext(code,{module:mod,exports:mod.exports,Date,AbortSignal,clearTimeout,setTimeout:accelerated,
     require(name){
       if(name==='node:crypto')return require(name);
       if(name==='./paymentLedger')return {paymentDb:()=>db,getPayablePaymentBalances:async(ids,preview,fresh)=>{
         assert.equal(preview,undefined);
+        if (!fresh) counts.direct++;
         return fresh && !fresh.eligible?[]:[{trade_id:ids[0]}];
       },refreshPaymentAccounts:async(ids,accounts)=>{
         counts.refresh++;
@@ -54,7 +56,8 @@ function fixture(overrides={}) {
       }};
       if(name==='./gasPublic')return {gasPost:async({terminalTicket,tids})=>{
         assert.equal(tids.length,0); counts.gas++;release();
-        if(overrides.stall) await new Promise(resolve=>setTimeout(resolve,100));
+        if(overrides.stall) await new Promise(resolve=>accelerated(resolve,6000));
+        if(overrides.ordinary) await new Promise(resolve=>accelerated(resolve,2500));
         const query=await mod.exports.awaitTerminalLookup(db,terminalTicket);
         if(!query.requestId)return {success:true,expired:true};
         const observedAt=new Date().toISOString();
@@ -109,4 +112,13 @@ test('a missing or late worker uses a fresh direct read, a prepared worker uses 
     assert.equal(result.balances[0].trade_id,id);
     await job;
   }
+});
+
+test('typical prepared sheet response does not also launch a direct ledger request',async()=>{
+  const h=fixture({ordinary:true}), job=h.api.prepareTerminalLookup([id]);
+  await h.ready;
+  const result=await h.api.checkTerminalReservation(id);
+  await job;
+  assert.equal(result.source,'prepared');
+  assert.equal(h.counts.direct,0);
 });
