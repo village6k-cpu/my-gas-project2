@@ -260,3 +260,29 @@ test('같은 방의 다른 회신과 자동 안내는 원래 문의를 지우지
  assert.deepEqual(run(),[]);seq.at(-1).text='네, 가능합니다.';assert.equal(run()[0].p_reason,'answered');
  seq[2].text='다른 문의';assert.deepEqual(run(),[]);
 });
+test('인사와 반납 통보는 답변으로 만들지 않고 뒤에 붙은 요청과 장비 문제는 남김',()=>{
+ const thanks='고생많으셨습니다!! 올 한해 감사드렸습니다2027년도 잘 부탁드리겠습니다!!! 평안한 연휴 보내세요!';
+ const returned='장비 반납 및 요청하신 자리에 옮겨두었습니다~ 감사합니다.';
+ for(const text of [thanks,returned]){
+   assert.equal(signal(job(text),now,cfg.roster),undefined);
+   assert.equal(signal(job(text+' 추가 예약 가능할까요?'),now,cfg.roster).p_origin,'channel');
+   assert.equal(signal(job(text+' 세금계산서 발행 부탁드립니다'),now,cfg.roster).p_origin,'channel');
+ }
+ assert.equal(signal(job('반납했는데 장비가 고장났어요'),now,cfg.roster).p_title,'긴급 현장 문의 확인');
+ assert.equal(signal(job('장비 상태 확인해서 연락드리겠습니다.',true),now,cfg.roster).p_origin,'promise');
+ assert.equal(signal(job('반납 메시지 확인했습니다. 장비 상태를 확인한 뒤 이상이 있으면 연락드리겠습니다.',true),now,cfg.roster),undefined);
+ assert.equal(signal(job('잘 부탁드리겠습니다. 견적 보내주세요'),now,cfg.roster).p_origin,'channel');
+});
+test('예약 회신 약속 뒤 같은 대화에서 직접 확답한 경우만 처리',()=>{
+ const first=job('아직 예약이 확정되지 않았습니다. 장비와 일정을 확인한 뒤 확정 여부를 안내드리겠습니다.',true);
+ const seq=first.local_context.turn_internal.snapshot.navigation.conversation_evidence.messages;
+ seq.unshift({text:'렌탈 요청'},{text:'예약 가능한가요?'});
+ const row={id:'a',room:first.room_key,source:'promise:'+signal(first,now,cfg.roster).p_key,origin:'promise',opened:iso(-5),version:1};
+ const later=structuredClone(first);later.created_at=iso(-1);
+ const messages=later.local_context.turn_internal.snapshot.navigation.conversation_evidence.messages;
+ const run=()=>reviewObservations([row],[first,later],new Map());
+ messages.push({...seq.at(-1),text:'위 건 잡아드렸습니다'});assert.equal(run()[0].p_reason,'confirmed_reply');
+ messages.at(-1).text='아직 확정되지 않았습니다';assert.deepEqual(run(),[]);
+ messages.at(-1).text='예약 확정했습니다. 단, 금액은 추후 안내드릴게요';assert.deepEqual(run(),[]);
+ messages.at(-1).text='네, 잡아드렸습니다';later.room_key='chat:999999';assert.deepEqual(run(),[]);
+});
