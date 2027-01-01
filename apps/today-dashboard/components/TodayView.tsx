@@ -100,13 +100,18 @@ export function TodayView() {
   const searchEvents = useMemo<TradeSearchEvent[]>(() => (searching ? searchTradeEvents(data.trades, q) : []), [q, data.trades, searching]);
 
   useEffect(() => {
-    if (!searching) return;
-    if (returnTask && data.remoteStatus === "loading") return;
+    if (!searching || returnTask) return;
+    const timer = setTimeout(() => repairSearchResults(q), 350);
+    return () => clearTimeout(timer);
+  }, [q, searching, returnTask]);
+
+  useEffect(() => {
+    if (!returnTask?.id || data.remoteStatus !== "ready") return;
     let active = true;
-    const finish = () => { if (active && returnTask) setLookupDone(true); };
-    const timer = setTimeout(() => repairSearchResults(q).then(finish, finish), returnTask ? 0 : 350);
+    const finish = () => { if (active) setLookupDone(true); };
+    const timer = setTimeout(() => repairSearchResults(returnTask.id).then(finish, finish), 0);
     return () => { active = false; clearTimeout(timer); };
-  }, [q, searching, returnTask, data.remoteStatus]);
+  }, [returnTask, data.remoteStatus]);
 
   useEffect(() => {
     if (attentionSearching) setShowAttentionArchive(true);

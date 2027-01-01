@@ -285,7 +285,7 @@ export const ScheduleCard = memo(function ScheduleCard({
       <fieldset disabled={scheduling} className="min-w-0">
         <TradeNotes
           key={`${trade.tradeId}:${phase}`}
-          trade={trade} phase={phase} showAdd={open || returnTask}
+          trade={trade} phase={phase} showAdd={open}
           onEditingChange={handleNoteEditingChange}
         />
       </fieldset>
