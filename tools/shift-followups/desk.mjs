@@ -19,6 +19,82 @@ export async function rpc(cfg,fn,body) {
 
 // Treat the snapshot as an observation only. Do not copy raw conversation,
 // banking or customer identifiers into alerts or the service task description.
+const awaitsCustomer=txt=>/(알려|보내|말씀해|회신해|전달해)\s*주시면[^.!?]{0,30}(확인|안내|처리|발행|전달)(하겠|해 드리겠|드리겠)/.test(txt)
+    && !/(오늘|내일|까지|\d+시|먼저|별도|추가로|고 다시|후 다시)/.test(txt);
+
+const evidence=j=>j.local_context?.turn_internal?.snapshot?.navigation?.conversation_evidence;
+const outgoing=m=>m?.layout?.viewport_width>0 && m.layout.left>80 &&
+  m.layout.right>=m.layout.viewport_width-36 && m.layout.right<=m.layout.viewport_width;
+const normal=s=>String(s||'').normalize('NFC').replace(/\s+/g,'');
+const edge=ms=>ms.slice(-3).map(m=>[outgoing(m),m.text_hash||hash(normal(m.text))]);
+const legacyKey=(j,at)=>hash(JSON.stringify([j.room_key,local(at).slice(0,10),
+  evidence(j).messages.slice(-3).map(m=>[m.message_id,m.text_hash||m.text])]));
+
+// Match the actual failed event, not just the most recent message in the room.
+// A customer's quote of a staff message or a missing snapshot is not proof.
+function isOurPreview(evt,j){
+  const ev=evidence(j);
+  if(!evt?.customerName||evt.roomKey!==j.room_key||ev?.hint_matched!==true)return false;
+  const preview=normal(evt.previewText).replace(/(?:오전|오후)\d{1,2}:\d{2}$/,'').replace(/[…\.]+$/,'');
+  const prefix=normal(evt.customerName);
+  const at=preview.indexOf(prefix);
+  if(at<0||at>6)return false;
+  const body=preview.slice(at+prefix.length);
+  if(body.length<24||!body.slice(0,50).includes('빌리지입니다'))return false;
+  const matches=ev.messages.filter(m=>normal(m.text).startsWith(body));
+  return matches.length===1&&outgoing(matches[0]);
+}
+export function reviewObservations(rows,jobs,events){
+  const result=[],seen=new Map();
+  for(const row of [...rows].sort((a,b)=>Date.parse(a.opened)-Date.parse(b.opened))){
+    if(!row.source)continue;
+    const samples=jobs.filter(j=>j.room_key===row.room&&evidence(j)?.capture_integrity?.ok===true&&
+      Array.isArray(evidence(j).messages)&&evidence(j).messages.length&&!j.application?.applied_audit?.snapshot_changed);
+    let reason;
+    if(row.origin==='work'){
+      const evt=events.get(row.source.replace(/^capture-reconciliation:/,''));
+      if(samples.some(j=>Date.parse(j.created_at)>=Date.parse(row.opened)&&isOurPreview(evt,j)))reason='outgoing';
+    }else{
+      const sample=samples.find(j=>row.source===row.origin+':'+legacyKey(j,Date.parse(j.created_at)));
+      if(!sample)continue;
+      const ms=evidence(sample).messages,m=ms.at(-1);
+      const sig=JSON.stringify(edge(ms)),key=hash(row.room+row.origin+sig);
+      if(row.origin==='promise'&&outgoing(m)&&awaitsCustomer(m.text))reason='conditional';
+      if(row.origin==='channel'&&!outgoing(m)&&ms.length>=3){
+        const answered=samples.some(j=>{
+          if(Date.parse(j.created_at)<Date.parse(sample.created_at))return false;
+          const seq=evidence(j).messages;
+          const i=seq.findIndex((_,n)=>n>=2&&JSON.stringify(edge(seq.slice(n-2,n+1)))===sig);
+          const response=seq[i+1];
+          return i>=0&&outgoing(response)&&normal(response.text).length>=4&&
+            !/자동응답|영업시간 외|순차적으로 답변|상담 시간|채널 추가/.test(response.text);
+        });
+        if(answered||sample.application?.applied_audit?.auto_reply_sent===true)reason='answered';
+      }
+      if(ms.length>=3&&seen.has(key)&&!samples.some(j=>Date.parse(j.created_at)>seen.get(key)&&
+         Date.parse(j.created_at)<Date.parse(sample.created_at)&&JSON.stringify(edge(evidence(j).messages))!==sig))reason='replay';
+      if(!reason)seen.set(key,Date.parse(sample.created_at));
+    }
+    if(reason)result.push({p_id:row.id,p_version:row.version,p_source:row.source,p_reason:reason});
+  }
+  return result;
+}
+export async function reconcile(cfg,queue,jobs,send=rpc,db=database(cfg)){
+  const rows=await db('service_observations','id,room,origin,source,version,opened','id');
+  const wanted=new Set(rows.filter(r=>r.origin==='work'&&r.source).map(r=>r.source.split(':').at(-1)));
+  const events=new Map();
+  if(wanted.size){
+    for(const line of readFileSync(join(queue,'..','jobs.ndjson'),'utf8').split('\n')){
+      if(!line.includes('previewText'))continue;
+      let e;
+      try{e=JSON.parse(line);}catch{continue;}
+      if(wanted.has(e.jobId))events.set(e.jobId,e);
+    }
+  }
+  const changes=reviewObservations(rows,jobs,events);
+  for(const body of changes)await send(cfg,'service_observe',body);
+  return changes.length;
+}
 export function signal(job,now,roster) {
   const ev=job.local_context?.turn_internal?.snapshot?.navigation?.conversation_evidence;
   const audit=job.application?.applied_audit;
@@ -30,7 +106,8 @@ export function signal(job,now,roster) {
   if(!txt||!l||!Number.isFinite(l.left)||!Number.isFinite(l.right)||!(l.viewport_width>0))return;
   const customer=l.left>=0&&l.left<=80&&l.right<l.viewport_width-38;
   const staff=l.right>=l.viewport_width-36&&l.left>l.viewport_width*.5;
-  const promise=staff&&/(확인|정리|처리|발행|발송|알아보|연락|안내|회신|보내|전달).{0,36}(드리겠|드릴게|드릴께|드릴 예정|드리도록|해드릴|하겠습니다|하겠습|할게요|보내겠습니다)/.test(txt)
+  const conditional=awaitsCustomer(txt);
+  const promise=staff&&!conditional&&/(확인|정리|처리|발행|발송|알아보|연락|안내|회신|보내|전달).{0,36}(드리겠|드릴게|드릴께|드릴 예정|드리도록|해드릴|하겠습니다|하겠습|할게요|보내겠습니다)/.test(txt)
     &&!/(자동응답|영업시간 외|상담 시간|순차적으로 답변|상담톡|채널 추가)/.test(txt);
   const urgent=/(도착했|앞인데|매장 앞|안 열|안열|연락이 안|전화 안|작동이? 안|고장|급해|지금 현장|촬영 중|촬영중|안 켜)/.test(txt);
   const request=customer&&!audit?.auto_reply_sent&&!job.application?.final_audit?.auto_reply_sent&&
@@ -54,25 +131,43 @@ export async function capture(cfg,state,now,send=rpc) {
   const bridge=cfg.bridgeEnv||join(homedir(),'VillageMigration/20260930-windows/candidate/control/bridge.env.json');
   const queue=join(JSON.parse(readFileSync(bridge,'utf8')).QUEUE_DIR,'hermes-gateway');
   const since=state.channelSince??now-20*MIN;
-  const recent=new Map();
+  const recent=new Map(),history=[];
+  const review=send===rpc&&(!state.lastEvidence||state.lastEvidence<=now-5*MIN);
+  const turns=state.turnHashes||={};
   for(const name of readdirSync(queue)){
     if(!/^[0-9a-f]{64}\.json$/.test(name)) continue;
     const path=join(queue,name);
-    if(statSync(path).mtimeMs<since)continue;
+    if(statSync(path).mtimeMs<(review?now-8*DAY:since))continue;
     const job=JSON.parse(readFileSync(path,'utf8'));
     const at=Date.parse(job.created_at);
-    if(!(at>=since)||at>now||!job.room_key)continue;
+    if(!(at<=now)||!job.room_key)continue;
+    if(review&&at>=now-8*DAY&&evidence(job)?.capture_integrity?.ok){
+      // Keep only the message evidence for this pass. Never persist raw bodies.
+      history.push({created_at:job.created_at,room_key:job.room_key,
+       local_context:{turn_internal:{snapshot:{navigation:{conversation_evidence:evidence(job)}}}},
+       application:{applied_audit:job.application?.applied_audit}});
+    }
+    if(at<since)continue;
     const prior=recent.get(job.room_key);
     if(!prior||Date.parse(prior.created_at)<at)recent.set(job.room_key,job);
   }
   for(const job of recent.values()){
+    const ms=evidence(job)?.messages,room=hash(job.room_key);
+    if(!Array.isArray(ms)||!ms.length||evidence(job).capture_integrity?.ok!==true)continue;
+    const context=hash(JSON.stringify(edge(ms)));
+    const prev=turns[room];
+    if(prev&&prev.context!==context)delete turns[room];
     const hit=signal(job,now,cfg.roster);
+    if(prev?.context===context&&ms.length>=3&&now-prev.at<7*DAY)continue;
     if(!hit||hit.readyAt>now)continue;
     const {readyAt,...body}=hit;
     const id=await send(cfg,'service_intake',body);
     if(!id)throw Error('카톡 후속 등록 미확인');
+    turns[room]={context,at:now};
   }
+  for(const [key,item] of Object.entries(turns))if(item.at<now-7*DAY)delete turns[key];
   state.channelSince=now-20*MIN;
+  if(review){await reconcile(cfg,queue,history,send);state.lastEvidence=now;}
 }
 
 export async function deskSnapshot(cfg,rotate=true,db=database(cfg)){
@@ -106,38 +201,47 @@ export function planDesk(cfg,state,shift,now,{tasks,issues},snap,sent,pending=[]
   };
   const due=t=>!t.next_at||Date.parse(t.next_at)<=now;
   const own=tasks.filter(t=>t.lane==='decision'&&due(t));
-  const staff=tasks.filter(t=>t.lane==='staff'&&t.assigned===shift.person&&due(t));
+  const staff=tasks.filter(t=>t.lane==='staff'&&t.phase!=='closed'&&t.assigned===shift.person&&due(t)&&(!t.historical||t.next_at||t.phase==='working'));
   const today=local(now).slice(0,10);
   const repairs=issues.filter(t=>t.due_date<=today||t.stage!=='촬영 재개 확인');
   const prefix=shift.key+'|';
   const firstKey=t=>prefix+t.id+'|'+(t.next_at||'');
-  const signals=staff.flatMap(t=>{
-    const k=firstKey(t);
-    const deadline=Date.parse(t.deadline);
-    return [k,...(!t.historical&&deadline<=now+10*MIN?[k+'|soon|'+deadline]:[]),
-      ...(!t.historical&&deadline<=now?[k+'|late|'+deadline]:[])];
-  });
-  for(const r of repairs)signals.push(prefix+'repair|'+r.issue_id);
-  const closing=signals.length&&now>=shift.to-20*MIN;
-  const finalCheck=closing&&!known(prefix+'close');
-  if(closing)signals.push(prefix+'close');
-  const late=staff.filter(t=>!t.historical&&Date.parse(t.deadline)<=now).length;
-  const soon=staff.filter(t=>!t.historical&&Date.parse(t.deadline)>now&&Date.parse(t.deadline)<=now+10*MIN).length;
-  const bankChecks=staff.filter(t=>t.kind==='payment_check').length;
-  const bills=staff.filter(t=>t.kind==='tax_invoice').length;
-  const count=new Set(staff.map(t=>t.room)).size;
-  const title=now>=shift.to-20*MIN?'퇴근 전 후속업무 인계 필수':late?'기한 경과 · 즉시 처리':soon?'10분 이내 약속 확인':'근무 중 카톡·후속업무 필수';
+  // A deadline crossing is not an assignment. Track first deliveries per task
+  // and retry only undelivered receipts, including after a process restart.
+  const fresh=staff.filter(t=>!known(firstKey(t)));
+  const repairKey=r=>prefix+'repair|'+r.issue_id;
+  const newRepairs=repairs.filter(r=>!known(repairKey(r)));
+  const finalCheck=now>=shift.to-20*MIN&&!known(prefix+'close')&&!!(staff.length||repairs.length);
+  const last=Math.max(0,...Object.entries(marks).filter(([k])=>k.startsWith(prefix)).map(([,id])=>sent[id]||0));
+  const immediate=newRepairs.length||fresh.some(t=>['p0','urgent'].includes(t.priority)||
+    t.kind==='payment_check'||t.next_at||Date.parse(t.deadline)<=now+5*MIN);
+  const notify=finalCheck||immediate||now-last>=15*MIN;
+  const batch=finalCheck?staff:fresh;
+  const checks=finalCheck?repairs:newRepairs;
+  const signals=notify?[...fresh.map(firstKey),...newRepairs.map(repairKey)]:[];
+  if(finalCheck)signals.push(prefix+'close');
   const outstanding=finalCheck?staff.filter(t=>eligible(t,shift)&&
     sent[marks[firstKey(t)]]<=shift.to-30*MIN).map(t=>({
       id:t.id,first:marks[firstKey(t)],deadline:t.deadline,next:t.next_at,kind:t.kind
     })):[];
-  const staffId=post(shift.person,signals,['🔴 *'+title+'* · '+cfg.people[shift.person].name+'님',
-    ...(outstanding.length?['*마감 기록 확인 '+outstanding.length+'건* · '+local(shift.to).slice(-5)+'까지 완료 근거 또는 다음 조치와 인계 내용을 남기십시오. 반복 누락 시에만 대표에게 보고됩니다.']:[]),
-    '<'+url+'|근무 후속업무 열기> · 대화 '+count+'개 / 조치 '+staff.length+'건 · 신규 기한 경과 '+late+'건 · 임박 '+soon+'건 · 고장 확인 '+repairs.length+'건',
-    ...(bankChecks?['입금 확인 '+bankChecks+'건 · 은행 원장과 고객이 알려 준 거래번호·입금자·시각·금액을 대조하세요. 고객에게 중복 결제를 요청하지 마세요.']:[]),
-    ...(bills?['<'+url+'?section=invoices|계산서 '+bills+'건> · 팝빌과 원문부터 대조하십시오. 기발행 건은 재발행 금지입니다. 전달 결과까지 기록하십시오.']:[]),
-    '카톡 원문을 먼저 대조하십시오. 지연 예상 시 기한 전에 고객에게 진행 상황과 다음 안내 시각을 알리십시오.',
-    '기존 미정산은 대표 전담입니다. 근무 중 입금 확인과 계산서 처리는 직원이 맡습니다. 미완료 건은 퇴근 전 재확인 시각과 인계 내용을 반드시 남기십시오.'].join('\n'));
+  const count=new Set(batch.map(t=>t.room)).size;
+  const summary=[];
+  for(const [name,pred] of [
+    ['입금 확인',t=>t.kind==='payment_check'],['계산서',t=>t.kind==='tax_invoice'],
+    ['카톡 답변',t=>t.kind==='reply_needed'],['예약·장비 등',t=>!['payment_check','tax_invoice','reply_needed'].includes(t.kind)]
+  ]){
+    const n=batch.filter(pred).length;
+    if(n)summary.push(name+' '+n+'건');
+  }
+  if(checks.length)summary.push('고장 확인 '+checks.length+'건');
+  const title=finalCheck?'퇴근 전 남은 일 확인':last?'새로 확인할 일':'근무 시작 · 할 일 확인';
+  const staffId=post(shift.person,signals,[
+    '*'+title+'* · '+cfg.people[shift.person].name+'님'+(count?' · 대화 '+count+'개':''),
+    summary.join(' · '),
+    ...(outstanding.length?['마감 기록 확인 '+outstanding.length+'건 · '+local(shift.to).slice(-5)+'까지']:[]),
+    '<'+url+'|헤이빌리에서 확인하기> · '+(finalCheck?'끝내지 못한 건은 남은 일과 다음 확인 시각을 적어 인계해 주세요.':
+      '위에서부터 열고 필요한 조치를 해 주세요. 이미 처리했다면 확인한 근거만 남겨 주세요.')
+  ].join('\n'));
   if(finalCheck&&staffId&&state.shift?.key===shift.key)
     state.shift.deskFinal={notice:staffId,items:outstanding};
   post('owner',own.map(t=>'owner|'+t.id+'|'+t.version),['🟠 *대표 판단 필요*',

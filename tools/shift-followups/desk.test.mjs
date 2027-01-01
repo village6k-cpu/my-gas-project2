@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {MIN,DAY,shiftAt,plan} from './policy.mjs';
-import {signal,planDesk,capture,finishShift,remindCarryover,deskSnapshot} from './desk.mjs';
+import {signal,planDesk,capture,reviewObservations,finishShift,remindCarryover,deskSnapshot} from './desk.mjs';
 import {store,dispatch} from './run.mjs';
 import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -45,13 +45,13 @@ test('수집 중복과 과거 대화, 후속 회신 및 확인 대기 시간 보
 });
 const shift=shiftAt(now,cfg.roster),snapshot={trades:[],money:new Map(),blocked:new Set()};
 const task={id:'x',kind:'tax_invoice',lane:'staff',assigned:'jang',deadline:iso(30),room:'chat:012345',version:1};
-test('한 방의 두 업무를 한 번 알리고 임박·기한 경과·마감만 별도 안내',()=>{
+test('한 대화는 처음과 퇴근 전만 안내하고 기한 변경으로 재발송하지 않음',()=>{
   const state={},sent={},desk={tasks:[task,{...task,id:'y',kind:'reply_needed'}],issues:[]};
   const poll=n=>{const out=planDesk(cfg,state,shift,now+n*MIN,desk,snapshot,sent);
     out.forEach(m=>sent[m.id]=now+n*MIN);return out;};
-  const [m]=poll(0);assert.equal(m.recipient,'jang');assert.match(m.text,/대화 1개 \/ 조치 2건/);assert.match(m.text,/계산서 1건/);
-  assert.deepEqual(poll(5),[]);assert.equal(poll(20).length,1);assert.deepEqual(poll(25),[]);
-  assert.equal(poll(30).length,1);assert.equal(poll(160).length,1);
+  const [m]=poll(0);assert.equal(m.recipient,'jang');assert.match(m.text,/대화 1개/);assert.match(m.text,/계산서 1건/);
+  assert.deepEqual(poll(5),[]);assert.equal(poll(20).length,0);assert.deepEqual(poll(25),[]);
+  assert.equal(poll(30).length,0);assert.equal(poll(160).length,1);
   assert.deepEqual(poll(170),[]);assert.deepEqual(poll(180),[]);
 });
 test('신규 입금은 근무자에게, 대표에게는 명시적인 판단 요청만 전달',()=>{
@@ -201,4 +201,62 @@ test('마감 재실행과 발송 재시도에도 대신 처리한 직원에게 �
   await dispatch(log,slack,state,b.end+DAY,()=>b.end+DAY);
   assert.deepEqual(calls,['owner']);assert.equal(log.pending().length,0);
   log.close();
+});
+
+test('과거 70건 제외, 90건의 서로 다른 만료 시각에 전체 목록 재발송 금지',()=>{
+  const state={}, sent={}, desk={tasks:Array.from({length:160},(_,i)=>({
+    ...task,id:String(i),historical:i<70,room:'chat:'+String(100000+i),deadline:iso(i-69),
+  })),issues:[]};
+  const poll=n=>{const out=planDesk(cfg,state,shift,now+n*MIN,desk,snapshot,sent);
+    out.forEach(m=>sent[m.id]=now+n*MIN);return out;};
+  const [m]=poll(0);assert.match(m.text,/대화 90개/);
+  for(let i=1;i<100;i++)assert.deepEqual(poll(i),[]);
+  desk.tasks.push({...task,id:'new',kind:'payment_check',room:'chat:999999'});
+  const [fresh]=poll(103);
+  assert.match(fresh.text,/입금 확인 1건/);assert.doesNotMatch(fresh.text,/90개|계산서|기한 경과/);
+  desk.tasks.push({...task,id:'later',room:'chat:888888',deadline:iso(135)});
+  assert.deepEqual(poll(105),[]);
+  assert.equal(poll(118).length,1);
+  assert.equal(poll(160).length,1);
+  assert.deepEqual(poll(165),[]);
+});
+test('단순 과거 건은 마감 때도 알리지 않고 긴급 문의는 대기 중에도 즉시 알림',()=>{
+ const state={},sent={},desk={tasks:[{...task,historical:true}],issues:[]};
+ const poll=n=>{const out=planDesk(cfg,state,shift,now+n*MIN,desk,snapshot,sent);
+    out.forEach(m=>sent[m.id]=now+n*MIN);return out;};
+ assert.deepEqual(poll(0),[]);
+ desk.tasks.push({...task,id:'open'});assert.equal(poll(1).length,1);
+ desk.tasks.push({...task,id:'urgent',priority:'p0',kind:'reply_needed'});
+ assert.equal(poll(2).length,1);assert.deepEqual(poll(3),[]);
+ desk.tasks=desk.tasks.slice(0,1);assert.deepEqual(poll(160),[]);
+});
+test('답변 조건이 충족되지 않은 고객 대기 문구는 약속으로 등록하지 않음',()=>{
+ assert.equal(signal(job('결제 수단을 알려주시면 확인하겠습니다. 감사합니다.',true),now,cfg.roster),undefined);
+ assert.equal(signal(job('거래 내역을 확인하고 안내드리겠습니다.',true),now,cfg.roster).p_origin,'promise');
+});
+
+test('발신 대화는 같은 방·같은 미리보기·복구된 발신 위치까지 일치해야 분리',()=>{
+  const text='감독님 안녕하세요. 빌리지입니다. 월말 정산 내역을 안내합니다.';
+  const row={id:'one',origin:'work',source:'capture-reconciliation:dom-abcdef',room:'chat:123456',version:2,opened:iso(-20)};
+  const preview={customerName:'고객',roomKey:row.room,previewText:'중요 고객 '+text+' 오후 5:00'};
+  const events=new Map([['dom-abcdef',preview]]);
+  const j=job(text,true), ev=j.local_context.turn_internal.snapshot.navigation.conversation_evidence;
+  ev.hint_matched=true;
+  const run=()=>reviewObservations([row],[j],events);
+  assert.deepEqual(run(),[{p_id:'one',p_version:2,p_source:row.source,p_reason:'outgoing'}]);
+  ev.messages[0].layout.left=55;assert.deepEqual(run(),[]);
+  ev.messages[0].layout.left=900;ev.hint_matched=false;assert.deepEqual(run(),[]);
+  ev.hint_matched=true;j.room_key='chat:987654';assert.deepEqual(run(),[]);
+  j.room_key=row.room;ev.messages[0].text='고객의 실제 새 주문';assert.deepEqual(run(),[]);
+});
+test('같은 방의 다른 회신과 자동 안내는 원래 문의를 지우지 않음',()=>{
+ const j=job('렌즈도 대여 가능한가요?'),ev=j.local_context.turn_internal.snapshot.navigation.conversation_evidence;
+ ev.messages.unshift({text:'새 대화'},{text:'문의드려요'});
+ const row={id:'one',source:'channel:'+signal(j,now,cfg.roster).p_key,origin:'channel',room:j.room_key,version:1,opened:iso(-1)};
+ const next=structuredClone(j);next.created_at=iso(-1);
+ const seq=next.local_context.turn_internal.snapshot.navigation.conversation_evidence.messages;
+ seq.push({text:'영업시간 외 자동응답입니다.',layout:{left:880,right:1260,viewport_width:1280}});
+ const run=()=>reviewObservations([row],[j,next],new Map());
+ assert.deepEqual(run(),[]);seq.at(-1).text='네, 가능합니다.';assert.equal(run()[0].p_reason,'answered');
+ seq[2].text='다른 문의';assert.deepEqual(run(),[]);
 });
