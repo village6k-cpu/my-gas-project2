@@ -185,3 +185,50 @@ test('사진과 입금은 거래가 하나로 확인될 때만 같은 카톡에 
  d.cards.push(card('chat:654321',4));
  const both=deskRows(d,'',[]);assert.equal(both.visible.length+both.checks.length,4);
 });
+
+test('슬랙 업무 링크는 권한 확인 후 해당 방에서 정확한 한 건만 펼친다',async()=>{
+  const id='fa0e6257-4156-4dc5-9d54-74ba99978716', room='chat:123456';
+  let record={room,phase:'ready',lane:'staff',next_at:null}, user={id:'member'},member=true;
+  const calls=[];
+  const db={
+    from(table){assert.equal(table,'service_tasks');return {
+      select(){return this},eq(k,v){assert.equal(k,'id');assert.equal(v,id);return this},
+      maybeSingle:async()=>({data:record})
+    }},
+    rpc:async(_,args)=>{
+      calls.push(args);
+      if(!member)return {error:{code:'42501'}};
+      const brief={...workingInbox,manager:false};
+      if(args.p_view==='brief')return {data:brief};
+      return {data:{...brief,total:4,count:7,repairs:[{issue_id:id,trade_id:tid}],cards:[
+        {room:room+'0',steps:[job('other',{title:'다른 고객'})]},
+        {room,steps:[job('same',{title:'다른 일'}),job(id,{title:'이지원 · 견적서 발송 확인',actor:'lee'})]}
+      ]}};
+    }
+  };
+  const {GET}=load('app/api/follow-ups/desk/route.ts',{
+    'next/server':{NextResponse:Response},'@/lib/server/inventoryAuditAuth':{isInventoryOwner:()=>false},
+    '@/lib/server/authCache':{getAuthedUser:async()=>user},'@/lib/server/inventoryAuditDb':{getInventoryAuditServiceClient:()=>db}});
+  const read=(s='task='+id)=>GET({nextUrl:new URL('https://test.invalid/?'+s)});
+  const data=await (await read()).json();
+  assert.equal(calls.at(-1).p_search,room);assert.equal(calls.at(-1).p_actor,'member');
+  assert.equal(data.cards.length,1);assert.equal(data.cards[0].steps.length,1);
+  assert.equal(data.cards[0].steps[0].id,id);assert.deepEqual(data.repairs,[]);
+  const {LinkedCard}=load('components/ServiceDesk.tsx',{
+    './IncidentView':incident,'./ViewHeader':{},'./FieldQuality':{},'./BankCheck':{BankCheck:()=>null},
+    './icons':{},'@/lib/data/authFetch':{}});
+  const html=d=>renderToStaticMarkup(React.createElement(LinkedCard,{d,open:()=>{}}));
+  assert.match(html(data),/이지원.*견적서 발송 확인/);assert.match(html(data),/처리 완료/);
+  assert.doesNotMatch(html(data),/다른 일|다른 고객/);
+  const repair=await (await read('repair='+id)).json();
+  assert.equal(repair.repairs[0].issue_id,id);assert.deepEqual(repair.cards,[]);
+  record.phase='closed';const closed=await (await read()).json();
+  assert.match(html(closed),/이미 처리/);assert.doesNotMatch(html(closed),/버튼|<button|이지원/);
+  record.phase='waiting';record.next_at='2027-01-02T05:00Z';assert.match(html(await (await read()).json()),/대기/);
+  record.lane='decision';assert.doesNotMatch(html(await (await read()).json()),/이지원|대기|다른 일/);
+  record=null;assert.doesNotMatch(html(await (await read()).json()),/다른 고객|다른 일|이지원/);
+  assert.equal((await read('task=incorrect')).status,400);
+  assert.equal((await read('task='+id+'&repair='+id)).status,400);
+  member=false;assert.equal((await read()).status,403);
+  user=null;assert.equal((await read()).status,401);
+});

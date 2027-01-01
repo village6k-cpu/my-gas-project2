@@ -1,5 +1,6 @@
 "use client";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { authFetch } from "@/lib/data/authFetch";
 import { ChevronRight, Plus, Search, Refresh } from "./icons";
@@ -413,7 +414,53 @@ export function DeskList({ d, search, open, incidents=[], review=()=>{}, page=0 
     </details>}
   </div>;
 }
-export function ServiceDesk({ active, initial }: { active: boolean; initial:string }) {
+type LinkedInbox = Inbox & {linkedState?:"closed"|"waiting"|"unavailable";nextAt?:string};
+
+export function LinkedCard({d,open}:{d:LinkedInbox;open:Open}) {
+  const card=d.cards[0], t=card?.steps[0], repair=d.repairs[0];
+  if (d.linkedState==="closed") return <p role="status">이미 처리된 업무입니다. 다시 처리할 필요가 없어요.</p>;
+  if (d.linkedState==="waiting") return <p role="status">대기 중인 업무입니다. {stamp(d.nextAt)}에 다시 확인해 주세요.</p>;
+  if (repair) return <AttentionRow group={{key:repair.issue_id,trade:repair.trade_id,repairs:[repair]}} review={()=>{}} />;
+  if (!t) return <p role="status">현재 열 수 없는 업무입니다. 전체 목록에서 남은 일을 확인해 주세요.</p>;
+  return <>
+    <h2 className="break-words text-lg font-bold">{taskName(t)}</h2>
+    <div className="mb-4 mt-1 flex flex-wrap gap-2 text-xs text-ink-mute">
+      {t.tid && <span>{t.tid}</span>}<When t={t} d={d}/>
+    </div>
+    {!d.manager && (!working(d)||d.who!==t.actor) &&
+      <p className="mb-3 text-sm text-ink-soft">현재 담당 근무자만 처리할 수 있어요.</p>}
+    <TaskRow t={t} d={d} room={card.room} open={open} />
+  </>;
+}
+
+function LinkedDesk({params,active}:{params:string;active:boolean}) {
+  const [edit,setEdit]=useState<Editor>(), [saved,setSaved]=useState(false);
+  const {data:d,error,busy,load}=useInbox<LinkedInbox>(params,active&&!edit);
+  return <div className="safe-top min-h-screen bg-paper pb-24">
+    <ViewHeader title="후속업무">
+      <button className="tap min-h-11 text-sm" disabled={busy} onClick={()=>void load()}>새로고침</button>
+    </ViewHeader>
+    <main className="mx-auto max-w-2xl px-3 pt-4">
+      <section className="rounded-2xl bg-white p-5 text-sm ring-1 ring-line">
+        {saved && <p role="status" className="mb-3 font-semibold text-checkin-fg">처리 기록을 저장했습니다.</p>}
+        {error ? <p role="alert">{error}</p> : !d || (saved && busy) ? <p>업무 확인 중…</p> :
+          <LinkedCard d={d} open={(action,task,room)=>{setSaved(false);setEdit({action,task,room,key:crypto.randomUUID()});}}/>}
+      </section>
+      <Link href="/follow-ups" replace className="tap mt-3 flex min-h-12 items-center justify-center rounded-xl bg-white text-sm font-bold text-brand-700 ring-1 ring-line">전체 후속업무 보기</Link>
+    </main>
+    {edit && <Entry edit={edit} close={()=>setEdit(undefined)} saved={()=>{setSaved(true);setEdit(undefined);}}/>}
+  </div>;
+}
+
+export function ServiceDesk({active,initial}:{active:boolean;initial:string}) {
+  const q=useSearchParams();
+  const keys=new URLSearchParams();
+  for(const k of ["task","repair"]) for(const v of q.getAll(k)) keys.append(k,v);
+  const params=keys.toString();
+  return params ? <LinkedDesk key={params} params={params} active={active}/> : <InboxList active={active} initial={initial}/>;
+}
+
+function InboxList({ active, initial }: { active: boolean; initial:string }) {
   const [view,setView] = useState(initial), [q,setQ] = useState(""), [search,setSearch] = useState(""), [page,setPage] = useState(0);
   const [edit,setEdit] = useState<Editor>(), [notice,setNotice] = useState("");
   const [finding,showSearch] = useState(false), [more,showMore] = useState(false);
