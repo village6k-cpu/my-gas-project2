@@ -36,6 +36,7 @@ const { ScheduleCard } = component('ScheduleCard.tsx', {
   },
   '@/lib/data/store': { ensureTradePhotos() {}, setKakaoConversationChecked() {}, toggleReturn() {}, toggleSetup() {} },
   './TradeNotes': { TradeNotes },
+  './PickupIdentity': { PickupIdentity: Empty, usePickupIdentity: t => ({blocked: t.idRequired}) },
   ...Object.fromEntries(['FieldQuality', 'CustomerContinuity', 'ReturnOwner', 'HandoverChecklist', 'RiskPanel', 'PhotoStrip', 'PaymentControls', 'MyReservationLinkButton', 'CustomerSheet', 'TradeActions'].map(name => [`./${name}`, { [name]: Empty }])),
   './FieldQuality': { FieldQuality: ({initialSection}) => '현장도구-' + initialSection },
   './CustomerContinuity': { CustomerContinuity: () => '대여이력패널' },
@@ -84,6 +85,13 @@ test('메모는 HTML이 아닌 원문 텍스트로 렌더링된다', () => {
 
 for (const tab of ['checkout', 'checkin']) {
   const completionButton = (html) => html.match(/<button\b[^>]*>(?:(?!<\/button>)[\s\S])*<\/button>/g).find(button => button.includes('반출 완료') || button.includes('반납 완료') || button.includes('수량 확인 후 반납완료'));
+  test(`${tab}: 신분증 미확인은 새 반출만 막고 반납과 완료 취소는 유지한다`, () => {
+    for (const setupDone of [false, true]) {
+      const data = { ...trade, setupDone, noteCheckout: '', noteCheckin: '', idRequired: true };
+      const html = render(ScheduleCard, { trade: data, date: '2026-10-16', tab });
+      assert.equal(completionButton(html).includes('disabled=""'), tab === 'checkout' && !setupDone);
+    }
+  });
   test(`${tab}: 전체메모를 확인하기 전에는 완료할 수 없다`, () => {
     const html = render(ScheduleCard, { trade, date: '2026-10-16', tab });
     assert(html.includes('위 메모를 확인했습니다'), '메모 확인 체크가 필요하다');

@@ -426,11 +426,16 @@ async function callPost(req: NextRequest) {
   const packingToken = createHash("sha256").update(`${action}:${String(payload.tid ?? "")}:${String(payload.mutationId || randomUUID())}`).digest("hex");
   try {
     if (completionAction) {
-      const { data, error } = await getInventoryAuditServiceClient().rpc("lock_packing_completion", {
+      const lock = action === "toggleSetup" && completionDoneValue(payload.done)
+        ? "lock_checked_checkout" : "lock_packing_completion";
+      const { data, error } = await getInventoryAuditServiceClient().rpc(lock, {
         p_trade_id: String(payload.tid ?? ""), p_kind: action === "toggleSetup" ? "setup" : "return",
         p_done: completionDoneValue(payload.done), p_token: packingToken,
       });
       if (error) {
+        if (error.code === "P1001") {
+          return NextResponse.json({ error: error.message, retryable: false, code: "PICKUP_ID_REQUIRED" }, { status: 409 });
+        }
         const rejected = ["P0001", "P0002", "22P02"].includes(error.code);
         return NextResponse.json({ error: error.message, retryable: !rejected, code: error.code === "55P03" ? "BUSY" : rejected ? "PACKING_INCOMPLETE" : "REMOTE_RETRY" }, { status: rejected ? 409 : 503 });
       }

@@ -12,6 +12,7 @@ import { MyReservationLinkButton } from "./MyReservationLinkButton";
 import { CustomerSheet } from "./CustomerSheet";
 import { Check, ChevronRight, Phone } from "./icons";
 import { ReturnOwner } from "./ReturnOwner";
+import { PickupIdentity, usePickupIdentity } from "./PickupIdentity";
 import { TradeNotes } from "./TradeNotes";
 import { TradeActions } from "./TradeActions";
 import { FieldQuality } from "./FieldQuality";
@@ -153,6 +154,8 @@ export const ScheduleCard = memo(function ScheduleCard({
   const completionRecorded = isCheckout ? trade.setupDone : trade.returnDone;
   const alreadyReturned = returnTask && (trade.returnDone || trade.contractStatus === "반납완료");
   const memoBlocked = !completionRecorded && (editingNotes || (hasNotes && !notesChecked));
+  const identity = usePickupIdentity(trade, !internalOnly);
+  const identityBlocked = isCheckout && !trade.setupDone && identity.blocked;
   const exceptions = returnTask ? returnExceptions(trade) : [];
 
   useEffect(() => { setAcknowledgedNotes(null); }, [notesKey, completionRecorded]);
@@ -171,7 +174,7 @@ export const ScheduleCard = memo(function ScheduleCard({
   const overdue = !trade.returnDone && new Date(trade.returnAt) < new Date(`${date}T00:00:00`);
 
   async function handleDoneToggle() {
-    if (memoBlocked || completing) return;
+    if (memoBlocked || completing || identityBlocked) return;
     if (isCheckout) {
       setCompleting(true); setCompletionError("");
       try {
@@ -264,6 +267,8 @@ export const ScheduleCard = memo(function ScheduleCard({
         </div>}
       </div>
 
+      <PickupIdentity trade={trade} identity={identity} />
+
       <div className="px-4 pl-5 pt-3">
         {returnTask ? (
           <div className="space-y-2 rounded-xl bg-paper p-3 text-sm leading-relaxed text-ink">
@@ -340,7 +345,7 @@ export const ScheduleCard = memo(function ScheduleCard({
         <button
           type="button"
           onClick={handleDoneToggle}
-          disabled={memoBlocked || completing || alreadyReturned || scheduling}
+          disabled={memoBlocked || completing || alreadyReturned || scheduling || identityBlocked}
           aria-describedby={memoBlocked ? memoHelpId : undefined}
           className={`tap flex flex-1 items-center justify-center gap-2 rounded-xl py-2.5 text-[14px] font-bold ring-1 disabled:cursor-not-allowed disabled:opacity-50 ${
             done
