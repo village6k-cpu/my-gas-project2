@@ -18,7 +18,7 @@ function load(file, mocks) {
 const incident = load("components/IncidentView.tsx", {
   "@/components/ViewHeader":{}, "@/components/icons":{}, "@/lib/data/authFetch":{},
 });
-const { groupCards, DeskList, deskRows } = load("components/ServiceDesk.tsx", {
+const { groupCards, DeskList, deskRows, TaskRow, Entry, taskName } = load("components/ServiceDesk.tsx", {
   "./IncidentView":incident, "./ViewHeader": {}, "./FieldQuality": {FieldQuality:()=>React.createElement("button",null,"고장 기록")}, "./BankCheck": {BankCheck:()=>null}, "./icons": { ChevronRight: () => null }, "@/lib/data/authFetch": {},
 });
 
@@ -141,4 +141,47 @@ test("사건 조회·처리 권한이 없으면 원본 DB에 접근하지 않는
   assert.equal((await api.POST(req)).status,403);
   req.nextUrl.searchParams.set("access","only");
   assert.deepEqual(await (await api.GET(req)).json(),{canReview:false});
+});
+
+const workingInbox={view:'staff',who:'lee',display:'근무자',names:{lee:'직원'},now:'2027-01-01T09:00+09:00',
+ shift:{staff:'lee',begins:'2027-01-01T07:00+09:00',ends:'2027-01-01T12:00+09:00'}};
+const captureTask=job('one',{title:'고객(장비 관련 메모) 대화 처리 누락 확인',kind:'human_review',actor:'lee',
+  detail:'대화 본문 확인에 실패해 자동 처리가 완료되지 않았습니다.'});
+const row=t=>renderToStaticMarkup(React.createElement(TaskRow,{t,d:workingInbox,room:'chat:123456',open:()=>{}}));
+const modal=(task,action)=>renderToStaticMarkup(React.createElement(Entry,{edit:{task,action,key:'entry'},close:()=>{},saved:()=>{}}));
+test('카톡 누락은 할 일과 이미 확인한 경우가 바로 보이고 간단한 사유로 저장 가능',()=>{
+ assert.match(taskName(captureTask),/고객.*예약·변경 요청 확인/);
+ assert.doesNotMatch(taskName(captureTask),/장비 관련 메모|누락/);
+ const html=row(captureTask);
+ assert.match(html,/카톡 열기/);assert.match(html,/예약.*변경/);
+ assert.match(html,/이미 처리됨/);assert.match(html,/다음 근무 인계/);
+ const form=modal(captureTask,'checked');
+ assert.doesNotMatch(form,/10자|minLength="10"/);
+ assert.match(form,/카톡과 예약 내역 일치 확인/);
+ assert.match(form,/빌리지 발신 안내 확인/);
+ assert.match(form,/type="button"/);
+ assert.match(modal({...captureTask,refs:['a','b']},'checked'),/전부 대조/);
+});
+test('견적서, 계산서, 입금은 해당 업무에 맞는 안내와 처리 경로만 제공',()=>{
+ const task={...captureTask,title:'고객 Hermes 결과 확인 필요',detail:'권위 있는 document receipt가 없습니다.',kind:'reply_needed'};
+ assert.match(taskName(task),/견적서.*발송/);
+ assert.doesNotMatch(taskName(task),/Hermes/);
+ const invoice={...captureTask,title:'계산서 발행',kind:'tax_invoice'};
+ assert.match(row(invoice),/계산서 처리/);
+ assert.doesNotMatch(row(invoice),/>처리 완료</);
+ assert.match(modal(invoice,'checked'),/기발행/);
+ const bank={...captureTask,kind:'payment_check',title:'입금 확인',bank:true};
+ assert.match(row(bank),/원장/);
+ assert.doesNotMatch(modal(bank,'checked'),/빌리지 발신|기발행|입금 완료 확인/);
+ assert.doesNotMatch(row({...captureTask,actor:'jang'}),/<button[^>]*>이미 처리됨/);
+});
+
+test('사진과 입금은 거래가 하나로 확인될 때만 같은 카톡에 배치하고 각각의 처리는 보존',()=>{
+ const card=(room,n)=>({room,steps:[job(n,{tid:'270101-001'})]});
+ const d={...workingInbox,cards:[card('chat:123456',1),card('accessory-photo:270101-001',2),card('bank:123',3)],repairs:[]};
+ const rows=deskRows(d,'',[]);
+ assert.equal(rows.visible.length,1);assert.equal(rows.visible[0].card.steps.length,3);
+ assert.equal(d.cards[0].steps.length,1);
+ d.cards.push(card('chat:654321',4));
+ const both=deskRows(d,'',[]);assert.equal(both.visible.length+both.checks.length,4);
 });

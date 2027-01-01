@@ -71,12 +71,13 @@ export function DeskBanner(){
 }
 
 type Editor={action:string;task?:Task;room?:string;key:string};
-function Entry({edit,close,saved}:{edit:Editor;close:()=>void;saved:()=>void}){
+export function Entry({edit,close,saved}:{edit:Editor;close:()=>void;saved:()=>void}){
   const {action:a,task:t}=edit;
   const [note,setNote]=useState(""),[time,setTime]=useState(""),[room,setRoom]=useState(edit.room||""),
     [title,setTitle]=useState(""),[tid,setTid]=useState(t?.tid||""),[all,setAll]=useState(false),
     [error,setError]=useState(""),[busy,setBusy]=useState(false);
   const lock=useRef(false);
+  const presets=t?choices(t,a):[];
   const timed=["create","interim","wait"].includes(a);
   const merged=["done","checked"].includes(a)&&(t?.refs?.length||0)>1;
   const next=time?new Date(time+":00+09:00"):null;
@@ -104,9 +105,13 @@ function Entry({edit,close,saved}:{edit:Editor;close:()=>void;saved:()=>void}){
         <input className={input} required={a==="invoice"} placeholder="카톡 대화방 번호 또는 주소" value={room} onChange={e=>setRoom(e.target.value)}/>
         <input className={input} required={a==="invoice"} placeholder={a==="invoice"?"거래번호 필수":"거래번호 260101-001 (있으면 입력)"} value={tid} onChange={e=>setTid(e.target.value)}/>
       </>}
-      <p>{a==="decision"?"대표 판단이 필요한 사유와 제안을 함께 적어 주세요.":a==="checked"?"대화·원장을 확인한 근거와 기발행, 중복, 취소 등 사유를 10자 이상 적어 주세요.":a==="handover"?"진행한 조치와 남은 일, 약속한 시각을 적어 주세요. 기존 기한이 유지됩니다.":a==="interim"?"고객에게 직접 안내한 뒤 저장하세요. 자동 발송되지 않습니다.":a==="done"?"무엇을 처리했고 어떻게 확인했나요?":a==="wait"?"다음에 확인할 내용을 적어 주세요.":"진행 상황과 남은 일을 적어 주세요."}</p>
-      <textarea className={input} rows={3} required minLength={a==="checked"?10:a==="decision"||a==="interim"?8:a==="done"||a==="invoice"?6:3} maxLength={550}
-        aria-label="조치 내용" placeholder={a==="done"?"예) 요청한 견적서 카톡 전달 확인":undefined} value={note} onChange={e=>setNote(e.target.value)}/>
+      <p>{a==="decision"?"대표 판단이 필요한 사유와 제안을 함께 적어 주세요.":a==="checked"?(presets.length?"확인한 결과를 고르거나 직접 적어 주세요.":t?.bank?"거래번호와 확인 결과를 적어 주세요. 중복·취소라면 사유도 남겨 주세요.":"무엇을 확인했는지 간단히 적어 주세요."):a==="handover"?"진행한 조치와 남은 일, 약속한 시각을 적어 주세요. 기존 기한이 유지됩니다.":a==="interim"?"고객에게 직접 안내한 뒤 저장하세요. 자동 발송되지 않습니다.":a==="done"?"무엇을 처리했고 어떻게 확인했나요?":a==="wait"?"다음에 확인할 내용을 적어 주세요.":"진행 상황과 남은 일을 적어 주세요."}</p>
+      {presets.length>0&&<div className="flex flex-wrap gap-2">
+        {presets.map(result=><button type="button" key={result} aria-pressed={note===result}
+          disabled={busy} className={note===result?primary:style} onClick={()=>{setNote(result);setError("");}}>{result}</button>)}
+      </div>}
+      <textarea className={input} rows={presets.length?2:3} required minLength={a==="checked"?4:a==="decision"||a==="interim"?8:a==="done"||a==="invoice"?6:3} maxLength={550}
+        aria-label="조치 내용" placeholder={a==="checked"?"직접 입력 · 예) 카톡 답변 확인":a==="done"?"처리한 일과 확인 결과":undefined} value={note} onChange={e=>setNote(e.target.value)}/>
       {timed&&<label>다음 확인 시각 (한국)<input type="datetime-local" className={input+" mt-1 w-full"} required value={time} onChange={e=>setTime(e.target.value)}/></label>}
       {timed&&<div className="flex gap-2">{[10,30,60].map(m=><button type="button" className={style} key={m}
         onClick={()=>setTime(new Date(Date.now()+(540+m)*60000).toISOString().slice(0,16))}>{m}분 후</button>)}</div>}
@@ -114,7 +119,7 @@ function Entry({edit,close,saved}:{edit:Editor;close:()=>void;saved:()=>void}){
       {merged&&<label><input type="checkbox" required checked={all} onChange={e=>setAll(e.target.checked)}/> 묶인 원본 {t?.refs?.length}건을 전부 대조했습니다.</label>}
       {error&&<p role="alert" className="text-attention-fg">{error}</p>}
       <div className="flex justify-end gap-2"><button type="button" className={style} disabled={busy} onClick={close}>닫기</button>
-        <button disabled={busy} className={primary}>{busy?"저장 중…":a==="interim"?"안내 후 저장":labels[a]}</button></div>
+        <button disabled={busy} className={primary}>{busy?"저장 중…":a==="interim"?"안내 후 저장":a==="checked"||a==="done"?"결과 저장":labels[a]}</button></div>
     </form>
   </div>;
 }
@@ -123,8 +128,42 @@ type Card = Inbox["cards"][number];
 type Open = (action: string, task?: Task, room?: string) => void;
 const chat = /^chat:\d{5,26}$/;
 
-function taskName(t: Task) {
+const isCapture=(t:Task)=>t.kind==="human_review" && t.title.endsWith("대화 처리 누락 확인");
+const isDocument=(t:Task)=>t.kind==="reply_needed" && /document receipt/.test(t.detail);
+function guide(t:Task) {
+  if (t.kind==="tax_invoice") return "팝빌에서 기존 발행·전송 상태를 확인하세요. 미발행 건만 계산서 처리에서 진행하세요.";
+  if (t.kind==="payment_check"||t.bank) return "입금 확인에서 거래번호와 입금자명으로 원장을 조회하세요. 금액과 시각까지 맞는 건만 연결하세요.";
+  if (isCapture(t)) return "카톡 열기에서 새 예약·변경 요청이 빠졌는지 확인하세요. 이미 반영됐거나 매장에서 보낸 안내면 ‘이미 처리됨’을 누르세요.";
+  if (isDocument(t)) return "카톡에서 요청한 견적서가 전달됐는지 확인하세요. 안 보낸 건만 발송하세요.";
+  if (/스케줄 결과 사장 확인/.test(t.title)) return "카톡의 대여 날짜·장비와 예약 기록을 비교하세요. 같은 예약은 다시 등록하지 마세요.";
+  if (/계산서 발행 후 전달/.test(t.title)) return "팝빌에서 발행한 계산서가 고객에게 전달됐는지 확인하세요. 재발행하지 마세요.";
+  if (t.kind==="reply_needed") return t.origin==="promise" ? "카톡에서 약속한 내용을 확인하고 고객에게 결과를 알려 주세요." : "카톡을 열어 답변이 빠진 질문에만 답해 주세요.";
+  if (t.kind==="quote_send"||t.kind==="contract_document") return "요청한 문서와 카톡 발송 내역을 대조하고 빠진 문서만 보내세요.";
+  if (t.kind==="damage_repair") return "장비 상태와 수리 기록을 대조하고 다음 사용 가능 여부를 남겨 주세요.";
+  return t.tip && !/권위 있는|Hermes|receipt|자동화|영속화/.test(t.tip) ? t.tip : "고객 요청과 처리 기록을 비교하고 남은 일만 처리하세요.";
+}
+function choices(t:Task,a:string) {
+  if(a==="checked"){
+    if(t.kind==="tax_invoice")return ["팝빌 기발행 및 전달 확인","고객 요청 취소 확인"];
+    if(t.kind==="payment_check"||t.bank)return [];
+    if(isCapture(t))return ["카톡과 예약 내역 일치 확인","빌리지 발신 안내 확인","추가 요청 없음 확인"];
+    if(isDocument(t)||t.kind==="quote_send")return ["카톡 견적서 발송 확인","고객 요청 취소 확인"];
+    if(/계산서 발행 후 전달/.test(t.title))return ["기발행 계산서 전달 확인"];
+    if(t.kind==="reply_needed")return ["카톡 답변 완료 확인","고객 요청 취소 확인"];
+    if(/반납|검수|수량|고장|파손|실물/.test(t.title))return [];
+    if(t.kind==="schedule_check"||t.kind==="reservation_review")return ["카톡과 예약 내역 일치 확인","고객 요청 취소 확인"];
+  }
+  if(a==="done"&&t.kind==="reply_needed"&&!t.bank&&!/계산서/.test(t.title))
+    return isDocument(t)?["요청한 견적서 카톡 발송 완료"]:["카톡 문의 답변 완료"];
+  return [];
+}
+export function taskName(t: Task) {
+  if(isCapture(t))return t.title.replace(/(?:\([^()]*\))?\s*대화 처리 누락 확인$/, " · 예약·변경 요청 확인");
+  if(isDocument(t))return t.title.replace(/Hermes 결과 확인 필요/gi,"· 견적서 발송 확인");
   return t.title.replace(/Hermes 결과 확인 필요/gi, "카톡 답변 확인")
+    .replace(/스케줄 결과 사장 확인 필요/g, "· 예약이 등록됐는지 확인")
+    .replace(/^고객 답변 확인$/, "카톡에 답변이 남았는지 확인")
+    .replace(/^회신 약속 확인$/, "고객에게 약속한 답변 보내기")
     .replace(/예약 자동 대조 · (\d+)건 검토 필요/, "예약 기록 $1건 확인")
     .replace(/ · 반출반납 사진 확인 \(\d{6}-\d{3}\)$/, " · 반출·반납 사진 확인")
     .trim() || "요청 내용 확인";
@@ -153,7 +192,7 @@ export function groupCards(cards: Card[], focus: boolean) {
 function canEnter(d: Brief) {
   return d.manager || (working(d) && d.shift?.staff === d.who);
 }
-function TaskRow({ t, d, open, room }: { t: Task; d: Inbox; open: Open; room: string }) {
+export function TaskRow({ t, d, open, room }: { t: Task; d: Inbox; open: Open; room: string }) {
   const closed = t.phase === "closed", decision = d.view === "decision", legacy = d.view === "legacy";
   const invoice = t.kind === "tax_invoice";
   const allowed = !closed && d.view !== "archive" && (d.manager || (working(d) && d.who === t.actor));
@@ -161,13 +200,17 @@ function TaskRow({ t, d, open, room }: { t: Task; d: Inbox; open: Open; room: st
   const late = Date.parse(t.due) < Date.parse(d.now) + 60000;
   const actions = decision ? [...(main !== "done" && !invoice ? ["done"] : []), "checked"] :
     [...(t.phase === "working" ? [] : ["start"]), ...(late && !legacy ? [] : ["wait"]), "interim",
-      ...(!legacy ? ["handover"] : []), ...(!d.manager ? ["decision"] : []), "checked"];
-  const instructions = t.note || t.detail || t.tip;
+      ...(!legacy ? ["handover"] : []), ...(!d.manager ? ["decision"] : [])];
+  const instructions = closed ? t.note || t.detail : guide(t);
+  const context = (t.note || t.detail || "").trim();
+  const showContext = !closed && context && context!==instructions && context!==t.title &&
+    !/권위 있는|영속화|Hermes|receipt|대화 본문 확인에 실패|수집 화면 기준/.test(context);
   return <div className="space-y-3 pb-4 text-sm leading-relaxed">
     {!closed && t.old && <p className="text-warn-fg">이전 요청입니다. 연락 전에 처리 이력을 확인해 주세요.</p>}
     {instructions && instructions !== t.title && <p className="whitespace-pre-line break-words text-ink-soft">{instructions}</p>}
-    {!closed && invoice && <p className="font-semibold">기존 발행 내역과 전달 여부를 먼저 확인해 주세요.
-      {!d.manager && /입금|수납/.test(t.title+" "+t.detail) && " 입금 확인에서 거래별로 대조하세요."}</p>}
+    {showContext && <p className="whitespace-pre-line break-words text-ink">{context}</p>}
+    {!closed && invoice && !d.manager && /입금|수납/.test(t.title+" "+t.detail) &&
+      <p className="font-semibold">입금 확인에서 거래별로 대조하세요.</p>}
     <div className="flex flex-wrap items-center gap-3 font-bold text-brand-700">
       {chat.test(room) && <a href={"https://business.kakao.com/space/353491/channel/_xhPMls/chats/"+room.slice(5)}
         target="_blank" rel="noopener noreferrer">카톡 열기 ↗</a>}
@@ -177,6 +220,7 @@ function TaskRow({ t, d, open, room }: { t: Task; d: Inbox; open: Open; room: st
     {allowed && <div className="flex flex-wrap items-center gap-2">
       {invoice && !decision && <a className={primary} href={invoices}>계산서 처리</a>}
       {main && <button className={primary} onClick={() => open(main,t)}>{labels[main]}</button>}
+      {!decision && <button className={style} onClick={()=>open("checked",t)}>이미 처리됨</button>}
       <select aria-label="다른 처리 방법" value="" onChange={e => open(e.target.value,t)}
         className="min-h-10 max-w-[7rem] rounded-lg bg-paper px-2 text-[13px] font-semibold text-ink-soft">
         <option disabled value="">기타 처리</option>
@@ -187,7 +231,8 @@ function TaskRow({ t, d, open, room }: { t: Task; d: Inbox; open: Open; room: st
       <summary className="cursor-pointer py-1 font-semibold">{d.names[t.actor] || "배정 전"} · 상세 내용과 이력</summary>
       <div className="mt-1 space-y-2 break-words">
         <p>{t.title}</p>
-        {t.detail && instructions !== t.detail && <p className="whitespace-pre-line">{t.detail}</p>}
+        {t.note && t.note!==instructions && !showContext && <p>{t.note}</p>}
+        {t.detail && instructions !== t.detail && (!showContext || t.detail!==context) && <p className="whitespace-pre-line">{t.detail}</p>}
         {t.tip && instructions !== t.tip && t.tip !== t.detail && <p>{t.tip}</p>}
         <p>{stamp(t.start)} 접수 · {stamp(t.due)} 기한 {t.at && "· "+stamp(t.at)+" 재확인"}</p>
         <p>원본 {t.refs?.length || 1}건　{t.refs?.map(stamp).join(" / ")}</p>
@@ -222,6 +267,8 @@ function Conversation({ card, d, open, selected, toggle }: {
           {task.phase === "working" && <span className="text-brand-700">처리 중</span>}
           {task.kind === "tax_invoice" && !/계산서/.test(task.title) && <span>계산서</span>}
           {task.old && d.view !== "closed" && <span className="text-ink-mute">이전 요청</span>}
+          {task.tid && <span>{task.tid}</span>}
+          {!task.tid&&/수집 화면 기준/.test(task.detail)&&<span>{task.detail.slice(5,16)} 카톡</span>}
           <When t={task} d={d} />
         </span>
       </span>
@@ -249,6 +296,19 @@ type DeskRow = { key:string; card?:Card; alerts:Attention[] };
 export function deskRows(d:Inbox, search:string, incidents:DeskIncident[], page=0) {
   const focus = d.view==="staff" && !search;
   const {main, checks} = groupCards(d.cards,focus);
+  // 카톡 대화가 하나로 확정되는 경우에만 같은 거래의 사진·입금 확인을 함께 표시한다.
+  if (focus) {
+    for (const source of [...main,...checks]) {
+      if (!/^(accessory-photo|bank):/.test(source.room)) continue;
+      const tid=source.steps[0]?.tid;
+      if (!tid || !source.steps.every(t=>t.tid===tid)) continue;
+      const chats=main.filter(c=>chat.test(c.room)&&c.steps.some(t=>t.tid===tid));
+      if (chats.length!==1) continue;
+      const group=main.includes(source)?main:checks;
+      group.splice(group.indexOf(source),1);
+      chats[0].steps.push(...source.steps);
+    }
+  }
   const attention = new Map<string,Attention>();
   const byTrade = new Map<string,DeskRow>();
   const rows = (cards:Card[]) => cards.map(card => {
@@ -421,6 +481,8 @@ export function ServiceDesk({ active, initial }: { active: boolean; initial:stri
         {d.view==="staff" && !d.manager && !canEnter(d) && <p className="px-1 text-[13px] text-ink-mute">
           {working(d) ? d.names[d.shift!.staff]+"님 근무 중" : "근무가 시작되면 처리할 수 있습니다."}
         </p>}
+        {d.view==="staff" && canEnter(d) && !search && d.count>0 &&
+          <p className="px-1 text-sm text-ink-soft">위에서부터 하나씩 열어 주세요. 남은 일은 ‘기타 처리’에서 인계할 수 있어요.</p>}
         {notice && <p role="status" className="rounded-lg bg-checkin-bg p-3 text-sm text-checkin-fg">{notice}</p>}
         {d.view==="staff" && d.canReview && ledger.err && <p role="alert" className="text-sm text-attention-fg">{ledger.err} <button className="underline" onClick={ledger.reload}>사건 다시 조회</button></p>}
         {d.view==="staff" && d.canReview && ledger.busy && !ledger.data && <p role="status" className="text-sm text-ink-mute">사건 확인 중…</p>}
@@ -435,7 +497,7 @@ export function ServiceDesk({ active, initial }: { active: boolean; initial:stri
       </>}
     </main>
     {edit && <Entry edit={edit} close={()=>setEdit(undefined)} saved={() => {
-      setEdit(undefined); setNotice(labels[edit.action]+" 기록을 저장했습니다.");
+      setEdit(undefined); setNotice(labels[edit.action]+" 기록을 저장했습니다."); void load();
     }} />}
   </div>;
 }
