@@ -11,6 +11,7 @@ import { createClient } from "@supabase/supabase-js";
 import { normalizePhoneLast8 } from "@/lib/server/phoneNormalize";
 
 export const runtime = "nodejs";
+export const preferredRegion = "icn1";
 
 const SUPA_URL = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -149,9 +150,10 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       if (error) throw error;
       rows = (data ?? []) as Row[];
     } else {
-      const { data, error } = await baseSelect;
-      if (error) throw error;
       const needle = normalizePhoneLast8(rawPhone);
+      if (needle.length !== 8) return lookupJson({ matches: [] });
+      const { data, error } = await baseSelect.ilike("customer_phone", `%${needle.slice(-4)}%`);
+      if (error) throw error;
       rows = ((data ?? []) as Row[]).filter(
         (t) => t.customer_phone && normalizePhoneLast8(t.customer_phone) === needle
       );

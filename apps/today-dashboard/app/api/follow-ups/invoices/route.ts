@@ -3,6 +3,7 @@ import { getAuthedUser } from '@/lib/server/authCache';
 import { InvoiceRequestError, listInvoiceRequests, processInvoiceRequest, searchInvoiceTrades } from '@/lib/server/invoiceRequests';
 
 import { serviceAccess, invoiceAvailable } from '@/lib/server/serviceAccess';
+export const preferredRegion = 'icn1';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 180;
 const json = (body: unknown, status = 200) => NextResponse.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -16,7 +17,11 @@ export async function GET(req: NextRequest) {
     const actor=await serviceAccess(user.id);
     if (!actor) throw new InvoiceRequestError('근무 명부를 확인하세요',403);
     const search = req.nextUrl.searchParams.get('search');
-    return json(search !== null ? await searchInvoiceTrades(search) : await listInvoiceRequests(req.nextUrl.searchParams.get('count') === '1',actor.manager));
+    const view = req.nextUrl.searchParams.get('view');
+    return json(search !== null ? await searchInvoiceTrades(search) : await listInvoiceRequests(
+      req.nextUrl.searchParams.get('count') === '1', actor.manager,
+      view === 'history' || view === 'preview' ? view : 'active',
+    ));
   } catch (error) { return failure(error); }
 }
 export async function POST(req: NextRequest) {

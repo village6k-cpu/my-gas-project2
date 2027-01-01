@@ -261,3 +261,21 @@ test('do not offer another payment if the active approval result is truncated', 
   const h = harness({ receiptCount: 2 });
   await assert.rejects(h.api.getPayablePaymentBalances(['261020-001']), /승인 이력/);
 });
+
+test('only a recent matching phone preview skips GAS. approval rechecks the sheet', async () => {
+  const row = account({observed_at:new Date().toISOString()});
+  const preview = [{trade_id:row.trade_id,amount:row.billed_amount,contract_status:row.contract_status}];
+  const h=harness({accounts:[row],snapshotAccounts:[]});
+  assert.equal((await h.api.getPayablePaymentBalances([row.trade_id],preview)).length,1);
+  assert.equal(h.calls.gas.length,0);
+  assert.equal((await h.api.getPayablePaymentBalances([row.trade_id])).length,0);
+  assert.equal(h.calls.gas.length,1);
+  for(const changes of [{observed_at:null},{observed_at:new Date(0).toISOString()},{needs_projection:true},{billed_amount:15000},{contract_status:'취소'}]) {
+    const stale=harness({accounts:[{...row,...changes}],snapshotAccounts:[]});
+    assert.equal((await stale.api.getPayablePaymentBalances([row.trade_id],preview)).length,0);
+    assert.equal(stale.calls.gas.length,1);
+  }
+  const blocked=harness({accounts:[row],receipts:[receipt({explicit_trade_id:row.trade_id})]});
+  assert.equal((await blocked.api.getPayablePaymentBalances([row.trade_id],preview)).length,0);
+  assert.equal(blocked.calls.gas.length,0);
+});

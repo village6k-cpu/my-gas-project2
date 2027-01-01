@@ -26,7 +26,7 @@ function loadRoute(name, { rows = [], balances = [], recordError, token = 'termi
     '@/lib/server/phoneNormalize': { normalizePhoneLast8: value => String(value).replace(/\D/g, '').slice(-8) },
     '@/lib/server/paymentLedger': {
       paymentLedgerEnabled: () => true,
-      getPayablePaymentBalances: async ids => { calls.balances.push(Array.from(ids)); if (balances instanceof Error) throw balances; return balances; },
+      getPayablePaymentBalances: async (ids, preview) => { calls.preview = preview; calls.balances.push(Array.from(ids)); if (balances instanceof Error) throw balances; return balances; },
       recordFrontPayment: async value => { calls.records.push(JSON.parse(JSON.stringify(value))); if (recordError) throw recordError; return { ok: true, receiptId: 'receipt-1', allocatedAmount: value.tradeId.startsWith('manual-') ? 0 : value.paidAmount }; },
     },
   };
@@ -112,5 +112,15 @@ test('confirm and cancel enforce terminal token before touching receipts and pre
     const missing = loadRoute(name, { token: '' });
     assert.equal((await missing.route.POST(request(name, validBody))).status, 503);
     assert.equal(missing.calls.records.length, 0);
+  }
+});
+
+test('only a phone search can use preview. reservation always forces a fresh check even if phone is present', async () => {
+  const id='261020-001';
+  for (const query of ['phone=01012345678','reservation='+id,'reservation='+id+'&phone=01012345678']) {
+    const {route,calls}=loadRoute('',{rows:[row(id,'미입금')],balances:[unpaid(id)]});
+    assert.equal((await lookup(route,query)).status,200);
+    assert.equal(calls.balances.length,1);
+    assert.equal(!!calls.preview,!query.includes('reservation='));
   }
 });

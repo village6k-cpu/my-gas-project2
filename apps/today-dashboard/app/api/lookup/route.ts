@@ -19,6 +19,7 @@ import { getPayablePaymentBalances, paymentLedgerEnabled } from "@/lib/server/pa
 import { normalizePhoneLast8 } from "@/lib/server/phoneNormalize";
 
 export const runtime = "nodejs";
+export const preferredRegion = "icn1";
 export const dynamic = "force-dynamic";
 export const maxDuration = 90;
 
@@ -175,7 +176,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       // 어떤 표기에서도 연속으로 남는 '끝 4자리' ilike로 서버에서 좁힌 뒤,
       // 최종 확정은 기존과 동일하게 하이픈 제거 끝 8자리 비교로 한다 — 응답 형태 불변.
       const needle = normalizePhoneLast8(rawPhone);
-      if (!needle) return lookupJson({ matches: [] });
+      if (needle.length !== 8) return lookupJson({ matches: [] });
       const tail = needle.slice(-4);
       const { data, error } = await baseSelect
         .ilike("customer_phone", `%${tail}%`)
@@ -195,15 +196,22 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     );
     if (candidates.length === 0) return lookupJson({ matches: [] });
 
-    // Supabase는 검색 인덱스다. 은행 트리거/직접 시트 편집은 동기화가 누락될 수 있어
-    // 결제 대상과 청구액은 매 조회(결제 직전 재조회 포함)마다 정본을 한 번에 읽는다.
+    // 번호로 고르는 화면만 최근 동기화분을 허용한다. 단말은 승인 전에 반드시
+    // reservation으로 금액을 재검증한다. 두 파라미터가 모두 있으면 재검증이 우선이다.
+    const candidateIds = candidates.map(t => t.trade_id);
+    const itemQuery = sb.from("schedule_items").select("trade_id, name, sort")
+      .in("trade_id", candidateIds).order("sort", { ascending: true });
     type PaymentState = {
       found: boolean; canPay: boolean; amount: number | null;
       depositStatus: string; paymentMethod: string;
     };
     const trades: Row[] = [];
-    if (paymentLedgerEnabled()) {
-      const balances = await getPayablePaymentBalances(candidates.map(t => t.trade_id));
+    const ledger = paymentLedgerEnabled();
+    const [itemResult, balances] = await Promise.all([
+      itemQuery,
+      ledger ? getPayablePaymentBalances(candidateIds, reservation ? undefined : candidates) : null,
+    ]);
+    if (balances) {
       const byId = new Map(balances.map(a => [a.trade_id, a]));
       // 잔액 뷰의 반환 순서는 보장되지 않는다. 반출일 내림차순으로 조회한 예약 순서를 유지한다.
       for (const candidate of candidates) {
@@ -236,13 +244,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       return lookupJson({ matches: [] });
     }
 
-    // 5) 품목 조회 (해당 거래들만)
-    const tradeIds = trades.map((t) => t.trade_id);
-    const { data: items, error: itemsErr } = await sb
-      .from("schedule_items")
-      .select("trade_id, name, sort")
-      .in("trade_id", tradeIds)
-      .order("sort", { ascending: true });
+    const { data: items, error: itemsErr } = itemResult;
     if (itemsErr) {
       // 품목 조회 실패는 경고만 — 거래 목록은 그대로 반환
       console.warn("[lookup] schedule_items 조회 실패:", itemsErr.message);

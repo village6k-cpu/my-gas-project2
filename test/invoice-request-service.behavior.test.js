@@ -26,10 +26,13 @@ async function harness(options = {}) {
         calls.claims.push(clone(args));return {data: !options.denied,error:null};
       },
       from: name => {
+        if(name==='trades') return {...query,then(resolve){
+          return Promise.resolve({data:options.issuedLedger?[{trade_id:item.tradeId,proof_type:'세금계산서',issue_status:'발행완료'}]:[],error:null}).then(resolve);
+        }};
         assert.equal(name,'service_links');
         return {...query,then(resolve) {
           const data=(options.listWork||[]).filter(w=>w.state!=='resolved').map(w=>({
-            source_id:w.id,service_tasks:{lane:'staff',phase:'ready',next_at:options.nextAt||null}}));
+            source_id:w.id,service_tasks:{lane:w.lane||'staff',phase:'ready',next_at:options.nextAt||null}}));
           return Promise.resolve({data,error:null}).then(resolve);
         }};
       }
@@ -44,7 +47,7 @@ async function harness(options = {}) {
     if (id.includes('invoice-model')) return m;
     if (id.includes('gasPublic')) return { gasPost: async input => {
       calls.gas.push(clone(input));
-      if (input.action === 'taxInvoiceWorkspace') return { success: true, buyers: [], items: (input.options.targets || input.tids.map(tradeId => ({ key: tradeId, tradeId }))).map(target => ({ ...clone(item), tradeId: target.tradeId, workspaceKey: target.key, ...(target.buyer ? { buyer: target.buyer } : {}) })) };
+      if (input.action === 'taxInvoiceWorkspace') return { success: true, buyers: [], items: (input.options.targets || input.tids.map(tradeId => ({ key: tradeId, tradeId }))).map(target => ({ ...clone(item), ...(options.issuedLedger ? {proofType:'세금계산서',issueStatus:'발행완료',canIssue:false}:{}), tradeId: target.tradeId, workspaceKey: target.key, ...(target.buyer ? { buyer: target.buyer } : {}) })) };
       if (input.dryRun === true) return { success: true, item: { ...clone(item), ...(options.preview || {}) }, ...(options.alreadyIssued ? { alreadyIssued: true } : {}) };
       if (options.timeout) throw Error('network timeout');
       if (options.unknown) return { success: false, outcomeUnknown: true, error: '発行結果確認必要' };
@@ -136,4 +139,27 @@ test('a denied invoice claim never reaches live issuance or marks the job comple
 test('staff invoice list excludes waiting tasks until their scheduled check',async()=>{
   const h=await harness({listWork:[work],nextAt:new Date(Date.now()+3600000).toISOString()});
   assert.equal((await h.api.listInvoiceRequests(true,false)).count,0);
+});
+test('active manager list omits archives and resolved history, preview never issues or reads GAS',async()=>{
+  const h=await harness({listWork:[work,{...work,id:'past',lane:'archive'},{...work,id:'done',state:'resolved'}]});
+  const quick=await h.api.listInvoiceRequests(false,true,'preview');
+  assert.deepEqual(clone(quick.rows.map(r=>r.id)),[work.id]);
+  assert.equal(quick.rows[0].canIssue,false);
+  assert.equal(h.calls.gas.length,0);
+  const full=await h.api.listInvoiceRequests(false,true);
+  assert.equal(full.rows.length,1);
+  assert.equal(h.calls.gas[0].options.targets.length,1);
+  assert.equal((await h.api.listInvoiceRequests(true,true)).count,1);
+  assert.equal((await h.api.listInvoiceRequests(false,true,'history')).rows.length,2);
+});
+test('existing issued ledger with follow-up instructions is separate, a correction remains open',async()=>{
+  for(const [title,expected] of [['고객 계산서 전송 결과 확인',true],['고객 계산서 정정본 확인',false]]){
+    const h=await harness({listWork:[{...work,title,summary:'계산서 재발행하지 마세요.'}],issuedLedger:true});
+    const hint=(await h.api.listInvoiceRequests(false,true,'preview')).rows[0];
+    assert.equal(hint.followOnly,expected);
+    assert.equal(hint.canIssue,false);
+    const r=(await h.api.listInvoiceRequests(false,true)).rows[0];
+    assert.equal(!!r.followOnly,expected);
+    assert.equal(r.canIssue,false);
+  }
 });

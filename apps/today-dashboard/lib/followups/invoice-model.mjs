@@ -35,7 +35,7 @@ export function invoiceRequestRow(work, snapshot = null) {
     conversationUrl: roomId ? 'https://business.kakao.com/space/353491/channel/_xhPMls/chats/' + roomId : null };
 }
 export function invoiceRequestSummary(rows) {
-  const pending = rows.filter(r => !['resolved', 'dismissed'].includes(r.workState) && r.status !== 'issued');
+  const pending = rows.filter(r => !r.followOnly && !['resolved', 'dismissed'].includes(r.workState) && r.status !== 'issued');
   return { total: rows.length, pending: pending.length, ready: pending.filter(r => r.status === 'ready').length,
     needsInfo: pending.filter(r => r.status === 'needs_info').length, issued: rows.filter(r => r.status === 'issued').length };
 }
