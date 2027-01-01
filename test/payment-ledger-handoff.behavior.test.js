@@ -15,7 +15,19 @@ function fixture(overrides={}) {
   let row, release;
   const ready = new Promise(resolve => release=resolve);
   const counts = {refresh:0, gas:0, direct:0};
-  const db = { from(table) {
+  let ticket;
+  const db = {
+    rpc(name,params){
+      assert.equal(name,'open_terminal_revision');
+      ticket=params.p_id;
+      return {abortSignal:async()=>({data:overrides.stage||'offline'})};
+    },
+    from(table) {
+    if(table==='terminal_revision_health' || table==='terminal_revision_checks')return {
+      select(){return this;},eq(){return this;},gte(){return this;},abortSignal(){return this;},
+      maybeSingle:async()=>({data:table==='terminal_revision_health'?null:
+        {id:ticket,trade_id:id,amount:500,contract_status:'예약',checked:true,...overrides.patch}})
+    };
     assert.equal(table,'terminal_lookup_handoff');
     let filters=[],action='select',patch,single=false;
     const chain = {
@@ -121,4 +133,17 @@ test('typical prepared sheet response does not also launch a direct ledger reque
   await job;
   assert.equal(result.source,'prepared');
   assert.equal(h.counts.direct,0);
+});
+
+test('only this tap’s ticket can be used. misses fall back, simultaneous attempts never get a second approval',async()=>{
+  for(const [stage,patch,expected] of [['waiting',{},'revision'],['waiting',{id:'old'},'direct'],
+    ['waiting',{trade_id:'261225-002'},'direct'],['waiting',{checked:false},'direct'],
+    ['waiting',{amount:null},'direct'],['waiting',{contract_status:'취소'},'direct'],
+    ['offline',{},'direct'],['busy',{},'busy']]){
+    const h=fixture({stage,patch});
+    const result=await h.api.checkTerminalReservation(id);
+    assert.equal(result.source,expected);
+    assert.equal(h.counts.direct,expected==='direct'?1:0);
+    if(expected==='busy')assert.equal(result.balances.length,0);
+  }
 });
