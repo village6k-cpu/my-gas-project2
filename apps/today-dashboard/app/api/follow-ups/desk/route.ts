@@ -22,6 +22,46 @@ export async function GET(req:NextRequest) {
      ||search.length>70||!Number.isInteger(page)||page<0||page>3000) return bad();
   try {
     const db = getInventoryAuditServiceClient();
+    // 알림에는 식별자 하나만 전달한다. 열 때마다 현재 소속과 권한으로 다시 조회한다.
+    const targets = [...q.getAll("task"), ...q.getAll("repair")];
+    if (targets.length) {
+      if (targets.length !== 1 || !uuid.test(targets[0])) return bad();
+      const id = targets[0].toLowerCase();
+      const inbox = (v:string, room="") => db.rpc("service_inbox", {
+        p_actor:user.id, p_view:v, p_page:0, p_search:room,
+      });
+      const {data:brief,error} = await inbox("brief");
+      if (error) return reject(error.code,error.message);
+      if (!brief?.who) return reject("","");
+      const empty={...brief,view:"staff",count:0,total:0,cards:[],repairs:[]};
+      const unavailable=()=>reply({...empty,linkedState:"unavailable"});
+      if (q.has("repair")) {
+        const result=await inbox("staff");
+        if (result.error) return reject(result.error.code,result.error.message);
+        const repair=result.data?.repairs?.find((r:{issue_id:string})=>r.issue_id===id);
+        return repair ? reply({...empty,repairs:[repair]}) : unavailable();
+      }
+      const item=await db.from("service_tasks").select("room,lane,phase,next_at").eq("id",id).maybeSingle();
+      if (item.error) return reject(item.error.code,item.error.message);
+      const t=item.data;
+      if (!t || !(t.lane==="staff" || (t.lane==="decision" && brief.manager))) return unavailable();
+      if (t.phase==="closed") return reply({...empty,linkedState:"closed"});
+      if (t.next_at && Date.parse(t.next_at)>Date.parse(brief.now))
+        return reply({...empty,linkedState:"waiting",nextAt:t.next_at});
+      // The room lookup is a substring search. Never return a sibling step or a similar room.
+      const term=t.room.slice(0,70);
+      for (let i=0; i<=3000; i++) {
+        const part=await db.rpc("service_inbox",{p_actor:user.id,p_view:t.lane,p_search:term,p_page:i});
+        if (part.error) return reject(part.error.code,part.error.message);
+        const data=part.data;
+        if (data?.who!==brief.who || data.view!==t.lane) return unavailable();
+        const card=data.cards.find((c:{room:string})=>c.room===t.room);
+        const task=card?.steps.find((s:{id:string})=>s.id===id);
+        if (task) return reply({...empty,view:t.lane,count:1,total:1,cards:[{room:t.room,steps:[task]}]});
+        if (card || !data.cards.length || (i+1)*18>=data.total) break;
+      }
+      return unavailable();
+    }
     const read = (index: number) => db.rpc("service_inbox", {
       p_actor: user.id, p_view: view, p_page: index, p_search: search,
     });

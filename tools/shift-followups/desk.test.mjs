@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 const now=Date.parse('2026-12-30T07:00:00+09:00');
 const iso=n=>new Date(now+n*MIN).toISOString();
-const cfg={dashboard:'https://example.invalid',people:{jang:{name:'직원'}},settlements:{after:now-100*MIN,ownerTrades:{}},
+const cfg={bridgeEnv:join(tmpdir(),'no-bridge-fixture-0101'),dashboard:'https://example.invalid',people:{jang:{name:'직원'}},settlements:{after:now-100*MIN,ownerTrades:{}},
  roster:[{days:[1,2,3],start:7,end:10,person:'jang'},{days:[5,6,0],start:7,end:12,person:'lee'}]};
 const job=(text,staff=false,age=12)=>({room_key:'chat:123456',created_at:iso(-age),
   local_context:{turn_internal:{snapshot:{navigation:{conversation_evidence:{capture_integrity:{ok:true},messages:[
@@ -285,4 +285,63 @@ test('예약 회신 약속 뒤 같은 대화에서 직접 확답한 경우만 �
  messages.at(-1).text='아직 확정되지 않았습니다';assert.deepEqual(run(),[]);
  messages.at(-1).text='예약 확정했습니다. 단, 금액은 추후 안내드릴게요';assert.deepEqual(run(),[]);
  messages.at(-1).text='네, 잡아드렸습니다';later.room_key='chat:999999';assert.deepEqual(run(),[]);
+});
+
+test('슬랙은 같은 방의 두 업무도 제목별로 바로 열고, DM 밖으로 대화 원문·연락처를 노출하지 않음',async()=>{
+  const id='f3d470cf-5f6a-4a00-8a05-f525c32cad2e', second='b6f22c20-91a0-45f7-8b95-b156adcbd115';
+  const db=async(table,cols)=> {
+    if(table==='trades')return [{trade_id:'261229-123',customer_name:'홍길동'}];
+    if(table!=='service_queue')return [];
+    assert.ok(cols.split(',').includes('title'));
+    return [{...task,id,title:'홍길동 · 스트랩 포함 여부 답변',kind:'reply_needed',detail:'개인 대화 원문'},
+      {...task,id:second,title:'입금 확인 · 261229-123',kind:'payment_check',trade_id:'261229-123'}];
+  };
+  const d=await deskSnapshot(cfg,false,db);
+  const [m]=planDesk(cfg,{},shift,now,d,snapshot,{});
+  assert.ok(m.text.includes('/follow-ups?task='+id+'|홍길동 · 스트랩 포함 여부 답변>'));
+  assert.ok(m.text.includes('/follow-ups?task='+second+'|홍길동 · 입금 확인'));
+  assert.doesNotMatch(m.text,/chat:|개인 대화 원문/);
+  const [bad]=planDesk(cfg,{},shift,now,{tasks:[{...task,id,title:'김고객 · <@U123> | <!channel> 010-1234-5678 확인'}],issues:[]},snapshot,{});
+  assert.doesNotMatch(bad.text,/<@|<!|010-1234|channel>/);
+});
+test('카톡 자동 생성 건은 같은 방의 표시명과 문의 주제를 쓰며 같은 금액이나 방 이름으로 연결하지 않음',t=>{
+  const base=mkdtempSync(join(tmpdir(),'follow-'));
+  t.after(()=>rmSync(base,{recursive:true,force:true}));
+  writeFileSync(join(base,'jobs.ndjson'),[
+    {roomKey:task.room,customerName:'박고객'},{roomKey:'chat:543211',customerName:'다른고객'}
+  ].map(v=>JSON.stringify(v)).join('\n'));
+  const bridgeEnv=join(base,'bridge.json');writeFileSync(bridgeEnv,JSON.stringify({QUEUE_DIR:base}));
+  const id='52f8da97-d365-4789-a88f-216f3a3ebf68';
+  const e=signal(job('스트랩이 포함되나요? 010-1111-2222'),now,cfg.roster);
+  assert.equal(e.p_title,'고객 답변 확인');
+  const d={tasks:[{...task,id,title:e.p_title,detail:e.p_detail,kind:'reply_needed',origin:'channel'}],issues:[]};
+  const [m]=planDesk({...cfg,bridgeEnv},{},shift,now,d,snapshot,{});
+  assert.match(m.text,/박고객 · 스트랩 포함 여부 답변/);
+  assert.doesNotMatch(m.text,/다른고객|010-|포함되나요/);
+});
+test('마감 때도 한 건마다 별도 링크, 대표 판단과 고장도 정확한 대상만 사용',()=>{
+  const id='6a7a59e7-68c9-4820-a097-681211af5265', issue='cf447c30-9094-4756-91c7-63a35967ab14';
+  const d={tasks:[{...task,id,title:'이고객 · 계산서 이메일 확인'}],issues:[{issue_id:issue,trade_id:'261230-002',stage:'고장 접수',due_date:'2026-12-30'}]};
+  const st={},sent={}; const [m]=planDesk(cfg,st,shift,now,d,snapshot,sent);sent[m.id]=now;
+  assert.ok(m.text.includes('?repair='+issue+'|'));
+  const [last]=planDesk(cfg,st,shift,now+160*MIN,d,snapshot,sent);
+  assert.ok(last.text.includes('?task='+id+'|이고객'));
+  const [owner]=planDesk(cfg,{},shift,now,{tasks:[{...d.tasks[0],lane:'decision'}],issues:[]},snapshot,{});
+  assert.equal(owner.recipient,'owner');assert.ok(owner.text.includes('?task='+id+'|'));
+});
+
+test('대량 배정과 마감 알림은 각 업무를 딱 한 번만 포함하고 실패한 묶음만 재시도',()=>{
+  const st={shift:{key:shift.key}},sent={};
+  const d={tasks:Array.from({length:90},(_,i)=>({...task,id:'00000000-0000-4000-8000-'+String(i).padStart(12,'0'),
+    room:'chat:'+(100000+i),title:'김예시 · 대여 일정 확인 후 답변',deadline:iso(20)})),issues:[]};
+  const poll=n=>planDesk(cfg,st,shift,now+n*MIN,d,snapshot,sent);
+  const ids=msgs=>msgs.flatMap(m=>Array.from(m.text.matchAll(/\?task=([^|]+)\|/g),m=>m[1])).sort();
+  const all=d.tasks.map(t=>t.id).sort();
+  const first=poll(0);assert.ok(first.length>1);assert.deepEqual(ids(first),all);
+  for(const m of first){assert.ok(m.text.length<3900);sent[m.id]=now;}
+  assert.deepEqual(poll(6),[]);
+  const finals=poll(160);assert.deepEqual(ids(finals),all);
+  for(const m of finals.slice(1))sent[m.id]=now+160*MIN;
+  const retry=poll(161);assert.deepEqual(ids(retry),ids([finals[0]]));
+  sent[retry[0].id]=now+161*MIN;assert.deepEqual(poll(162),[]);
 });

@@ -3,7 +3,7 @@ import {join} from 'node:path';
 import {homedir} from 'node:os';
 import {parseEnv} from 'node:util';
 import {createHash} from 'node:crypto';
-import {MIN,DAY,local,shiftAt,nextShift} from './policy.mjs';
+import {MIN,DAY,local,shiftAt,nextShift,validId} from './policy.mjs';
 import {database} from './sources.mjs';
 
 const hash=s=>createHash('sha256').update(s).digest('hex');
@@ -107,6 +107,15 @@ export async function reconcile(cfg,queue,jobs,send=rpc,db=database(cfg)){
   for(const body of changes)await send(cfg,'service_observe',body);
   return changes.length;
 }
+// Keep the intake title stable: the database uses it to route and deduplicate.
+// Only store a fixed action, never the customer's message or a payment reference.
+const topics=[
+  [/스트랩/,'스트랩 포함 여부 답변'],[/견적/,'견적 요청 확인 후 답변'],
+  [/연장/,'연장 가능 여부 확인 후 답변'],[/취소/,'취소 요청 확인 후 답변'],
+  [/영수증/,'영수증 요청 확인 후 답변'],[/반납/,'반납 문의 답변'],
+  [/픽업|수령|반출/,'수령 문의 답변'],[/가능|재고/,'대여 가능 여부 확인 후 답변'],
+  [/요금|금액|가격/,'대여료 확인 후 답변'],[/예약|일정/,'예약 문의 답변'],
+];
 export function signal(job,now,roster) {
   const ev=job.local_context?.turn_internal?.snapshot?.navigation?.conversation_evidence;
   const audit=job.application?.applied_audit;
@@ -131,10 +140,11 @@ export function signal(job,now,roster) {
   const topic=bank?'입금 대조 확인':promise?'회신 약속 확인':urgent?'긴급 현장 문의 확인':/계산서/.test(txt)?'계산서 문의 확인':'고객 답변 확인';
   // The collector sometimes repeats a snapshot with a new job id. Scope to
   // message context and day so that a later genuine request can be captured.
+  const subject=topic==='고객 답변 확인'&&topics.find(([pattern])=>pattern.test(txt))?.[1];
   const signature=ev.messages.slice(-3).map(x=>[x.message_id,x.text_hash||x.text]);
   return {p_who:null,p_key:hash(JSON.stringify([job.room_key,local(observed).slice(0,10),signature])),
     p_room:job.room_key,p_trade:null,p_title:topic,
-    p_detail:local(observed)+' 수집 화면 기준 · '+(promise?'약속한 내용과 실제 안내 여부를 확인하세요.':'최신 카톡을 대조하세요. 이미 답변했으면 중복 연락하지 마세요.'),
+    p_detail:local(observed)+' 수집 화면 기준 · '+(subject?subject+' · ':'')+(promise?'약속한 내용과 실제 안내 여부를 확인하세요.':'최신 카톡을 대조하세요. 이미 답변했으면 중복 연락하지 마세요.'),
     p_due:new Date(due).toISOString(),p_origin:promise?'promise':'channel',
     readyAt:observed+(urgent||promise?0:10*MIN)};
 }
@@ -185,11 +195,71 @@ export async function capture(cfg,state,now,send=rpc) {
 export async function deskSnapshot(cfg,rotate=true,db=database(cfg)){
   if(rotate) await rpc(cfg,'service_rotate',{});
   const [tasks,issues]=await Promise.all([
-    db('service_queue','id,room,trade_id,kind,phase,lane,assigned,version,opened,next_at,deadline,priority,historical','id',
+    db('service_queue','id,room,trade_id,kind,title,detail,phase,lane,assigned,version,opened,next_at,deadline,priority,historical','id',
       {phase:'neq.closed',lane:'in.(staff,decision)'}),
     db('field_quality_followups','issue_id,trade_id,due_date,stage','issue_id'),
   ]);
+  // Only look up the names of linked trades, never choose a customer by amount.
+  const all=[...tasks,...issues],ids=[...new Set(all.map(t=>t.trade_id).filter(validId))];
+  const byTrade=new Map();
+  for(let i=0;i<ids.length;i+=120){
+    try{
+      const part=await db('trades','trade_id,customer_name','trade_id',{trade_id:'in.('+ids.slice(i,i+120).join(',')+')'});
+      for(const t of part)byTrade.set(t.trade_id,t.customer_name);
+    }catch{ /* Keep the verified trade number if the name lookup is unavailable. */ }
+  }
+  for(const t of all)t.customer=byTrade.get(t.trade_id);
   return {tasks,issues};
+}
+
+// A Slack link label is plain text. Exclude contact details, mentions and free-form notes.
+const compact=s=>String(s||'').normalize('NFC')
+  .replace(/https?:\/\/\S+|www\.\S+|\S+@\S+|<[^>]*>|(?:\+?\d[ .()-]*){8,}/gi,' ')
+  .replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e|<>@&*~_`]/gu,' ').replace(/\s+/g,' ').trim();
+function roomNames(cfg,rows){
+  const names=new Map(),wanted=new Set(rows.map(t=>t.room).filter(k=>/^chat:\d{5,26}$/.test(k)));
+  if(!wanted.size)return names;
+  try {
+    const bridge=cfg.bridgeEnv||join(homedir(),'VillageMigration/20260930-windows/candidate/control/bridge.env.json');
+    const dir=JSON.parse(readFileSync(bridge,'utf8')).QUEUE_DIR;
+    for(const line of readFileSync(join(dir,'jobs.ndjson'),'utf8').split('\n').reverse()){
+      if(!line.includes('customerName'))continue;
+      let e;
+      try{e=JSON.parse(line);}catch{continue;}
+      if(!wanted.has(e.roomKey))continue;
+      const name=compact(e.customerName).split(/[（(]/)[0].trim();
+      if(name)names.set(e.roomKey,name.slice(0,24));
+      wanted.delete(e.roomKey);
+      if(!wanted.size)break;
+    }
+  } catch { /* A missing local capture cannot suppress a live assignment. */ }
+  return names;
+}
+const linkId=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+function actionLabel(t,names){
+  const name=compact(t.customer).split(/[（(]/)[0].trim().slice(0,24)||names.get(t.room);
+  const tid=validId(t.trade_id)?t.trade_id:'';
+  let title=compact(t.title)
+    .replace(/(?:\([^()]*\))?\s*대화 처리 누락 확인$/,' · 카톡 예약·변경 요청 확인')
+    .replace(/Hermes 결과 확인 필요/gi,'카톡 답변 확인')
+    .replace(/스케줄 결과 사장 확인 필요/g,'예약 등록 여부 확인')
+    .replace(/^카톡 확답 · 실제 예약 등록 확인 필요$/,'확답한 예약이 등록됐는지 확인')
+    .replace(/^회신 약속 확인$/,'약속한 답변 보내기')
+    .replace(/^입금 대조 확인$/,'입금 내역과 예약 대조')
+    .replace(/^계산서 문의 확인$/,'계산서 발행 여부 확인 후 답변')
+    .replace(/^긴급 현장 문의 확인$/,'긴급 현장 문의 답변');
+  if(title==='고객 답변 확인')title=topics.find(([,label])=>t.detail?.includes(' · '+label+' · '))?.[1]||'미답변 카톡 확인 후 답변';
+  if(t.issue_id)title='고장 후속 확인 · '+compact(t.stage);
+  if(!title)title=({tax_invoice:'계산서 발행 여부 확인',payment_check:'입금 확인',reply_needed:'카톡 답변'})[t.kind]||'처리 내역 확인';
+  // Curated titles often already start with the full customer name. The chat nickname may differ.
+  const named=/^[가-힣A-Za-z]{2,10} · /.test(title)&&!/^(입금|고장|계산서|예약|카톡|장비|반납|검수) /.test(title);
+  const who=named||(name&&title.includes(name))?'':name||(tid?(title.includes(tid)?'':tid):/^chat:/.test(t.room)?'카톡 표시명 미확인':'');
+  return (who?who+' · ':'')+title.slice(0,65);
+}
+function linkRow(url,t,names){
+  const id=t.issue_id||t.id;
+  if(!linkId.test(id))return '';
+  return '• <'+url+'?'+(t.issue_id?'repair':'task')+'='+id+'|'+actionLabel(t,names)+'>';
 }
 
 export function planDesk(cfg,state,shift,now,{tasks,issues},snap,sent,pending=[]){
@@ -212,7 +282,7 @@ export function planDesk(cfg,state,shift,now,{tasks,issues},snap,sent,pending=[]
     return id;
   };
   const due=t=>!t.next_at||Date.parse(t.next_at)<=now;
-  const own=tasks.filter(t=>t.lane==='decision'&&due(t));
+  const own=tasks.filter(t=>t.lane==='decision'&&t.phase!=='closed'&&due(t)&&!known('owner|'+t.id+'|'+t.version));
   const staff=tasks.filter(t=>t.lane==='staff'&&t.phase!=='closed'&&t.assigned===shift.person&&due(t)&&(!t.historical||t.next_at||t.phase==='working'));
   const today=local(now).slice(0,10);
   const repairs=issues.filter(t=>t.due_date<=today||t.stage!=='촬영 재개 확인');
@@ -230,34 +300,64 @@ export function planDesk(cfg,state,shift,now,{tasks,issues},snap,sent,pending=[]
   const notify=finalCheck||immediate||now-last>=15*MIN;
   const batch=finalCheck?staff:fresh;
   const checks=finalCheck?repairs:newRepairs;
-  const signals=notify?[...fresh.map(firstKey),...newRepairs.map(repairKey)]:[];
-  if(finalCheck)signals.push(prefix+'close');
+  const names=roomNames(cfg,[...own,...(notify?batch:[])]);
   const outstanding=finalCheck?staff.filter(t=>eligible(t,shift)&&
     sent[marks[firstKey(t)]]<=shift.to-30*MIN).map(t=>({
       id:t.id,first:marks[firstKey(t)],deadline:t.deadline,next:t.next_at,kind:t.kind
     })):[];
-  const count=new Set(batch.map(t=>t.room)).size;
-  const summary=[];
-  for(const [name,pred] of [
-    ['입금 확인',t=>t.kind==='payment_check'],['계산서',t=>t.kind==='tax_invoice'],
-    ['카톡 답변',t=>t.kind==='reply_needed'],['예약·장비 등',t=>!['payment_check','tax_invoice','reply_needed'].includes(t.kind)]
-  ]){
-    const n=batch.filter(pred).length;
-    if(n)summary.push(name+' '+n+'건');
-  }
-  if(checks.length)summary.push('고장 확인 '+checks.length+'건');
-  const title=finalCheck?'퇴근 전 남은 일 확인':last?'새로 확인할 일':'근무 시작 · 할 일 확인';
-  const staffId=post(shift.person,signals,[
-    '*'+title+'* · '+cfg.people[shift.person].name+'님'+(count?' · 대화 '+count+'개':''),
-    summary.join(' · '),
-    ...(outstanding.length?['마감 기록 확인 '+outstanding.length+'건 · '+local(shift.to).slice(-5)+'까지']:[]),
-    '<'+url+'|헤이빌리에서 확인하기> · '+(finalCheck?'끝내지 못한 건은 남은 일과 다음 확인 시각을 적어 인계해 주세요.':
-      '위에서부터 열고 필요한 조치를 해 주세요. 이미 처리했다면 확인한 근거만 남겨 주세요.')
-  ].join('\n'));
-  if(finalCheck&&staffId&&state.shift?.key===shift.key)
-    state.shift.deskFinal={notice:staffId,items:outstanding};
-  post('owner',own.map(t=>'owner|'+t.id+'|'+t.version),['🟠 *대표 판단 필요*',
-    '<'+url+'|대표 확인 '+own.length+'건> · 예외 판단 후 결과를 남기면 직원이 후속 처리를 계속합니다.'].join('\n'));
+  // Keep one DM for normal shifts. A large batch has a receipt per part so
+  // retrying one part cannot repeat another or charge staff for a failed send.
+  const sendRows=(rows,owner=false)=>{
+    const key=t=>owner?'owner|'+t.id+'|'+t.version:t.issue_id?repairKey(t):firstKey(t);
+    const closeKey=t=>prefix+'close|'+key(t);
+    const parts=[];
+    let part=[],size=0;
+    for(const t of rows){
+      if(!owner&&finalCheck&&known(closeKey(t)))continue;
+      const line=linkRow(url,t,names);
+      if(part.length&&size+line.length>3300){parts.push(part);part=[];size=0;}
+      part.push({t,line});size+=line.length+1;
+    }
+    if(part.length)parts.push(part);
+    for(const [i,chunk] of parts.entries()){
+      const items=chunk.map(r=>r.t),lines=chunk.map(r=>r.line).filter(Boolean);
+      const signals=items.map(key);
+      const pages=parts.length>1?' ('+(i+1)+'/'+parts.length+')':'';
+      if(owner){
+        post('owner',signals,['🟠 *대표 판단 필요* · '+items.length+'건'+pages,...lines,
+          ...(!lines.length?['<'+url+'?section=decision|대표 확인>']:[])].join('\n'));
+        continue;
+      }
+      if(finalCheck)signals.push(...items.map(closeKey));
+      const count=new Set(items.filter(t=>!t.issue_id).map(t=>t.room)).size;
+      const summary=[];
+      for(const [name,pred] of [
+        ['입금 확인',t=>t.kind==='payment_check'],['계산서',t=>t.kind==='tax_invoice'],
+        ['카톡 답변',t=>t.kind==='reply_needed'],['예약·장비 등',t=>!t.issue_id&&!['payment_check','tax_invoice','reply_needed'].includes(t.kind)],
+        ['고장 확인',t=>!!t.issue_id]
+      ]){
+        const n=items.filter(pred).length;
+        if(n)summary.push(name+' '+n+'건');
+      }
+      const title=finalCheck?'퇴근 전 남은 일 확인':last?'새로 확인할 일':'근무 시작 · 할 일 확인';
+      const remaining=outstanding.filter(r=>items.some(t=>t.id===r.id));
+      const staffId=post(shift.person,signals,[
+        '*'+title+'* · '+cfg.people[shift.person].name+'님'+(count?' · 대화 '+count+'개':'')+pages,
+        ...(items.length===1&&lines.length?[]:[summary.join(' · ')]),
+        ...lines,
+        ...(!lines.length?['<'+url+'|헤이빌리에서 확인하기>']:[]),
+        ...(remaining.length?['마감 기록 확인 '+remaining.length+'건 · '+local(shift.to).slice(-5)+'까지']:[]),
+        ...(finalCheck?['끝내지 못한 일은 ‘기타 처리 → 다음 근무 인계’로 남겨 주세요.']:[])
+      ].join('\n'));
+      if(finalCheck&&staffId&&state.shift?.key===shift.key){
+        const final=state.shift.deskFinal||={items:[]};
+        final.items=final.items.filter(r=>!items.some(t=>t.id===r.id));
+        final.items.push(...remaining.map(r=>({...r,notice:staffId})));
+      }
+    }
+  };
+  if(notify)sendRows([...batch,...checks]);
+  sendRows(own,true);
   for(const k of Object.keys(marks))if(!known(k)&&!state.liveDesk.includes(marks[k])||
     (sent[marks[k]]<now-10*DAY&&/^\d{4}-/.test(k)))delete marks[k];
   return messages;
@@ -287,7 +387,7 @@ export function finishShift(cfg,state,shift,now,desk,sent){
   for(const item of batch.deskFinal?.items||[]){
     const t=open.get(item.id);
     if(t&&eligible(t,shift)&&t.kind===item.kind&&t.deadline===item.deadline&&t.next_at===item.next&&
-      notified(item.first,batch.deskFinal.notice))followups.push({id:t.id,kind:t.kind});
+      notified(item.first,item.notice||batch.deskFinal.notice))followups.push({id:t.id,kind:t.kind});
   }
   const returns=[];
   for(const [id,a] of Object.entries(batch.assigned)){
