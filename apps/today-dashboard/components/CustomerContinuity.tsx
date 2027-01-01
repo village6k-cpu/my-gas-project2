@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { authFetch } from "@/lib/data/authFetch";
 import {
-  dropoffOptions, inquiryKit, pickupOptions, type CustomerContinuityData,
+  dropoffOptions, inquiryKit, pickupOptions, type CustomerContinuityData, type RentalCard,
   type PreviousRental, type RentalPreferences,
 } from "@/lib/domain/customerContinuity";
 
@@ -27,6 +27,77 @@ const line = (items: { name: string; qty: number }[]) => items.map(i => i.name +
 export function CustomerContinuity(props: Props) {
   // A new inquiry or a corrected phone must clear the previous customer's result and edits immediately.
   return <ContinuityPanel key={JSON.stringify([props.tradeId, props.customerName, props.phone])} {...props} />;
+}
+
+function RentalSummary({ card, customer, reload }: { card: RentalCard; customer: Pick<Props, "tradeId" | "phone" | "customerName">; reload: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  async function apply(b: RentalCard["benefits"][number]) {
+    if (busy || !customer.tradeId) return;
+    const amount = b.original ?? card.amount;
+    if (!amount) return;
+    const discount = Math.round(amount * b.rate / 100);
+    if (b.state !== "applying" && !window.confirm(customer.customerName + " · " + customer.tradeId +
+      "\n" + amount.toLocaleString() + "원에서 " + b.rate + "% 할인해 약 " +
+      (amount - discount).toLocaleString() + "원으로 변경합니다.\n계약서와 결제 금액에 반영할까요?")) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      const response = await authFetch("/api/customer/benefit", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...customer, n: b.n, amount, confirmed: true }),
+      });
+      const result = await response.json();
+      if (response.ok && result.applied) {
+        window.dispatchEvent(new Event("pickup-identity-changed"));
+        await reload();
+      } else setMessage(result.error || "적용 결과를 다시 확인하세요.");
+    } catch {
+      setMessage("결제 전 적용 결과를 다시 확인하세요.");
+    } finally { setBusy(false); }
+  }
+  if (card.failed) return <p role="alert">고객DB를 불러오지 못했습니다. 다시 조회해 주세요.</p>;
+  if (card.shared) return <p className="font-bold text-attention-fg">이름·휴대폰 확인 필요 · 혜택 연결 보류</p>;
+  const proof = { card: "학생증 확인", enrollment: "재학증명서 확인", not_student: "비학생" };
+  const date = card.at && new Date(card.at).toLocaleDateString("ko-KR", { timeZone: "Asia/Seoul" });
+  return <section aria-label="이용 기록과 회차 할인" className="space-y-2 rounded-xl bg-white p-3 text-ink ring-1 ring-line">
+    <div className="flex flex-wrap items-baseline justify-between gap-x-2">
+      <strong className="text-[16px]">누적 대여 {card.rentals}회</strong>
+      <span className="font-bold text-brand-700">할인 적립 {card.points}회</span>
+    </div>
+    <p>첫 방문 {card.undated ? "날짜 미상" : card.earliest || "방문 전"}
+      {!!card.earliest && !card.observed && !card.undated && " (대여일 기준)"}
+      {card.last && <span className="text-ink-soft"> · 최근 {card.last}</span>}
+    </p>
+    {!!card.undated && <p className="text-xs text-ink-soft">이전 {card.undated}회는 날짜 기록 없음{card.earliest && " · 가장 이른 기록 " + card.earliest}</p>}
+    <p className={card.missed ? "font-bold text-attention-fg" : "text-ink-soft"}>
+      {card.proof ? <>신분증 확인 · {proof[card.proof]}<br />{date} {card.staff}</>
+        : card.missed ? "신분증·학생 증빙 누락 · 현장 확인 필수" : "신분증·학생 증빙 확인 기록 없음"}
+    </p>
+    <div className="border-t border-line pt-2">
+      <b>{card.next - card.points}회 더 이용하면 {card.nextRate}% 추가 할인</b>
+      <p className="text-xs text-ink-soft">2027년부터 반납·입금 완료 기준 · {card.next}회 달성 시 적립</p>
+    </div>
+    {card.benefits.map(b => {
+      const ready = b.state === "available" && card.canApply && card.amount && card.amount >= b.min;
+      const check = b.state === "applying" && b.trade === customer.tradeId;
+      return <div key={b.n} className="rounded-lg bg-brand-50 p-2.5">
+        <b>{b.n === 1 ? "첫 대여 후 재방문" : b.n + "회 혜택"} · {b.rate}% 추가 할인</b>
+        {b.state === "applied" ? <p>{b.trade} 사용 완료 · {b.final?.toLocaleString()}원</p>
+          : b.state === "applying" ? <p>{b.trade} 반영 확인 중 · 결제 보류</p> :
+          <p>{b.min / 10000}만 원 이상 · {b.state === "later" && b.from + "부터 "}{b.until}까지</p>}
+        {ready && card.amount && <p>예상 할인 {Math.round(card.amount * b.rate / 100).toLocaleString()}원 · 쿠폰 중복 불가</p>}
+        {b.state === "available" && customer.tradeId && !ready &&
+          <p className="text-xs">최소 금액을 충족한 결제 전 예약에서 사용 가능</p>}
+        {(ready || check) && <button type="button" disabled={busy} onClick={() => void apply(b)}
+          className="tap mt-2 min-h-10 w-full rounded-lg bg-brand-600 px-3 font-bold text-white disabled:opacity-50">
+          {busy ? "계약서와 수납 금액 확인 중…" : check ? "적용 결과 다시 확인" : "이 예약에 할인 적용"}
+        </button>}
+      </div>;
+    })}
+    {message && <p role="alert" className="text-attention-fg">{message} <button type="button"
+      onClick={() => void reload()} className="font-bold underline">다시 조회</button></p>}
+  </section>;
 }
 
 function ContinuityPanel({ tradeId, customerName, phone, onUseKit, catalogNames, defaultOpen = false }: Props) {
@@ -86,7 +157,7 @@ function ContinuityPanel({ tradeId, customerName, phone, onUseKit, catalogNames,
         if (open) { setOpen(false); setData(null); setEditing(false); }
         else void load();
       }} className="tap flex min-h-9 w-full items-center justify-between gap-2 text-left text-[13px] font-bold text-brand-700">
-        <span>지난 대여 구성 · 고객 요청</span>
+        <span>이용 횟수·할인 · 지난 대여 구성 · 고객 요청</span>
         <span>{open ? "접기" : "확인하기"}</span>
       </button>
       {open && <div aria-busy={busy} className="space-y-2 break-words rounded-xl bg-paper p-3 text-[13px] leading-5 text-ink-soft ring-1 ring-line">
@@ -94,7 +165,8 @@ function ContinuityPanel({ tradeId, customerName, phone, onUseKit, catalogNames,
         {error && <div role="alert" className="font-semibold text-attention-fg">
           {error} <button type="button" disabled={busy} className="tap underline" onClick={() => void load()}>다시 조회</button>
         </div>}
-        {data && data.status !== "ok" && <p>{reasons[data.status]}</p>}
+        {data?.membership && <RentalSummary card={data.membership} customer={{ tradeId, customerName, phone }} reload={load} />}
+        {data && data.status !== "ok" && !(data.status === "none" && data.membership) && <p>{reasons[data.status]}</p>}
         {record && prefs && <>
           {returning && <p className="rounded-lg bg-brand-50 p-2 font-bold text-brand-700">이전 대여 이후 90일 이상 지났습니다. 지난 구성과 미해결 건을 먼저 살피고 이번에 달라진 요청만 확인하세요.</p>}
           {checks.length > 0 && <p className="rounded-lg bg-warn-bg px-2 py-1.5 font-bold text-warn-fg">

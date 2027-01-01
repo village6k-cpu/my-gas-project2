@@ -271,12 +271,23 @@ export async function getPayablePaymentBalances(tids: string[], preview?: PhoneC
   );
   if (!unpaid.length) return [];
   // 배분 대기 중이거나 이미 배분된 승인 모두 차단한다. 다른 예약의 승인은 조회하지 않는다.
-  const result = await db.from("payment_receipt_balances").select("explicit_trade_id", { count: "exact" })
-    .eq("status", "active").in("explicit_trade_id", unpaid.map(a => a.trade_id));
+  // Don't present a stale amount while a coupon write is in flight. Check in
+  // parallel with receipts so the terminal never waits on Sheets for benefits.
+  const ids = unpaid.map(a => a.trade_id);
+  const [result, holds] = await Promise.all([
+    db.from("payment_receipt_balances").select("explicit_trade_id", { count: "exact" })
+      .eq("status", "active").in("explicit_trade_id", ids),
+    db.from("customer_redemptions").select("trade_id,state,final_amount").in("trade_id", ids),
+  ]);
   const approvals = checked(result);
   if (!approvals || approvals.length !== result.count) throw new Error("예약 승인 이력을 확인하지 못했습니다.");
   const blocked = new Set(approvals.map(r => r.explicit_trade_id));
-  return unpaid.filter(a => !blocked.has(a.trade_id));
+  const discounts = new Map(checked(holds)?.map(row => [row.trade_id, row]));
+  return unpaid.filter(a => {
+    const discount = discounts.get(a.trade_id);
+    return !blocked.has(a.trade_id) && (!discount ||
+      (discount.state === "applied" && discount.final_amount === a.billed_amount));
+  });
 }
 export async function ingestPayment(input: Row, actor: string, options: { refresh?: boolean; project?: boolean; auto?: boolean } = {}, db = paymentDb()) {
   if (!["bank", "toss", "front"].includes(input.source) || !String(input.sourceId ?? "").trim()) throw new Error("수납 원본 ID가 필요합니다.");

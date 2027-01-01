@@ -8,8 +8,8 @@ import { isSupabase } from "@/lib/supabase/client";
 const proofs = { card: "학생증", enrollment: "재학증명서", not_student: "비학생" };
 type Proof = keyof typeof proofs;
 type Pending = { status: "pending"; revision: string; student: boolean; missed: boolean; uncertain: boolean };
-type State = Pending | { status: "verified"; proof: Proof; at: string; staff: string | null }
-  | { status: "repeat"; history?: boolean } | { status: "error" };
+type State = { rentals?: number; points?: number; offer?: number } & (Pending | { status: "verified"; proof: Proof; at: string; staff: string | null }
+  | { status: "repeat"; history?: boolean } | { status: "error" });
 const url = "/api/checkout/identity";
 const changed = "pickup-identity-changed";
 const queue = new Map<string, Set<(v: State) => void>>();
@@ -148,9 +148,13 @@ function CheckForm({ tradeId, pending, identity, afterPickup }: {
 export function PickupIdentity({ trade, identity }: { trade: Trade; identity: Identity }) {
   const { state } = identity;
   if (!identity.active) return null;
-  if (state?.status === "repeat") return state.history && !trade.setupDone
-    ? <p className="mx-5 mt-2 text-[12px] font-semibold text-ink-soft">재방문 · 과거 이용 기록과 이름·연락처 일치</p>
-    : null;
+  if (state?.status === "repeat") return !trade.setupDone && (state.history || state.rentals !== undefined)
+    ? <p className="mx-5 mt-2 text-[12px] font-semibold text-ink-soft">
+      {state.history ? "재방문 · 과거 이용 기록과 이름·연락처 일치" : "재방문"}
+      {state.rentals !== undefined && <span> · 누적 {state.rentals}회</span>}
+      {state.points !== undefined && <span> · 적립 {state.points}회</span>}
+      {!!state.offer && <strong className="block text-brand-700">추가 {state.offer}% 할인 · 고객명에서 확인</strong>}
+    </p> : null;
   if (!state) return <p className="mx-5 mt-2 text-xs text-ink-mute">방문 이력 확인 중…</p>;
   if (state.status === "error") return <p role="alert" className={panel}>본인 확인 기록 조회 실패
     <button type="button" onClick={identity.retry} className="ml-3 font-bold underline">다시 조회</button></p>;
