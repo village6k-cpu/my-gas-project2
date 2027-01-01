@@ -656,6 +656,7 @@ function handleRequestCore_(e) {
         return jsonResponse(issueTaxInvoiceWorkspace_(postBody));
 
       case "paymentLedgerSnapshot":
+        if (postBody.terminalTicket) return jsonResponse(preparedTerminalSnapshot_(postBody.terminalTicket));
         return jsonResponse(getPaymentLedgerSnapshot_(postBody.tids == null ? null : postBody.tids));
 
       case "paymentLedgerProjection":
