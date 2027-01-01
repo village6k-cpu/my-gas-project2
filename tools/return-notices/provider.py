@@ -17,16 +17,16 @@ TEMPLATE = """안녕하세요. 빌리지 렌탈샵입니다.
 이용해 주셔서 감사합니다."""
 
 
+REVISIT_CODE = "027010000030"
 REVISIT = """안녕하세요. 빌리지 렌탈샵입니다.
 
-고객님이 내 예약에서 신청하신 첫 대여 혜택 안내입니다.
+첫 대여의 반납과 결제가 완료되어 재방문 혜택이 지급되었습니다.
 
 대여번호: #{거래번호}
-혜택: 다음 대여 10% 할인 (최대 2만 원)
+혜택: 다음 대여료 10% 할인 (최대 2만 원)
 사용 기한: #{사용기한}까지
-사용 조건: 1인 1회, 다른 쿠폰과 중복 불가
-
-결제 전에 직원에게 재방문 할인 적용을 요청해 주세요."""
+사용 조건: 본인 1회, 다른 쿠폰과 중복 불가
+적용 방법: 결제 전 직원에게 재방문 할인 요청"""
 
 
 def service(factory=None):
@@ -145,6 +145,21 @@ def matches(t, expected=TEMPLATE):
             and not getattr(t, "emphasizeSubtitle", None))
 
 
+def revisit_status(api, corp):
+    # The list endpoint omits pending and rejected templates. Require the
+    # submitted code, exact body and original channel, even on rejection.
+    try:
+        t = api.getATSTemplate(corp, REVISIT_CODE)
+        if (t.templateCode == REVISIT_CODE and t.plusFriendID == CHANNEL and
+                t.template.replace("\r\n", "\n").strip() == REVISIT and
+                not getattr(t, "btns", None) and not getattr(t, "emphasizeTitle", None)
+                and not getattr(t, "emphasizeSubtitle", None) and not getattr(t, "appendix", None)):
+            return {"2": "pending", "3": "approved", "4": "rejected"}.get(str(t.state), "unknown")
+    except Exception:
+        pass
+    return "unknown"
+
+
 def invoke(api, corp, req):
     if req["op"] == "approved":
         templates = api.listATSTemplate(corp)
@@ -152,8 +167,9 @@ def invoke(api, corp, req):
         pin = payment_template()
         payment = [t.templateCode for t in templates if pin and t.templateCode == pin["code"]
                    and matches(t, pin["body"])]
-        offers = [t.templateCode for t in templates if matches(t, REVISIT)]
-        return {"revisitCode": offers[0] if len(offers) == 1 else None,
+        state = revisit_status(api, corp)
+        return {"revisitCode": REVISIT_CODE if state == "approved" else None,
+                "revisitStatus": state,
                 "code": candidates[0] if len(candidates) == 1 else None,
                 "paymentCode": payment[0] if len(payment) == 1 else None}
     trade = req["trade"]
@@ -165,14 +181,14 @@ def invoke(api, corp, req):
     balance = req.get("balance")
     pin = payment_template()
     if revisit:
-        if (balance is not None or not re.fullmatch(r"[0-9]{12}", code)
+        if (balance is not None or code != REVISIT_CODE
                 or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", req["until"])):
             raise ValueError("revisit parameters")
         template = REVISIT.replace("#{사용기한}", req["until"])
         if req["op"] == "send":
-            approved = [t.templateCode for t in api.listATSTemplate(corp) if matches(t, REVISIT)]
             today = datetime.now(timezone(timedelta(hours=9)))
-            if approved != [code] or not 9 <= today.hour < 20 or req["until"] < today.date().isoformat():
+            if (revisit_status(api, corp) != "approved" or not 9 <= today.hour < 20
+                    or req["until"] < today.date().isoformat()):
                 raise ValueError("revisit not approved")
     elif balance is None:
         if pin and pin["code"] == code:
@@ -200,7 +216,18 @@ def invoke(api, corp, req):
     if str(msg.state) != "3":
         return {"result": "waiting"}
     if str(msg.result) != "100":
-        return {"result": "failed"}
+        if not revisit:
+            return {"result": "failed"}
+        if (re.sub(r"\D", "", str(msg.receiveNum)) != req["phone"] or
+                str(msg.content).replace("\r\n", "\n").strip() != body):
+            return {"result": "unknown"}
+        # Fail closed on user blocks, ambiguous receipts (including 622),
+        # invalid contacts, and undocumented codes. No transport retry.
+        if str(msg.result) in {"631", "681"}:
+            return {"result": "blocked"}
+        if str(msg.result) in {"620", "623", "629", "630", "663", "665", "666", "667"}:
+            return {"result": "non_delivery"}
+        return {"result": "unknown"}
     if (str(msg.content).replace("\r\n", "\n").strip() != body or
             re.sub(r"\D", "", msg.receiveNum) != req["phone"]):
         return {"result": "unknown"}

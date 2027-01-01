@@ -14,7 +14,7 @@ stage=$(mktemp -d "$base/build.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 "$app/node_modules/.bin/tsc" --skipLibCheck --module commonjs --target es2022 --outDir "$stage/domain-build" \
   "$app/lib/domain/fieldQuality.ts" "$app/lib/data/mappers.ts"
-install -m 600 worker.mjs provider.py "$stage/"
+install -m 600 worker.mjs provider.py channel.mjs "$stage/"
 RETURN_BUILD="$stage/domain-build" "$node" --test worker.test.mjs
 "$HOME/village-tax/.venv/bin/python" -B provider_test.py
 "$node" "$stage/worker.mjs" preview
