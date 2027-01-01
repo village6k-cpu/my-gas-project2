@@ -22,6 +22,10 @@ async function harness(options = {}) {
           assert(args.p_trades.length<=200);
           return {data:options.vat ? [{trade_id:item.tradeId,stage:options.vat,tax:3990}] : [],error:null};
         }
+        if(name==='complete_invoice_review') {
+          calls.rpc.push({name,args:clone(args)});
+          return options.conflict ? {error:{code:'40001'}} : {data:2,error:null};
+        }
         assert.equal(name, 'service_claim_invoice');
         calls.claims.push(clone(args));return {data: !options.denied,error:null};
       },
@@ -47,7 +51,7 @@ async function harness(options = {}) {
     if (id.includes('invoice-model')) return m;
     if (id.includes('gasPublic')) return { gasPost: async input => {
       calls.gas.push(clone(input));
-      if (input.action === 'taxInvoiceWorkspace') return { success: true, buyers: [], items: (input.options.targets || input.tids.map(tradeId => ({ key: tradeId, tradeId }))).map(target => ({ ...clone(item), ...(options.issuedLedger ? {proofType:'세금계산서',issueStatus:'발행완료',canIssue:false}:{}), tradeId: target.tradeId, workspaceKey: target.key, ...(target.buyer ? { buyer: target.buyer } : {}) })) };
+      if (input.action === 'taxInvoiceWorkspace') return { success: true, buyers: [], items: (input.options.targets || input.tids.map(tradeId => ({ key: tradeId, tradeId }))).map(target => ({ ...clone(item), ...(options.issuedLedger && options.unissued !== target.tradeId ? {proofType:'세금계산서',issueStatus:'발행완료',canIssue:false}:{}), tradeId: target.tradeId, workspaceKey: target.key, ...(target.buyer ? { buyer: target.buyer } : {}) })) };
       if (input.dryRun === true) return { success: true, item: { ...clone(item), ...(options.preview || {}) }, ...(options.alreadyIssued ? { alreadyIssued: true } : {}) };
       if (options.timeout) throw Error('network timeout');
       if (options.unknown) return { success: false, outcomeUnknown: true, error: '発行結果確認必要' };
@@ -162,4 +166,64 @@ test('existing issued ledger with follow-up instructions is separate, a correcti
     assert.equal(!!r.followOnly,expected);
     assert.equal(r.canIssue,false);
   }
+});
+
+const group = Array.from({length:7},(_,i)=>'261102-00'+(i+1));
+const bundle = {...work,payload:{business_key:group.join(' ')},resolution_evidence:{invoiceDraft:{tradeId:'261224-004'}}};
+const complete = {id:work.id,action:'complete',expectedVersion:1,taskId:'task',taskVersion:7,confirmed:true,
+  amounts:group.map(()=>item.amount),tradeIds:group};
+test('seven original IDs override a mistaken single selection and share one read-only ledger call',async()=>{
+  const h=await harness({work:bundle,listWork:[bundle],issuedLedger:true});
+  const r=(await h.api.listInvoiceRequests()).rows[0];
+  assert.deepEqual(clone(r.tradeIds),group); assert.equal(r.allIssued,true);
+  assert.equal(r.trades.length,7); assert.equal(r.canIssue,false);
+  assert.equal(r.item,null); assert.equal(h.calls.gas.length,1);
+  assert.deepEqual(h.calls.gas[0].tids,group); assert.doesNotMatch(r.complexReason,/합산/);
+  for(const action of ['prepare','issue']) await assert.rejects(h.api.processInvoiceRequest({...body,action},'actor'),/단건/);
+  assert.equal(h.calls.gas.length,1);
+});
+test('links save only on explicit selection and survive refresh, without preparing or issuing a single invoice',async()=>{
+  const h=await harness();
+  const linked=await h.api.processInvoiceRequest({...complete,action:'link'},'actor');
+  assert.deepEqual(h.calls.updates[0].resolution_evidence.invoiceDraft,{tradeIds:group});
+  assert.equal(linked.row.version,2);assert.equal(linked.row.canIssue,false);
+  const refreshed=await harness({listWork:[{...work,...h.calls.updates[0]}]});
+  assert.deepEqual(clone((await refreshed.api.listInvoiceRequests()).rows[0].tradeIds),group);
+  assert.deepEqual(h.calls.claims,[]);assert.deepEqual(h.calls.rpc,[]);
+  const one=await harness({vat:'pending'});
+  const single=await one.api.processInvoiceRequest({...complete,action:'link',tradeIds:[item.tradeId]},'actor');
+  assert.equal(single.row.vatPending,3990);assert.equal(single.row.canIssue,false);
+});
+test('review rechecks every amount and issued marker, then closes only the selected task without issuing',async()=>{
+  const h=await harness({work:bundle,issuedLedger:true});
+  const result=await h.api.processInvoiceRequest(complete,'heybilli:staff');
+  assert.equal(result.completed,true);assert.equal(result.row.workState,'resolved');
+  assert.equal(h.calls.gas.length,1);assert.equal(h.calls.gas[0].action,'taxInvoiceWorkspace');
+  assert.equal(h.calls.rpc.length,1);assert.equal(h.calls.rpc[0].name,'complete_invoice_review');
+  const p=h.calls.rpc[0].args;
+  assert.equal(p.p_actor,'staff');assert.equal(p.p_task_version,7);assert.equal(p.p_source,work.id);
+  assert.deepEqual(p.p_review.trades.map(t=>t.tradeId),group);
+  assert.match(p.p_note,/7건 307,230원/);assert.equal(h.calls.claims.length,0);
+  const history=await harness({listWork:[{...bundle,state:'resolved',resolution_evidence:{invoiceReview:p.p_review,serviceAudit:{note:p.p_note}}}]});
+  const saved=(await history.api.listInvoiceRequests(false,true,'history')).rows[0];
+  assert.equal(saved.completionNote,p.p_note);assert.equal(saved.trades.length,7);assert.equal(history.calls.gas.length,0);
+});
+test('a partial selection, unissued line, changed amount, unchecked confirmation or conflict cannot close the request',async()=>{
+  for(const [options,patch] of [[{unissued:group[5]},{}],[{},{tradeIds:group.slice(0,6)}],[{},{amounts:[1]}],
+    [{},{confirmed:false}],[{},{tradeIds:[...group,group[0]]}],[{},{action:'link',tradeIds:[group[0]]}],[{conflict:true},{}]]) {
+    const h=await harness({work:bundle,issuedLedger:true,...options});
+    await assert.rejects(h.api.processInvoiceRequest({...complete,...patch},'actor'));
+    assert.equal(h.calls.claims.length,0);assert.equal(h.calls.updates.length,0);
+    assert.equal(h.calls.rpc.length,options.conflict?1:0);assert.ok(h.calls.gas.every(c=>c.action==='taxInvoiceWorkspace'));
+  }
+});
+test('history opens from saved records and only checks the requested row against GAS on demand',async()=>{
+  const h=await harness({listWork:[{...work,state:'resolved'}]});
+  const history=await h.api.listInvoiceRequests(false,true,'history');
+  assert.equal(history.rows[0].historySummary,true);assert.equal(h.calls.gas.length,0);
+  const detail=await h.api.listInvoiceRequests(false,true,'history',work.id);
+  assert.equal(detail.rows[0].item.tradeId,item.tradeId);assert.equal(h.calls.gas.length,1);
+  const hidden=await harness({listWork:[{...work,lane:'archive'}]});
+  assert.equal((await hidden.api.listInvoiceRequests(false,false,'history',work.id)).rows.length,0);
+  assert.equal(hidden.calls.gas.length,0);
 });

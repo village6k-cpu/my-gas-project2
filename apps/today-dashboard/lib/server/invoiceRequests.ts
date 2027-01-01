@@ -4,7 +4,7 @@ import { gasPost } from './gasPublic';
 import { invoiceWorkReferences, invoiceRequestRow, invoiceRequestSummary } from '../followups/invoice-model.mjs';
 
 type Row = Record<string, any>;
-const FIELDS = 'id,version,work_type,title,summary,payload,priority,state,room_key,first_opened_at,resolution_evidence';
+const FIELDS = 'id,version,work_type,title,summary,payload,priority,state,room_key,first_opened_at,resolved_at,resolution_evidence';
 export class InvoiceRequestError extends Error {
   constructor(message: string, public status = 400) { super(message); }
 }
@@ -55,14 +55,33 @@ function followOnly(work: Row, item?: Row) {
   return /전송 결과|전달 확인|발급과 거래내역 반영을 확인|발행 완료/.test(text);
 }
 
-export async function listInvoiceRequests(countOnly = false, manager = false, view: 'active'|'preview'|'history' = 'active') {
+function ledgerLine(item: Row) {
+  return { tradeId: item.tradeId, checkoutAt: item.checkoutAt, amount: item.amount,
+    issued: item.proofType === '세금계산서' && item.issueStatus === '발행완료' &&
+      Number.isSafeInteger(item.amount) && item.amount > 0 && !item.missing?.some((reason:string) =>
+        /거래ID 중복|계약ID 중복|계약 연결 확인|취소된 예약|앞선 발행|환불 거래/.test(reason)) };
+}
+function withDetails(row: Row, trades: Row[], task?: Row): Row {
+  return { ...row, trades, nextStep: task?.next_step, taskId: task?.id, taskVersion: task?.version,
+    allIssued: trades.length > 0 && trades.length === row.tradeIds.length && trades.every(t => t.issued) };
+}
+const TASK_FIELDS = 'source_id,service_tasks!inner(id,version,lane,phase,next_at,next_step)';
+async function afterEdit(db: ReturnType<typeof invoiceDb>, row: Row, items: Row[]) {
+  const link = checked(await db.schema('village').from('service_links').select(TASK_FIELDS)
+    .eq('source_id',row.id).eq('source_version',row.version).eq('active',true).maybeSingle());
+  return withDetails(row, items.map(ledgerLine), link?.service_tasks);
+}
+
+export async function listInvoiceRequests(countOnly = false, manager = false, view: 'active'|'preview'|'history' = 'active', detailId?: string | null) {
   const db = invoiceDb();
   const history = view === 'history';
+  if (detailId && (!history || !/^[a-f0-9-]{36}$/i.test(detailId))) throw new InvoiceRequestError('조회 대상 오류');
   const work: Row[] = [];
   const states = ['open', 'in_progress', 'snoozed', ...(history ? ['resolved'] : [])];
   for (let offset = 0; offset < 5000; offset += 1000) {
-    const rows = checked(await db.from('work_items_v2').select(FIELDS).eq('work_type', 'tax_invoice')
-      .in('state', states).order('id').range(offset, offset + 999)) as Row[];
+    const query = db.from('work_items_v2').select(FIELDS).eq('work_type','tax_invoice').in('state',states);
+    if (detailId) query.eq('id',detailId);
+    const rows = checked(await query.order('id').range(offset, offset + 999)) as Row[];
     work.push(...rows);
     if (rows.length < 1000) break;
     if (offset === 4000) throw new Error('계산서 요청이 조회 범위를 초과했습니다');
@@ -75,7 +94,7 @@ export async function listInvoiceRequests(countOnly = false, manager = false, vi
     for (let i=0; i<active.length; i+=100) {
       const lane = history ? 'archive' : 'staff';
       const refs = checked(await db.schema('village').from('service_links')
-        .select('source_id,service_tasks!inner(lane,phase,next_at,next_step)')
+        .select(TASK_FIELDS)
         .in('source_id',active.slice(i,i+100).map(w=>w.id)).eq('active',true)
         .eq('service_tasks.kind','tax_invoice').eq('service_tasks.lane',lane)) as Row[];
       for (const {source_id,service_tasks: task} of refs) {
@@ -88,31 +107,41 @@ export async function listInvoiceRequests(countOnly = false, manager = false, vi
     if (work[i].state === 'resolved' ? !history : !allowed.has(work[i].id)) work.splice(i,1);
   }
   if (countOnly) return {ok:true,count:work.length};
-  work.sort((a,b) => Number(b.priority === 'p0') - Number(a.priority === 'p0') || a.first_opened_at.localeCompare(b.first_opened_at));
-  if (view === 'preview') {
+  work.sort((a,b) => history ? (b.resolved_at || b.first_opened_at).localeCompare(a.resolved_at || a.first_opened_at) : Number(b.priority === 'p0') - Number(a.priority === 'p0') || a.first_opened_at.localeCompare(b.first_opened_at));
+  if (view === 'preview' || (history && !detailId)) {
     // 목록에서도 발행 후 확인을 분리하되 동기화된 발행 표시는 발행 권한으로 사용하지 않는다.
     const ids = [...new Set(work.flatMap(w => invoiceWorkReferences(w).ids))];
     const hints = new Map<string, Row>();
     for (let i = 0; i < ids.length; i += 100) {
       const trades = checked(await db.schema('village').from('trades')
-        .select('trade_id,proof_type,issue_status').in('trade_id', ids.slice(i,i+100))) as Row[];
-      for (const t of trades) hints.set(t.trade_id, { proofType: t.proof_type, issueStatus: t.issue_status });
+        .select('trade_id,proof_type,issue_status,billing_company').in('trade_id', ids.slice(i,i+100))) as Row[];
+      for (const t of trades) hints.set(t.trade_id, { proofType: t.proof_type, issueStatus: t.issue_status, company:t.billing_company });
     }
     const rows = work.map(w => {
       const row = invoiceRequestRow(w);
+      if (history) {
+        const saved = w.resolution_evidence?.invoiceReview?.trades;
+        if (w.state === 'resolved' && saved?.length) return withDetails(row,saved);
+        return { ...row, historySummary:true, nextStep:allowed.get(w.id)?.next_step,
+          companyNames:[...new Set(row.tradeIds.map(id => hints.get(id)?.company).filter(Boolean))] };
+      }
       return { ...row, nextStep: allowed.get(w.id)?.next_step,
         followOnly: row.tradeIds.length === 1 && followOnly(w,hints.get(row.tradeIds[0])) };
     });
-    return {ok:true, preview:true, rows, buyers:[]};
+    return {ok:true, preview:!history, rows, buyers:[], observedAt:new Date().toISOString()};
   }
-  const targets = work.flatMap(w => { const r = invoiceWorkReferences(w); return r.ids.length === 1
-    ? [{ key: w.id, tradeId: r.ids[0], ...(r.buyer ? { buyer: r.buyer } : {}), ...(r.expectedAmount != null ? { expectedAmount: r.expectedAmount } : {}) }] : []; });
+  const targets = work.flatMap(w => {
+    if (w.state === 'resolved' && w.resolution_evidence?.invoiceReview?.trades?.length) return [];
+    const r = invoiceWorkReferences(w);
+    return r.ids.map((tradeId, i) => ({ key: r.ids.length === 1 ? w.id : w.id + ':' + i, tradeId,
+      ...(r.buyer ? { buyer: r.buyer } : {}), ...(r.expectedAmount != null ? { expectedAmount: r.expectedAmount } : {}) }));
+  });
   const items: Row[] = []; let buyers: Row[] = []; let observedAt = new Date().toISOString();
-  // 부가세와 원장 조회는 독립적이다. 거래 연결이 필요한 요청은 발행처 선택지도 필요하다.
+  // 연결할 거래가 없으면 검색 후에만 원장을 연다. 완료 대조 내역은 당시의 금액을 유지한다.
   const [statuses] = await Promise.all([
     vatStatuses(db, targets.map(t => t.tradeId)),
     (async () => {
-      for (let offset = 0; work.length && offset < Math.max(1, targets.length); offset += 200) {
+      for (let offset = 0; offset < targets.length; offset += 200) {
         const batch = targets.slice(offset, offset + 200);
         const snapshot = await workspace([...new Set(batch.map(t => t.tradeId))] as string[], { targets: batch });
         items.push(...snapshot.items); buyers = snapshot.buyers; observedAt = snapshot.observedAt;
@@ -121,14 +150,20 @@ export async function listInvoiceRequests(countOnly = false, manager = false, vi
   ]);
   const byKey = new Map(items.map(i => [i.workspaceKey, i]));
   const rows = work.map(w => {
-    const item = byKey.get(w.id);
-    if (invoiceWorkReferences(w).ids.length === 1 && !item) throw new Error('계산서 요청별 원본 확인이 누락되었습니다');
-    const row = withVat(invoiceRequestRow(w, item || null), statuses);
-    const nextStep = allowed.get(w.id)?.next_step;
+    const stored = w.resolution_evidence?.invoiceReview?.trades;
+    if (w.state === 'resolved' && stored?.length) return withDetails(invoiceRequestRow(w), stored);
+    const ids = invoiceWorkReferences(w).ids;
+    const entries = ids.map((id,i) => {
+      const entry = byKey.get(ids.length === 1 ? w.id : w.id + ':' + i);
+      if (!entry || entry.tradeId !== id) throw new Error('계산서 요청별 원본 확인이 누락되었습니다');
+      return entry;
+    });
+    const item = entries.length === 1 ? entries[0] : undefined;
+    const row = withDetails(withVat(invoiceRequestRow(w, item || null), statuses), entries.map(ledgerLine), allowed.get(w.id));
     if (w.state !== 'resolved' && (row.status === 'issued' || followOnly(w,item))) {
-      return {...row, nextStep, followOnly:true, canIssue:false};
+      return {...row, followOnly:true, canIssue:false};
     }
-    return {...row, nextStep};
+    return row;
   });
   return { ok: true, rows, summary: invoiceRequestSummary(rows), buyers, observedAt };
 }
@@ -146,12 +181,64 @@ async function currentWork(body: Row, db: ReturnType<typeof invoiceDb>) {
   if (!work || work.version !== body.expectedVersion || ['resolved', 'dismissed'].includes(work.state)) throw new InvoiceRequestError('다른 곳에서 변경된 요청입니다. 새로고침해주세요', 409);
   return work;
 }
+async function reviewOrLink(db: ReturnType<typeof invoiceDb>, body: Row, work: Row, actor: string) {
+  const { ids, requiredIds } = invoiceWorkReferences(work);
+  const chosen = body.tradeIds;
+  const complete = body.action === 'complete';
+  if (!Array.isArray(chosen) || chosen.length < 1 || chosen.length > 200 ||
+    chosen.some(id => typeof id !== 'string' || !/^\d{6}-\d{3}$/.test(id)) ||
+    new Set(chosen).size !== chosen.length || requiredIds.some(id => !chosen.includes(id)))
+    throw new InvoiceRequestError('요청에 포함된 거래를 빠짐없이 선택해주세요.');
+  if (complete && (body.confirmed !== true || chosen.length !== ids.length || ids.some((id,i) => id !== chosen[i]) ||
+      typeof body.taskId !== 'string' || !Number.isSafeInteger(body.taskVersion)))
+    throw new InvoiceRequestError('연결된 거래 전체를 다시 확인해주세요.',409);
+  if (!complete && (work.resolution_evidence?.popbill || work.resolution_evidence?.taxInvoice))
+    throw new InvoiceRequestError('기존 발행 증빙과 연결된 요청입니다.',409);
+  const snapshot = await workspace(chosen);
+  if (snapshot.items.length !== chosen.length) throw new InvoiceRequestError('거래 대조 결과가 일치하지 않습니다.',409);
+  const items = chosen.map(id => snapshot.items.find((i:Row) => i.tradeId === id));
+  if (items.some(i => !i.amount || i.missing?.some((r:string) => /거래ID 중복|계약ID 중복|계약 연결 확인|취소된 예약/.test(r))))
+    throw new InvoiceRequestError('거래번호와 취소 여부를 원장에서 확인해주세요.',409);
+  const trades = items.map(ledgerLine);
+  if (!complete) {
+    const single = chosen.length === 1 ? items[0] : null;
+    const draft = single ? {tradeId:single.tradeId,buyer:single.buyer,fingerprint:single.fingerprint} : {tradeIds:chosen};
+    const statuses = await vatStatuses(db, single ? chosen : []);
+    const evidence = { ...(work.resolution_evidence || {}), invoiceDraft:draft };
+    const patch = { resolution_evidence: evidence, version: work.version + 1, updated_at: new Date().toISOString() };
+    const saved = body.dryRun === true ? {...work, resolution_evidence:evidence} :
+      checked(await db.from('work_items_v2').update(patch).eq('id',work.id).eq('version',work.version).select(FIELDS).maybeSingle());
+    if (!saved) throw new InvoiceRequestError('다른 곳에서 변경된 요청입니다. 새로고침해주세요',409);
+    const row = withVat(invoiceRequestRow(saved,single),statuses);
+    return { ok:true, row:await afterEdit(db,row,items), buyers:snapshot.buyers };
+  }
+  if (!trades.every((t,i) => t.issued && t.amount === body.amounts?.[i]))
+    throw new InvoiceRequestError('금액이 바뀌었거나 발행완료가 확인되지 않은 거래가 있습니다. 새로 확인해주세요.',409);
+  const total = trades.reduce((sum,t) => sum+t.amount,0);
+  const note = '원장 기발행 확인 · 거래 ' + trades.length + '건 ' + total.toLocaleString('ko-KR') + '원 · 요청 처리 완료 확인'
+    + (typeof body.note === 'string' && body.note.trim() ? ' · ' + body.note.trim().slice(0,300) : '');
+  const review = { trades, observedAt:snapshot.observedAt };
+  if (body.dryRun === true) return { ok:true, dryRun:true, review };
+  const {data:version,error} = await db.schema('village').rpc('complete_invoice_review',{
+    p_source:work.id,p_version:work.version,p_actor:actor.replace(/^heybilli:/,''),p_task:body.taskId,
+    p_task_version:body.taskVersion,p_note:note,p_review:review,
+  });
+  if (error?.code === '42501') throw new InvoiceRequestError('현재 담당 근무자와 대표만 완료할 수 있습니다.',403);
+  if (error || version !== work.version+1)
+    throw new InvoiceRequestError(error?.code === 'P0001' && /^[가-힣]/.test(error.message) ? error.message :
+      '완료 기록을 확인하지 못했습니다. 후속업무를 새로 확인해주세요.',409);
+  return {ok:true, completed:true, row:withDetails(invoiceRequestRow({...work,version,state:'resolved',
+    resolution_evidence:{invoiceReview:review,serviceAudit:{note}}}),trades)};
+}
 export async function processInvoiceRequest(body: Row, actor: string) {
-  if (!['prepare', 'issue'].includes(body.action) || !/^\d{6}-\d{3}$/.test(body.tradeId || '')) throw new InvoiceRequestError('발행할 거래를 선택해주세요');
+  if (!['link','complete','prepare','issue'].includes(body.action)) throw new InvoiceRequestError('요청 형식 오류');
   const db = invoiceDb(), work = await currentWork(body, db);
+  if (body.action === 'link' || body.action === 'complete') return reviewOrLink(db,body,work,actor);
+  if (!/^\d{6}-\d{3}$/.test(body.tradeId || '')) throw new InvoiceRequestError('발행할 거래를 선택해주세요');
   if(work.resolution_evidence?.popbill || work.resolution_evidence?.taxInvoice)
     throw new InvoiceRequestError('발행 기록이 있습니다. 재발행하지 말고 전달 상태를 대조하세요.',409);
   const references = invoiceWorkReferences(work);
+  if (references.ids.length > 1) throw new InvoiceRequestError('여러 거래가 연결된 요청은 단건 발행할 수 없습니다.');
   if (body.action === 'issue' && references.complexReason) throw new InvoiceRequestError(references.complexReason);
   const options = { ...(body.buyerId ? { buyerId: body.buyerId } : {}), ...(body.buyer ? { buyer: body.buyer } : {}) };
   if (body.action === 'prepare') {
@@ -163,12 +250,14 @@ export async function processInvoiceRequest(body: Row, actor: string) {
     const saved = checked(await db.from('work_items_v2').update({ resolution_evidence: evidence, version: work.version + 1, updated_at: new Date().toISOString() })
       .eq('id', work.id).eq('version', work.version).select(FIELDS).maybeSingle()) as Row | null;
     if (!saved) throw new InvoiceRequestError('다른 곳에서 변경된 요청입니다. 새로고침해주세요', 409);
-    return { ok: true, row: withVat(invoiceRequestRow(saved, snapshot.items[0]), statuses), buyers: snapshot.buyers };
+    return { ok: true, row: await afterEdit(db, withVat(invoiceRequestRow(saved, snapshot.items[0]), statuses), snapshot.items), buyers: snapshot.buyers };
   }
   if (!/^[a-f0-9]{64}$/.test(body.fingerprint || '')) throw new InvoiceRequestError('발행 정보를 다시 확인해주세요');
   const request = { action: 'issueTaxInvoiceWorkspace', tradeId: body.tradeId, fingerprint: body.fingerprint, buyer: body.buyer };
   const preview = await gasPost({ ...request, dryRun: true }) as Row;
   if (preview?.success !== true || !preview.item || !preview.alreadyIssued && preview.item.canIssue !== true) throw new InvoiceRequestError(preview?.error || '발행 정보를 다시 확인해주세요', 409);
+  if (!preview.alreadyIssued && preview.item.proofType === '세금계산서' && preview.item.issueStatus === '발행완료')
+    throw new InvoiceRequestError('원장에 발행 기록이 있습니다. 재발행하지 마세요.',409);
   if (!preview.alreadyIssued) {
     const status = (await vatStatuses(db, [body.tradeId])).get(body.tradeId);
     if (status && !['confirmed','manual'].includes(status.stage))

@@ -20,7 +20,7 @@ export async function GET(req: NextRequest) {
     const view = req.nextUrl.searchParams.get('view');
     return json(search !== null ? await searchInvoiceTrades(search) : await listInvoiceRequests(
       req.nextUrl.searchParams.get('count') === '1', actor.manager,
-      view === 'history' || view === 'preview' ? view : 'active',
+      view === 'history' || view === 'preview' ? view : 'active', req.nextUrl.searchParams.get('id'),
     ));
   } catch (error) { return failure(error); }
 }
@@ -31,10 +31,10 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new InvoiceRequestError('요청 형식 오류');
     const actor=await serviceAccess(user.id);
-    if (!actor?.manager && !actor?.onDuty) throw new InvoiceRequestError('현재 근무자와 대표만 발행할 수 있습니다',403);
+    if (!actor?.manager && !actor?.onDuty) throw new InvoiceRequestError('현재 근무자와 대표만 처리할 수 있습니다',403);
     if (typeof body.id!=='string'||!Number.isSafeInteger(body.expectedVersion)||
       !(await invoiceAvailable(body.id,body.expectedVersion,actor.manager))) {
-      throw new InvoiceRequestError('후속업무에서 최신 배정·대표 대조·재확인 상태를 확인해 주세요. 대기 중인 요청은 발행할 수 없습니다.',409);
+      throw new InvoiceRequestError('후속업무에서 최신 배정·대표 대조·재확인 상태를 확인해 주세요. 대기 중인 요청은 처리할 수 없습니다.',409);
     }
     return json(await processInvoiceRequest(body, `heybilli:${user.id}`));
   } catch (error) { return failure(error); }
