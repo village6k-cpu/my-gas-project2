@@ -17,6 +17,18 @@ TEMPLATE = """안녕하세요. 빌리지 렌탈샵입니다.
 이용해 주셔서 감사합니다."""
 
 
+REVISIT = """안녕하세요. 빌리지 렌탈샵입니다.
+
+고객님이 내 예약에서 신청하신 첫 대여 혜택 안내입니다.
+
+대여번호: #{거래번호}
+혜택: 다음 대여 10% 할인 (최대 2만 원)
+사용 기한: #{사용기한}까지
+사용 조건: 1인 1회, 다른 쿠폰과 중복 불가
+
+결제 전에 직원에게 재방문 할인 적용을 요청해 주세요."""
+
+
 def service(factory=None):
     from popbill import KakaoService
     path = Path.home() / "village-tax/.env.local"
@@ -140,15 +152,29 @@ def invoke(api, corp, req):
         pin = payment_template()
         payment = [t.templateCode for t in templates if pin and t.templateCode == pin["code"]
                    and matches(t, pin["body"])]
-        return {"code": candidates[0] if len(candidates) == 1 else None,
+        offers = [t.templateCode for t in templates if matches(t, REVISIT)]
+        return {"revisitCode": offers[0] if len(offers) == 1 else None,
+                "code": candidates[0] if len(candidates) == 1 else None,
                 "paymentCode": payment[0] if len(payment) == 1 else None}
     trade = req["trade"]
-    if not re.fullmatch(r"[0-9]{6}-[0-9]{3}", trade) or req["request"] != "VR1-" + trade:
+    revisit = req.get("kind") == "revisit"
+    prefix = "VO1-" if revisit else "VR1-"
+    if not re.fullmatch(r"[0-9]{6}-[0-9]{3}", trade) or req["request"] != prefix + trade:
         raise ValueError("binding")
     code = req["code"]
     balance = req.get("balance")
     pin = payment_template()
-    if balance is None:
+    if revisit:
+        if (balance is not None or not re.fullmatch(r"[0-9]{12}", code)
+                or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", req["until"])):
+            raise ValueError("revisit parameters")
+        template = REVISIT.replace("#{사용기한}", req["until"])
+        if req["op"] == "send":
+            approved = [t.templateCode for t in api.listATSTemplate(corp) if matches(t, REVISIT)]
+            today = datetime.now(timezone(timedelta(hours=9)))
+            if approved != [code] or not 9 <= today.hour < 20 or req["until"] < today.date().isoformat():
+                raise ValueError("revisit not approved")
+    elif balance is None:
         if pin and pin["code"] == code:
             raise ValueError("missing balance")
         template = TEMPLATE

@@ -3,7 +3,7 @@ import unittest
 from datetime import datetime, timezone
 from types import SimpleNamespace as Obj
 from unittest.mock import Mock, patch
-from provider import CHANNEL, TEMPLATE, bank_snapshot, invoke
+from provider import CHANNEL, TEMPLATE, REVISIT, bank_snapshot, invoke
 
 
 class AdapterTest(unittest.TestCase):
@@ -26,6 +26,37 @@ class AdapterTest(unittest.TestCase):
             setattr(self.tpl, key, restore)
         self.api.listATSTemplate.return_value = [self.tpl, self.tpl]
         self.assertIsNone(self.op("approved")["code"])
+
+    @patch("provider.datetime")
+    def test_revisit_explicit_template_and_original_receipt(self, clock):
+        clock.now.return_value = datetime(2027, 1, 1, 11, 0)
+        args = dict(kind="revisit", until="2027-01-31", request="VO1-" + self.req["trade"])
+        self.assertIsNone(self.op("approved")["revisitCode"])
+        with self.assertRaises(ValueError):
+            self.op("send", **args)
+        self.tpl.template = REVISIT
+        self.assertEqual(self.op("approved")["revisitCode"], self.req["code"])
+        for bad in [dict(request=self.req["request"]), dict(until="2026-12-31"), dict(balance=100)]:
+            with self.assertRaises(ValueError):
+                self.op("send", **{**args, **bad})
+        clock.now.return_value = datetime(2027, 1, 1, 21, 0)
+        with self.assertRaises(ValueError):
+            self.op("send", **args)
+        clock.now.return_value = datetime(2027, 1, 1, 11, 0)
+        self.api.sendATS.assert_not_called()
+        self.api.sendATS.return_value = "receipt"
+        self.assertEqual(self.op("send", **args)["receipt"], "receipt")
+        sent = self.api.sendATS.call_args.args
+        self.assertEqual(sent[4:7], (None, None, None))
+        self.assertIn("신청하신", sent[3])
+        self.assertIn("2027-01-31", sent[3])
+        self.assertNotIn("#", sent[3])
+        msg = Obj(state=3, result=100, receiveNum=self.req["phone"], content=sent[3])
+        self.api.getMessagesRN.return_value = Obj(templateCode=self.req["code"], msgs=[msg])
+        self.assertEqual(self.op("status", **args)["result"], "delivered")
+        msg.receiveNum = "01000009999"
+        self.assertEqual(self.op("status", **args)["result"], "unknown")
+        self.api.sendATS.assert_called_once()
 
     def test_only_return_and_no_sms(self):
         self.api.sendATS.return_value = "receipt"

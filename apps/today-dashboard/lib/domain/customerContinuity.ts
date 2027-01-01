@@ -17,7 +17,7 @@ export type PreviousRental = {
   parts: KitItem[];
 };
 export type RentalBenefit = {
-  n: number; rate: number; earned: string; until: string;
+  n: number; rate: number; cap: number; earned: string; until: string;
   from: string; min: number; original: number | null;
   state: "available" | "later" | "applying" | "applied"; trade: string | null; final: number | null;
 };
@@ -25,7 +25,7 @@ export type RentalCard = {
   shared?: boolean; failed?: boolean; rentals: number; points: number;
   earliest: string | null; observed: boolean; undated: number; last: string | null;
   proof: "card" | "enrollment" | "not_student" | null; at: string | null; staff: string | null;
-  missed: boolean; next: number; nextRate: number; benefits: RentalBenefit[];
+  missed: boolean; benefits: RentalBenefit[];
   amount: number | null; canApply: boolean;
 };
 export type CustomerContinuityData = { membership?: RentalCard | null } & (

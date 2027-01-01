@@ -152,8 +152,7 @@ export function PickupIdentity({ trade, identity }: { trade: Trade; identity: Id
     ? <p className="mx-5 mt-2 text-[12px] font-semibold text-ink-soft">
       {state.history ? "재방문 · 과거 이용 기록과 이름·연락처 일치" : "재방문"}
       {state.rentals !== undefined && <span> · 누적 {state.rentals}회</span>}
-      {state.points !== undefined && <span> · 적립 {state.points}회</span>}
-      {!!state.offer && <strong className="block text-brand-700">추가 {state.offer}% 할인 · 고객명에서 확인</strong>}
+      {!!state.offer && <strong className="block text-brand-700">재방문 {state.offer}% 할인 · 고객명에서 한도 확인</strong>}
     </p> : null;
   if (!state) return <p className="mx-5 mt-2 text-xs text-ink-mute">방문 이력 확인 중…</p>;
   if (state.status === "error") return <p role="alert" className={panel}>본인 확인 기록 조회 실패

@@ -2,6 +2,7 @@
 
 import { useEffect, useState, type ReactNode } from "react";
 import { RepeatAndInvite } from "./RepeatAndInvite";
+import { ReturnOffer } from "./ReturnOffer";
 import { GuideVideoLibrary } from "@/components/guides/GuideVideoLibrary";
 
 interface ReqItem {
@@ -210,6 +211,9 @@ function MyPageContent({ data, token, refreshing }: { data: MyPageData; token: s
           최신 예약 정보 확인 중…
         </div>
       )}
+
+      {!refreshing && trade && /^(예약|반출|반납완료)$/.test(trade.status) &&
+        <ReturnOffer key={token + trade.tradeId} token={token} kakaoUrl={data.kakaoUrl} />}
 
       {/* ── 상태 카드 ── */}
       <section className="rounded-[10px] border border-line/80 bg-white/85 p-4 shadow-card">

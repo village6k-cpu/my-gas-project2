@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {mobile,processNotice} from './worker.mjs';
+import {mobile,processNotice,processRevisit} from './worker.mjs';
 import {createRequire} from 'node:module';
 import {resolve} from 'node:path';
 const require=createRequire(import.meta.url);
@@ -210,4 +210,26 @@ test('30분 재조회 후 새 입금이 보이거나 원장이 불명확하면 �
     assert.equal(f.calls.length,1);
     assert.equal(f.calls[0].balance,null);
   }
+});
+
+test('no unsolicited message, one claimed send and status-only resolution after timeout',async()=>{
+ const base={kind:'revisit',trade,code,request:'VO1-'+trade,phone:'01000004321',op:'send',until:'2027-01-31'};
+ let next=null;
+ const ops=[];
+ const env={code,now,checked:now,db:async(path,data,method)=>{
+   if(method==='PATCH') {
+     assert.match(path,/state=eq.sending&trade_id=eq.261230-900/); return [data];
+   }
+   assert.equal(path,'rpc/next_return_offer_notice');
+   return next;
+ },provider:async job=>{ops.push(job.op); if(job.op==='send')throw Error('timeout'); return {result:'delivered'};}};
+ assert.equal(await processRevisit(env),null);
+ next={...base,request:'VR1-'+trade};
+ await assert.rejects(processRevisit(env),/binding/);
+ next=base;
+ await assert.rejects(processRevisit({...env,code:null}),/binding/);
+ await assert.rejects(processRevisit(env),/timeout/);
+ next={...base,op:'status'};
+ assert.equal(await processRevisit({...env,code:null}),'delivered');
+ assert.deepEqual(ops,['send','status']);
 });

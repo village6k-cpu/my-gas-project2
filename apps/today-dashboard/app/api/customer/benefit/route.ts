@@ -16,7 +16,7 @@ export async function POST(req: NextRequest) {
   const b = await req.json().catch(() => null);
   if (b?.confirmed !== true || typeof b.tradeId !== "string" || !/^\d{6}-\d{3,5}$/.test(b.tradeId) ||
       typeof b.customerName !== "string" || b.customerName.length > 80 || typeof b.phone !== "string" || b.phone.length > 32 ||
-      !Number.isSafeInteger(b.amount) || b.amount < 50000 || !Number.isSafeInteger(b.n) || b.n < 1) {
+      !Number.isSafeInteger(b.amount) || b.amount < 100 || b.n !== 1) {
     return json({ error: "적용할 예약과 혜택을 다시 선택하세요." }, 400);
   }
   try {
