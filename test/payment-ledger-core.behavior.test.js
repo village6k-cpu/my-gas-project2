@@ -35,6 +35,7 @@ function harness(options = {}) {
       if (table === 'payment_account_balances' || table === 'payment_accounts') rows = state.accounts;
       else if (table === 'payment_receipt_balances' || table === 'payment_receipts') rows = state.receipts;
       else if (table === 'payment_receipt_aliases') rows = state.aliases;
+      else if (table === 'customer_redemptions') rows = options.redemptions || [];
       else if (table === 'payment_allocations') rows = state.receipts.flatMap(r => r.allocations.map(a => ({ ...a, receipt_id: r.id })));
       else throw Error('Unexpected table: ' + table);
       rows = rows.filter(row => filters.every(f => f.method === 'eq' ? row[f.key] === f.value : f.method === 'in' ? f.value.includes(row[f.key]) : row[f.key] > f.value));
@@ -168,6 +169,12 @@ test('front approval remains unmatched after allocation fails, with original ide
   assert.equal(ingest.approval_number, frontInput.approvalNumber);
   assert.equal(ingest.occurred_at, '2026-10-20T00:00:00.000Z');
   assert.ok(h.events.indexOf('payment_ingest_receipt') < h.events.indexOf('payment_set_allocations'));
+});
+test('terminal excludes discounts awaiting contract confirmation or showing a stale price', async () => {
+  for (const [state, final_amount, expected] of [['applying', null, 0], ['applied', 95000, 0], ['applied', 100000, 1]]) {
+    const h = harness({ receipts: [], redemptions: [{ trade_id:'261020-001', state, final_amount }] });
+    assert.equal((await h.api.getPayablePaymentBalances(['261020-001'])).length,expected);
+  }
 });
 test('payable lookup blocks explicit reservation of unallocated approval even when canonical source is toss', async () => {
   const h = harness({ accounts: [account(), account({ trade_id: '261020-002' })], receipts: [receipt({ source: 'toss', explicit_trade_id: '261020-001', remaining_amount: 26400 })] });

@@ -18,7 +18,7 @@ async function continuity(req: NextRequest, save: boolean) {
     if (typeof body?.customerName !== "string" || body.customerName.length > 80 ||
         typeof body.phone !== "string" || body.phone.length > 32 ||
         ((save || body.tradeId !== undefined) &&
-          (typeof body.tradeId !== "string" || !/^[0-9]{6}-[0-9]{3}$/.test(body.tradeId)))) {
+          (typeof body.tradeId !== "string" || !/^[0-9]{6}-[0-9]{3,5}$/.test(body.tradeId)))) {
       return json({ error: "예약자명과 연락처, 거래번호를 확인해 주세요." }, 400);
     }
     let change = null;
@@ -33,10 +33,12 @@ async function continuity(req: NextRequest, save: boolean) {
       change = { revision: c.revision, pickup: c.pickup, dropoff: c.dropoff, note: c.note.trim(), confirmed: true };
     }
     // The RPC checks both active return_staff and dashboard_members on every read and save.
-    const { data, error } = await getInventoryAuditServiceClient().rpc("customer_continuity", {
-      p_actor: user.id, p_trade: body.tradeId ?? null, p_name: body.customerName.trim(),
-      p_phone: body.phone.trim(), p_change: change,
-    });
+    const db = getInventoryAuditServiceClient();
+    const customer = { p_actor: user.id, p_trade: body.tradeId ?? null, p_name: body.customerName.trim(), p_phone: body.phone.trim() };
+    const [{ data, error }, card] = await Promise.all([
+      db.rpc("customer_continuity", { ...customer, p_change: change }),
+      db.rpc("customer_card", customer),
+    ]);
     if (error?.code === "42501") return denied();
     if (error?.code === "40001") return json({ error: "다른 직원이 요청을 수정했습니다. 다시 조회한 뒤 확인해 주세요." }, 409);
     if (error || !data?.status) return unavailable();
@@ -45,7 +47,8 @@ async function continuity(req: NextRequest, save: boolean) {
         data.preferences.note !== change.note)) {
       return json({ error: "예약자 정보가 바뀌어 저장을 확인할 수 없습니다. 다시 조회해 주세요." }, 409);
     }
-    return json(data);
+    const show = data.status === "ok" || data.status === "none";
+    return json({ ...data, ...(show ? { membership: card.error ? { failed: true } : card.data } : {}) });
   } catch {
     return unavailable();
   }

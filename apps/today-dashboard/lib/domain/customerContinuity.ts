@@ -16,7 +16,19 @@ export type PreviousRental = {
   items: (KitItem & { component: boolean })[];
   parts: KitItem[];
 };
-export type CustomerContinuityData =
+export type RentalBenefit = {
+  n: number; rate: number; earned: string; until: string;
+  from: string; min: number; original: number | null;
+  state: "available" | "later" | "applying" | "applied"; trade: string | null; final: number | null;
+};
+export type RentalCard = {
+  shared?: boolean; failed?: boolean; rentals: number; points: number;
+  earliest: string | null; observed: boolean; undated: number; last: string | null;
+  proof: "card" | "enrollment" | "not_student" | null; at: string | null; staff: string | null;
+  missed: boolean; next: number; nextRate: number; benefits: RentalBenefit[];
+  amount: number | null; canApply: boolean;
+};
+export type CustomerContinuityData = { membership?: RentalCard | null } & (
   | { status: "shared" | "incomplete" | "none" | "changed" }
   | {
       status: "ok";
@@ -24,7 +36,7 @@ export type CustomerContinuityData =
       proof: { kind: string; company: string | null; date: string } | null;
       pending: { followup: boolean; equipment: boolean; manager: boolean; billing: boolean };
       preferences: RentalPreferences;
-    };
+    });
 
 // Only whole catalog items are eligible. Components would be expanded a second time.
 // Never silently copy a subset of an old setup into the new availability request.
