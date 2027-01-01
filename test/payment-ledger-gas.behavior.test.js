@@ -143,3 +143,36 @@ test('incomplete or impossible historical checkout dates stay unknown', () => {
   assert.equal(context.paymentLedgerDate_('2026-02-30'), null);
   assert.equal(context.paymentLedgerDate_('2026-10-20T10:00:00+09:00'), '2026-10-20');
 });
+
+test('prepared terminal waits for an authenticated request before reading both sheets', () => {
+  const h = harness(), id = '261020-001';
+  const ticket = '05936da6-f74f-49b1-9ff6-b9d3624e49ac', requestId = 'c4746528-3893-4b18-80df-02b27daf424a';
+  const ledger = h.context.getVillageTradeSheet_();
+  const contracts = h.context.SpreadsheetApp.getActiveSpreadsheet().getSheetByName();
+  const trace = [];
+  for (const [sheet, label] of [[ledger, 'ledger'], [contracts, 'contract']]) {
+    const range = sheet.getRange;
+    sheet.getRange = (...args) => { trace.push(label); return range(...args); };
+  }
+  h.context.SpreadsheetApp.getActiveSpreadsheet = () => ({ getSheetByName: () => contracts });
+  h.context.paymentLedgerServerRequest_ = (input) => {
+    assert.equal(input.action, 'awaitTerminalLookup');
+    assert.equal(input.ticket, ticket);
+    trace.push('click');
+    h.row[8] = 700;
+    h.row[12] = '입금완료';
+    return { success: true, requestId, tradeId: id };
+  };
+  const result = h.context.preparedTerminalSnapshot_(ticket);
+  assert.deepEqual(trace, ['click','ledger','contract']);
+  assert.equal(result.accounts[0].billed_amount, 700);
+  assert.equal(result.accounts[0].deposit_status, '입금완료');
+  assert.equal(result.requestId, requestId);
+  assert.equal(result.tradeId, id);
+  trace.length = 0;
+  h.context.paymentLedgerServerRequest_ = () => ({ success:true });
+  assert.equal(h.context.preparedTerminalSnapshot_(ticket).expired, true);
+  assert.deepEqual(trace, []);
+  assert.throws(()=>h.context.preparedTerminalSnapshot_(''), /요청/);
+  assert.equal(h.writes.length,0);
+});

@@ -31,18 +31,40 @@ function fillPaymentLedgerCardProof_(sheet, row, item, paymentMethod) {
   return { changed: changes.length > 0 };
 }
 
-function getPaymentLedgerSnapshot_(tradeIds) {
+// 번호 조회 때 두 문서의 연결만 준비한다. 셀 값, 마지막 행, 조회 시각은
+// 결제 버튼으로 생성된 일회성 요청을 내부 서버에서 받은 뒤 처음 읽는다.
+function preparedTerminalSnapshot_(ticket) {
+  var uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+  if (typeof ticket !== 'string' || !uuid.test(ticket)) throw new Error('단말 요청 번호 오류');
+  var sheets = {
+    ledger: getVillageTradeSheet_(),
+    contracts: SpreadsheetApp.getActiveSpreadsheet().getSheetByName('계약마스터')
+  };
+  if (!sheets.ledger || !sheets.contracts) throw new Error('단말 원장 연결 실패');
+  var check = paymentLedgerServerRequest_({ action: 'awaitTerminalLookup', ticket: ticket });
+  if (!check.requestId) return { success: true, expired: true };
+  if (!uuid.test(check.requestId) || typeof check.tradeId !== 'string' ||
+      !/^\d{6}-\d{3,6}$/.test(check.tradeId)) throw new Error('단말 확인 요청 오류');
+  var snapshot = getPaymentLedgerSnapshot_([check.tradeId], sheets);
+  snapshot.requestId = check.requestId;
+  snapshot.tradeId = check.tradeId;
+  return snapshot;
+}
+
+function getPaymentLedgerSnapshot_(tradeIds, preparedSheets) {
   if (typeof tradeIds === 'string') tradeIds = JSON.parse(tradeIds);
   if (tradeIds != null && (!Array.isArray(tradeIds) || tradeIds.length > 5000)) throw new Error('거래ID 목록 오류');
   var wanted = tradeIds == null ? null : {};
   if (wanted) tradeIds.forEach(function(id) { wanted[String(id).trim()] = true; });
   var observedAt = new Date().toISOString();
-  var ledger = getVillageTradeSheet_();
-  var rows = ledger.getLastRow() < 2 ? [] : ledger.getRange(2, 1, ledger.getLastRow() - 1, 13).getValues();
-  var contracts = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('계약마스터');
+  var ledger = preparedSheets ? preparedSheets.ledger : getVillageTradeSheet_();
+  var ledgerLast = ledger.getLastRow();
+  var rows = ledgerLast < 2 ? [] : ledger.getRange(2, 1, ledgerLast - 1, 13).getValues();
+  var contracts = preparedSheets ? preparedSheets.contracts : SpreadsheetApp.getActiveSpreadsheet().getSheetByName('계약마스터');
   if (!contracts) throw new Error('계약마스터 시트 없음');
   var contractMap = {}, duplicateIds = {};
-  var contractRows = contracts.getLastRow() < 2 ? [] : contracts.getRange(2, 1, contracts.getLastRow() - 1, 10).getValues();
+  var contractLast = contracts.getLastRow();
+  var contractRows = contractLast < 2 ? [] : contracts.getRange(2, 1, contractLast - 1, 10).getValues();
   contractRows.forEach(function(row) {
     var id = String(row[0] || '').trim();
     if (!id || (wanted && !wanted[id])) return;

@@ -21,3 +21,23 @@ test('operations computes its usual queues and attaches the shared all-future re
  report.alerts=[];report.conflictCount=0;
  const hit=ctx.getOperationsData_('2026-09-12');assert.equal(hit.todayCheckout.length,2);assert.equal(hit.inventoryAlerts.length,0);
 });
+test('operations formats a repeated sheet timestamp once per format per request',()=>{
+ const at=new Date('2026-09-12T14:00:00Z'), next=new Date('2026-09-13T16:00:00Z');
+ const rows=Array.from({length:40},(_,i)=>['s'+i,'t1','','FX3',1,new Date(at),new Date(at),new Date(next),new Date(next),'대기']);
+ const calls=[];
+ const ctx={Date,Utilities:{formatDate:(d,tz,pattern)=>{
+   if(d.getTime()===at.getTime())calls.push([tz,pattern]);
+   return pattern==='HH:mm'?d.toISOString().slice(11,16):d.toISOString().slice(0,10);
+ }},SpreadsheetApp:{getActiveSpreadsheet:()=>({getSheetByName:n=>n==='스케줄상세'?{
+   getLastRow:()=>rows.length+1,getRange:()=>({getValues:()=>rows})}:null})},
+ CacheService:{getScriptCache:()=>({})},inventoryRiskCacheWrite_:()=>{},
+ getInventoryRiskReport:()=>({}),inventoryRiskOperationsAlerts_:()=>[],inventoryRiskAttachOperations_:r=>r};
+ vm.createContext(ctx);vm.runInContext(fs.readFileSync(require.resolve('../sheetAPI.js'),'utf8'),ctx);
+ for(let i=0;i<2;i++){
+  calls.length=0;
+  const result=ctx.getOperationsData_('2026-09-12',true);
+  assert.equal(result.todayCheckout[0].time,'14:00');
+  assert.equal(result.todayCheckout[0].items.length,40);
+  assert.deepEqual(calls,[['Asia/Seoul','yyyy-MM-dd'],['Asia/Seoul','HH:mm']]);
+ }
+});
