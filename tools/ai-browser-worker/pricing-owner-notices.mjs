@@ -20,6 +20,14 @@ export function pricingOwnerNotice(config,job,finalized){
   const customer=clean(decision.customer?.name || job.customerName).slice(0,80) || '고객 확인 필요';
   const label=decision.document_requests ? '요청 서류' : document?.documentType==='statement' || decision.statement_request ? '거래명세서':'견적서';
   const lines=[confirmed?'자동 가격·서류 처리 알림':'자동 가격·서류 확인 필요',`고객: ${customer}`];
+  if(result.priceVerification?.reason==='requested_referral_discount_unverified')lines.push('홈페이지에 소개 할인 5%가 표시됐으나 이 대여의 승인 기록이 없어 견적을 보류했습니다.');
+  const stage=result.pricingDocumentFailure?.stage;
+  const detail={render:'견적서 생성 실패',revalidate:'견적 생성 중 거래 조건 변경',provider:'발송사 결과 확인 필요',
+    receipt:'발송 결과 저장 확인 필요',journal:'발송 기록 저장소 확인 필요',duplicate:'동일 견적 중복 차단',
+    pending:'발송사 접수 후 결과 대기',unknown:'이전 전송 결과 확인 필요',busy:'견적 처리 중',validation:'수신처·품목·금액 검증 필요'};
+  if(detail[stage])lines.push('확인 단계 · '+detail[stage]);
+  if(result.quoteReadback)lines.push(result.quoteReadback==='capture_incomplete'
+    ? '대화방을 다시 읽지 못해 견적을 보내지 않았습니다.' : '대화가 달라져 견적을 보류했습니다. 최신 요청을 확인해 주세요.');
   if (decision.document_requests) {
     const receipts=result.pricingDocumentReceipts || [];
     lines.push(`서류 처리: ${receipts.filter(item=>item.deliveryConfirmed===true).length}/${decision.document_requests.length}건 발송 확인`);

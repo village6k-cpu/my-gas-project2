@@ -33,6 +33,11 @@ const data = JSON.parse(sheet);
 if (data.headers?.[0] !== '세트명' || data.headers?.[6] !== '단가' || !Array.isArray(data.data))
   throw Error('Unexpected 세트마스터 schema');
 const keys = new Map(catalog.homepageSetMasterProducts_().map(row => [row[0], row]));
+// First generation is listed without a generation suffix in 세트마스터.
+// This mapping is only for quotation checks. Never resolve a GM II to it.
+for (const [id, focal] of [[198,'16-35'],[199,'24-70'],[200,'70-200']]) {
+  if (!keys.has(id)) keys.set(id,[id,'소니 '+focal+' GM (1세대)','소니 GM '+focal+'mm']);
+}
 const rowsByName = new Map();
 for (const [index, row] of data.data.entries()) {
   const rows = rowsByName.get(row[0]) || [];

@@ -27,6 +27,9 @@ function harness(state={store:new Map(),sends:0,renders:0}) {
         btns:[{u1:`https://drive.google.com/file/d/${state.wrongPdf?'other':'pdf-test'}/view`}]}]}),
     requireVillageOwnerKey_:()=>{},generateStatement:()=>{state.renders++;if(state.loss)throw Error('response_lost');return {fileId:'statement-pdf'};}});
   vm.runInContext(Object.values(sources).join('\n'),context);
+  context.validateRegisteredQuoteFilePrices_=()=>true;
+  context.quoteJournalRead_=props.getProperty;
+  context.quoteJournalAppend_=rows=>rows.forEach(([key,value])=>props.setProperty(key,value));
   context.automaticPricingEstimatePreflight_=()=>({합계:7700});
   context.automaticStatementSnapshot_=()=>({row:2,totalVatIncluded:7700,customerName:'검증고객'});
   context.exportAutomaticStatementAttachment_=()=>({documentAccess:'private',mimeType:'application/pdf',pdfBase64:'mock-bytes'});

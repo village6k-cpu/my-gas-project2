@@ -2760,6 +2760,13 @@ export function createGatewayResultApplicationCoordinator({
       }
     }
     if (applied?.snapshotChanged === true && applied?.superseded !== true) {
+      // Preserve the open document request even if revalidation prevents
+      // finalization. This is an internal notice, never a delivery retry.
+      if (applied.autoReplyResult?.quoteReadback && config.verifiedPricingAutoSendEnabled && config.pricingOwnerSlackUserId
+          && !job.replayedFromSupabase && !job.events?.some(e => e.recoveryOnly || e.reason === 'startup_catchup')) {
+        const notice = pricingOwnerNotice(config,job,{decision:prepared.decision,autoReplyResult:applied.autoReplyResult});
+        if (notice) await queuePricingOwnerNotice(path.join(config.queueDir || CONFIG.queueDir,'pricing-owner-notices'),notice);
+      }
       throw new Error('gateway_snapshot_unverified: current conversation could not be reconciled before send');
     }
     const finalized = await finalize({ config, job, applied });
