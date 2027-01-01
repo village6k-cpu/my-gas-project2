@@ -22,6 +22,14 @@ export async function rpc(cfg,fn,body) {
 const awaitsCustomer=txt=>/(알려|보내|말씀해|회신해|전달해)\s*주시면[^.!?]{0,30}(확인|안내|처리|발행|전달)(하겠|해 드리겠|드리겠)/.test(txt)
     && !/(오늘|내일|까지|\d+시|먼저|별도|추가로|고 다시|후 다시)/.test(txt);
 
+// Strip only courtesy phrases. A real request later in the same message wins.
+function informational(text){
+  const t=normal(text);
+  const simple=t.replace(/[~!.😊🙏ㅋㅎ^^,]/gu,'');
+  if(/^장비(?:를)?반납(?:완료|및)?요청하신자리에(?:옮겨두었습니다|두었습니다|놓았습니다)(?:감사합니다)?$/.test(simple))return true;
+  return /^(?:고생많으셨습니다|감사합니다|올한해감사드렸습니다|올한해고생하셨습니다)*(?:(?:20\d\d년|올해|내년|새해)(?:도|에도|에)?)잘부탁드(?:리겠습니다|립니다|려요)(?:평안한연휴보내세요|새해복많이받으세요|감사합니다)*$/.test(simple);
+}
+const conditionalReturn=text=>/^반납(?:메시지|문자)?확인했습니다[.!]*장비상태를?확인한뒤이상이있으면연락드리겠습니다[.!]*$/.test(normal(text));
 const evidence=j=>j.local_context?.turn_internal?.snapshot?.navigation?.conversation_evidence;
 const outgoing=m=>m?.layout?.viewport_width>0 && m.layout.left>80 &&
   m.layout.right>=m.layout.viewport_width-36 && m.layout.right<=m.layout.viewport_width;
@@ -60,16 +68,20 @@ export function reviewObservations(rows,jobs,events){
       const ms=evidence(sample).messages,m=ms.at(-1);
       const sig=JSON.stringify(edge(ms)),key=hash(row.room+row.origin+sig);
       if(row.origin==='promise'&&outgoing(m)&&awaitsCustomer(m.text))reason='conditional';
-      if(row.origin==='channel'&&!outgoing(m)&&ms.length>=3){
+      if(row.origin==='channel'&&!outgoing(m)&&informational(m.text))reason='notice';
+      if(row.origin==='promise'&&outgoing(m)&&conditionalReturn(m.text))reason='conditional_return';
+      const promise=row.origin==='promise'&&outgoing(m)&&/^아직예약이확정되지않았습니다[.!]*장비와일정을확인한뒤확정여부를안내드리겠습니다[.!]*$/.test(normal(m.text));
+      if((promise||row.origin==='channel'&&!outgoing(m))&&ms.length>=3){
         const answered=samples.some(j=>{
           if(Date.parse(j.created_at)<Date.parse(sample.created_at))return false;
           const seq=evidence(j).messages;
           const i=seq.findIndex((_,n)=>n>=2&&JSON.stringify(edge(seq.slice(n-2,n+1)))===sig);
           const response=seq[i+1];
+          if(promise)return i>=0&&outgoing(response)&&/^(?:네,?)?(?:위건|해당건|요청하신일정)?(?:잡아드렸습니다|예약확정했습니다|예약확정되었습니다|예약해드렸습니다)[.!~]*$/.test(normal(response.text));
           return i>=0&&outgoing(response)&&normal(response.text).length>=4&&
             !/자동응답|영업시간 외|순차적으로 답변|상담 시간|채널 추가/.test(response.text);
         });
-        if(answered||sample.application?.applied_audit?.auto_reply_sent===true)reason='answered';
+        if(answered)reason=promise?'confirmed_reply':'answered';
       }
       if(ms.length>=3&&seen.has(key)&&!samples.some(j=>Date.parse(j.created_at)>seen.get(key)&&
          Date.parse(j.created_at)<Date.parse(sample.created_at)&&JSON.stringify(edge(evidence(j).messages))!==sig))reason='replay';
@@ -107,11 +119,11 @@ export function signal(job,now,roster) {
   const customer=l.left>=0&&l.left<=80&&l.right<l.viewport_width-38;
   const staff=l.right>=l.viewport_width-36&&l.left>l.viewport_width*.5;
   const conditional=awaitsCustomer(txt);
-  const promise=staff&&!conditional&&/(확인|정리|처리|발행|발송|알아보|연락|안내|회신|보내|전달).{0,36}(드리겠|드릴게|드릴께|드릴 예정|드리도록|해드릴|하겠습니다|하겠습|할게요|보내겠습니다)/.test(txt)
+  const promise=staff&&!conditional&&!conditionalReturn(txt)&&/(확인|정리|처리|발행|발송|알아보|연락|안내|회신|보내|전달).{0,36}(드리겠|드릴게|드릴께|드릴 예정|드리도록|해드릴|하겠습니다|하겠습|할게요|보내겠습니다)/.test(txt)
     &&!/(자동응답|영업시간 외|상담 시간|순차적으로 답변|상담톡|채널 추가)/.test(txt);
   const urgent=/(도착했|앞인데|매장 앞|안 열|안열|연락이 안|전화 안|작동이? 안|고장|급해|지금 현장|촬영 중|촬영중|안 켜)/.test(txt);
-  const request=customer&&!audit?.auto_reply_sent&&!job.application?.final_audit?.auto_reply_sent&&
-    (urgent||/입금|송금|이체|[?？]|부탁|해주|해 주|되나요|궁금|문의|요청|연락|확인해|가능할|계산서|아직|언제|누락|불편|파손|예약하고|취소하|답변/.test(txt));
+  const request=customer&&!informational(txt)&&!audit?.auto_reply_sent&&!job.application?.final_audit?.auto_reply_sent&&
+    (urgent||/입금|송금|이체|[?？]|부탁|해주|해 주|보내\s*주세요|되나요|궁금|문의|요청|연락|확인해|가능할|계산서|아직|언제|누락|불편|파손|예약하고|취소하|답변/.test(txt));
   if(!promise&&!request)return;
   const sh=shiftAt(observed,roster)||nextShift(observed,roster);
   const due=Math.min(sh.to,Math.max(sh.from,observed)+(urgent?5:promise?20:15)*MIN);
