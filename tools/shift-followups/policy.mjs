@@ -82,33 +82,51 @@ const order = (a,b)=>a.priority-b.priority || b.due-a.due || a.id.localeCompare(
 const escape = str => String(str).replace(/[&<>]/g,s=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[s]))
   .replace(/\b01[016789][- ]?\d{3,4}[- ]?\d{4}\b/g,'[연락처]').slice(0,75);
 
+// Labels are delivery-only. Do not change the case signature or persist customer names in case history.
+const label=value=>String(value||'').normalize('NFC')
+  .replace(/https?:\/\/\S+|www\.\S+|\S+@\S+|<[^>]*>|(?:\+?\d[ .()-]*){8,}/gi,' ')
+  .replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e|<>@&*~_\x60]/gu,' ').replace(/\s+/g,' ').trim().slice(0,24);
+function title(c,row) {
+  const who=label(row.customer_name).split(/[（(]/)[0].trim()||c.id;
+  if (c.flags.length) {
+    const items=Object.entries(row.return_counts||{}).filter(([,v])=>v?.reportedMissing>0||v?.damaged>0||v?.lost>0);
+    const names=[...new Set(items.map(([key])=>label(row.itemNames?.get(key))).filter(Boolean))];
+    const what=names.length?names.slice(0,2).join('·')+(names.length>2?' 외':'')+' ':'';
+    const kind=c.flags.map(f=>f.split(' ')[0]).join('·');
+    return who+' · '+what+kind+' 확인';
+  }
+  // Use only a known equipment category, never put check-in memo text in Slack.
+  const pending=String(row.note_checkin||'').match(/(?:^|\n)\s*(배터리|충전기|메모리카드|케이블|삼각대|마이크)\s*(?:\d+\s*개)?\s*미반납(?:\s|$)/);
+  if(c.open && pending) return who+' · '+pending[1]+' 회수 여부 확인';
+  const action=row.setup_done||row.contract_status==='반출'?'실물 확인 후 반납 마감':'반출·반납 기록 대조';
+  return who+' · '+(c.open?action:'수납 확인');
+}
 function link(c,cfg) {
-  return '<'+cfg.dashboard+'/?tid='+c.id+'|'+c.id+'>';
+  return '<'+cfg.dashboard+'/?returnTask='+c.id+(c.old?'#internal':'')+'|'+(c.title||c.id)+'>';
 }
 function rowText(c, cfg, person) {
   const owner = c.owner && c.owner!==person ? ' · 담당 '+cfg.people[c.owner].name+' / 대행' : '';
   const next = c.at ? '\n   ↳ '+stamp(c.at)+' 재확인 · '+escape(c.reason) : '';
-  return '• '+link(c,cfg)+'  '+stamp(c.due)+' 예정'+owner+'\n   '+c.labels.join(' / ')+next;
+  const details=c.labels.filter(l=>!c.title?.endsWith(l) && !l.startsWith('반납 미마감'))
+    .map(l=>l.replace(' · 실물과 검수 기록 확인',''));
+  return '• '+link(c,cfg)+'\n   '+c.id+' · '+stamp(c.due)+owner+(details.length?' · '+details.join(' / '):'')+next;
 }
 
 export function staffText(type, rows, person, cfg, until, now) {
   const titles = {start:'출근 즉시 처리', due:'재확인 기한 도래', reminder:'조치 기록 미확인', close:'퇴근 전 최종 확인', invalid:'기록 형식 수정 필요'};
   const title = '🔴 *[필수 업무] '+titles[type]+'* · '+cfg.people[person].name+'님 · '+rows.length+'건';
-  const deadline = '*'+local(until).slice(-5)+'까지* 우선 조치하고 그 결과를 남기십시오.';
+  const deadline = '*'+local(until).slice(-5)+'까지* 아래 이름을 눌러 반납 카드에 기록해 주세요.';
   const correction=type==='invalid'?'반납 메모의 날짜·시각·사유를 확인하십시오. 다음 31일 이내의 실제 시각을 입력해야 합니다.':'';
   const hasMoney=rows.some(r=>r.check);
   const normal=rows.filter(r=>!r.old);
   const old=rows.filter(r=>r.old);
-  const example = nextShift(now+MIN,cfg.roster);
   return [title,deadline,...(correction?[correction]:[]),
-    ...(type==='close'&&normal.length?['이번 근무에 처리한 결과를 지금 기록하십시오. 신규 건은 조치나 인계 기록이 여러 근무에서 반복 누락될 때만 대표에게 보고됩니다.']:[]),
     ...(normal.length ? ['*우선 조치*',...normal.map(c=>rowText(c,cfg,person))] : []),
-    ...(old.length ? ['*과거 기록 · 내부 대조만 하십시오. 고객 연락 금지*',...old.map(c=>rowText(c,cfg,person))] : []),
-    ...(normal.length ? ['최근 건은 실물·연장·연락 이력을 먼저 확인하십시오. 실제 미회수가 확인된 건만 재연락하십시오.'] : []),
+    ...(old.length ? ['*과거 기록 · 내부 대조만 · 고객 연락 금지*',...old.map(c=>rowText(c,cfg,person))] : []),
+    ...(normal.length ? ['최근 건은 실물과 연장·연락 내역을 확인한 뒤 실제 미회수 건만 연락하세요.'] : []),
     ...(hasMoney ? ['정산 표시가 있는 건만 수납을 대조하십시오. 최종 견적과 입금 확인 전에는 독촉하지 마십시오.'] : []),
-    '해결 시 원장을 갱신하십시오. 미해결이면 거래번호 → 반납 카드 → *반납 메모* 맨 아래에 다음 확인 시각과 결과를 한 줄 추가하십시오. (DM 답장은 미반영)',
-    '예시  `후속 '+stamp(example.from)+' 통화 부재, 재연락`  또는  `대표확인 파손 처리 판단 필요`',
-    '각 항목이 해결될 때까지 추적하십시오. 퇴근 전 미완료 건에는 다음 확인 시각과 조치 내용을 반드시 남기십시오.'].join('\n');
+    '전부 회수했으면 *반납 완료*를 누르세요. 완료된 건은 품목과 메모만 확인하세요.',
+    '택배 대기 등 남은 일은 *다음 확인 남기기*에서 시간과 내용을 저장하세요.'].join('\n');
 }
 
 // Run only against a complete snapshot. Keep only the relevant command from the check-in note.
@@ -125,7 +143,8 @@ export function plan(state, snapshot, cfg, now, sent) {
   };
   if (state.shift?.key!==key) state.shift={key,old:[],assigned:{}};
   const batch=state.shift, active=[], available=[], old=[], invalid=[], help=[];
-  const openIds = new Set();
+  const openIds = new Set(), titles = new Map();
+  const display=c=>({...c,title:titles.get(c.id)});
   for (const row of snapshot.trades) {
     const id=row.trade_id;
     const c=evaluate(row,snapshot.money.get(id),snapshot.blocked.has(id),snapshot.reviewed.has(id),cfg.approved?.[id],now,{ownerOnly:true});
@@ -143,6 +162,7 @@ export function plan(state, snapshot, cfg, now, sent) {
       Object.assign(item,{at:note.at,reason:note.reason,help:note.help,invalid:note.invalid,noted:now});
     }
     state.cases[id]=item;
+    titles.set(id,title(item,row));
     if (item.help) {help.push(item);continue;}
     if (item.at>now) continue;
     if (item.invalid && batch.assigned[id]) invalid.push(item);
@@ -172,7 +192,7 @@ export function plan(state, snapshot, cfg, now, sent) {
   const groups=(rows,cb)=>{
     let group=[],size=0,index=0;
     for (const c of rows) {
-      const n=rowText(c,cfg,person).length+String(c.help||'').slice(0,75).length+2;
+      const n=rowText(display(c),cfg,person).length+String(c.help||'').slice(0,75).length+2;
       if (size+n>3050) {cb(group,index++);group=[];size=0;}
       group.push(c);size+=n;
     }
@@ -188,7 +208,7 @@ export function plan(state, snapshot, cfg, now, sent) {
         if (kind==='close'&&!c.old&&c.owner===a.noticeOwner)
           a.final={id,signature:c.signature,raw:c.raw};
       }
-      emit(kind,person,chunk,staffText(kind,chunk,person,cfg,deadline,now),suffix);
+      emit(kind,person,chunk,staffText(kind,chunk.map(display),person,cfg,deadline,now),suffix);
     });
     if (newlyDue.length) staff(batch.started?'due':'start',newlyDue,Math.min(now+30*MIN,to));
     batch.started=true;
@@ -207,7 +227,7 @@ export function plan(state, snapshot, cfg, now, sent) {
   }
   const ownerRows=help.filter(c=>!c.reportedHelp);
   groups(ownerRows,chunk=>{
-    emit('help','owner',chunk,['🟠 *대표 판단 필요*',...chunk.map(c=>link(c,cfg)+' · '+escape(c.help))].join('\n'),chunk.map(c=>c.id+'@'+c.noted).join(','));
+    emit('help','owner',chunk,['🟠 *대표 판단 필요*',...chunk.map(c=>link(display(c),cfg)+' · '+escape(c.help))].join('\n'),chunk.map(c=>c.id+'@'+c.noted).join(','));
     chunk.forEach(c=>{c.reportedHelp=true;});
   });
   return messages;

@@ -3,7 +3,7 @@
 import { memo, useEffect, useId, useState } from "react";
 import type { TabKey, Trade } from "@/lib/domain/types";
 import { isCancelledTrade, phaseForDate, returnCompletionBlockers, setupProgress, timeLabel } from "@/lib/domain/status";
-import { ensureTradePhotos, setKakaoConversationChecked, toggleReturn, toggleSetup } from "@/lib/data/store";
+import { ensureTradePhotos, setKakaoConversationChecked, setPhaseNote, toggleReturn, toggleSetup } from "@/lib/data/store";
 import { HandoverChecklist } from "./HandoverChecklist";
 import { RiskPanel } from "./RiskPanel";
 import { PhotoStrip } from "./PhotoStrip";
@@ -48,6 +48,70 @@ function prepHint(trade: Trade) {
   return "수량과 작동 상태 확인";
 }
 
+function returnExceptions(trade: Trade) {
+  const rows: string[] = [];
+  for (const [counts, packed] of [[trade.returnCounts, false], [trade.packing?.counts, true]] as const) {
+    for (const [id, c] of Object.entries(counts ?? {})) {
+      if (!c?.reportedMissing && !c?.damaged && !c?.lost) continue;
+      const item = trade.equipments.find(e => e.scheduleId === id);
+      const name = packed ? trade.packing?.entries?.find(e => e.partId === id)?.name : item?.actualName || item?.name;
+      const summary = [c.reportedMissing && "미반납 " + c.reportedMissing, c.damaged && "파손 " + c.damaged,
+        c.lost && "분실 " + c.lost].filter(Boolean).join(" · ");
+      rows.push((name || (packed ? "구성품" : "장비")) + " " + summary);
+    }
+  }
+  return rows;
+}
+
+// Same one-line format and Korea-time range as shift-followups/parseNote.
+export function returnReminderLine(when: string, reason: string, now = Date.now()) {
+  const at = Date.parse(when + ":00+09:00");
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(when) || !(at > now && at <= now + 31 * 86400000) ||
+    new Date(at + 9 * 3600000).toISOString().slice(0, 16) !== when) return "";
+  const text = reason.trim().replace(/[\r\n]+/g, " ");
+  if (text.length < 2) return "";
+  return "후속 " + when.slice(5,10).replace("-", "/") + " " + when.slice(11) + " " + text;
+}
+
+function ReturnFollowUp({ trade, editing, open, setOpen }: {
+  trade: Trade; editing: boolean; open: boolean; setOpen: (v: boolean) => void;
+}) {
+  const [error, setError] = useState("");
+  const last = trade.noteCheckin?.split(/\r?\n/).map(s => s.trim()).filter(s => /^(후속|대표확인)(\s|$)/.test(s)).at(-1);
+  if (last?.startsWith("대표확인")) return <p className="font-bold">대표 확인 요청이 기록되어 있습니다.
+    {open && <button type="button" className="tap px-3" onClick={() => setOpen(false)}>닫기</button>}
+  </p>;
+  if (!open) return (
+    <button type="button" disabled={editing} onClick={() => { setError(""); setOpen(true); }}
+      className="tap min-h-11 w-full rounded-xl border border-line bg-white px-2 font-bold text-brand-700 disabled:opacity-50">
+      다음 확인 남기기
+    </button>
+  );
+  return (
+    <form className="space-y-2" onSubmit={event => {
+      event.preventDefault();
+      const form = new FormData(event.currentTarget);
+      const line = returnReminderLine(String(form.get("when") || ""), String(form.get("reason") || ""));
+      if (!line) { setError("앞으로 31일 이내의 시각과 확인할 내용을 두 글자 이상 입력하세요."); return; }
+      setPhaseNote(trade.tradeId, "checkin", [trade.noteCheckin, line].filter(Boolean).join("\n"));
+      setOpen(false);
+    }}>
+      <label className="block font-semibold">다시 확인할 날짜와 시간 (한국 시간)
+        <input type="datetime-local" name="when" required className="block min-h-11 w-full min-w-0 rounded-lg border border-line bg-white p-2 text-base" />
+      </label>
+      <label className="block font-semibold">확인할 내용
+        <input name="reason" required minLength={2} maxLength={120} placeholder="예) 택배 접수됨, 배터리 도착 확인"
+          className="block min-h-11 w-full rounded-lg border border-line bg-white p-2 text-base" />
+      </label>
+      {error && <p role="alert" className="text-attention-fg">{error}</p>}
+      <div className="flex items-center gap-3">
+        <button type="button" className="tap min-h-11 px-3" onClick={() => setOpen(false)}>취소</button>
+        <button type="submit" disabled={editing} className="tap min-h-11 flex-1 rounded-lg bg-brand-600 font-bold text-white">반납 메모에 저장</button>
+      </div>
+    </form>
+  );
+}
+
 // React.memo: 스토어 emit(저장 토스트·내부 동기화 등)마다 그날의 카드 수십 장이
 // 통째로 재렌더되는 것을 막는다. props가 전부 원시값 + 스토어의 안정 참조(trade)라
 // 기본 얕은 비교로 충분하다 — mutateTrade는 변경된 거래만 새 참조로 만든다.
@@ -57,12 +121,16 @@ export const ScheduleCard = memo(function ScheduleCard({
   tab,
   onFinished,
   defaultOpen = false,
+  returnTask = false,
+  internalOnly = false,
 }: {
   trade: Trade;
   date: string;
   tab: TabKey;
   onFinished?: (value: { tradeId: string; phase: 'checkout' | 'checkin' } | null) => void;
   defaultOpen?: boolean;
+  returnTask?: boolean;
+  internalOnly?: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   const [completing, setCompleting] = useState(false);
@@ -77,12 +145,15 @@ export const ScheduleCard = memo(function ScheduleCard({
   // 확인은 이 화면의 작업 단계에만 유효하다. 메모가 바뀌면 이전 체크를 재사용하지 않는다.
   const [acknowledgedNotes, setAcknowledgedNotes] = useState<string | null>(null);
   const [editingNotes, setEditingNotes] = useState(false);
+  const [scheduling, setScheduling] = useState(false);
   const memoHelpId = useId();
   const hasNotes = !!(trade.noteCheckout?.trim() || trade.noteCheckin?.trim() || trade.packing?.note?.trim());
   const notesKey = JSON.stringify([trade.tradeId, phase, trade.noteCheckout ?? "", trade.noteCheckin ?? "", trade.packing?.note ?? ""]);
   const notesChecked = acknowledgedNotes === notesKey;
   const completionRecorded = isCheckout ? trade.setupDone : trade.returnDone;
+  const alreadyReturned = returnTask && (trade.returnDone || trade.contractStatus === "반납완료");
   const memoBlocked = !completionRecorded && (editingNotes || (hasNotes && !notesChecked));
+  const exceptions = returnTask ? returnExceptions(trade) : [];
 
   useEffect(() => { setAcknowledgedNotes(null); }, [notesKey, completionRecorded]);
   useEffect(() => { setEditingNotes(false); setCompletionError(""); }, [trade.tradeId, phase]);
@@ -112,11 +183,14 @@ export const ScheduleCard = memo(function ScheduleCard({
       } finally { setCompleting(false); }
       return;
     }
+    if (alreadyReturned || scheduling) return;
     // 완료 버튼 자체가 직원의 명시적 판단이다. 개별 수량 입력을 추가로 강제하지 않는다.
     // 입력하지 않은 상세 기록은 채우지 않고, 완료 의도만 내구 outbox에 남긴다.
     setCompleting(true); setCompletionError("");
     try {
-      const result = await toggleReturn(trade.tradeId, { force: true });
+      const result = returnTask
+        ? await toggleReturn(trade.tradeId, { force: true }, "complete")
+        : await toggleReturn(trade.tradeId, { force: true });
       if (!result.ok) { setCompletionError(result.error); setOpen(true); }
       else onFinished?.(null);
     } catch (error) {
@@ -126,8 +200,8 @@ export const ScheduleCard = memo(function ScheduleCard({
 
   // 완료되면 상세 자동 접힘 (처리됨 느낌)
   useEffect(() => {
-    if (done) setOpen(false);
-  }, [done]);
+    if (done && !returnTask) setOpen(false);
+  }, [done, returnTask]);
 
   useEffect(() => {
     ensureTradePhotos([trade.tradeId]);
@@ -138,7 +212,7 @@ export const ScheduleCard = memo(function ScheduleCard({
   return (
     <div
       className={`animate-pop relative overflow-hidden rounded-xl2 shadow-card ring-1 transition-all duration-300 ${
-        done ? "bg-checkin-bg/40 opacity-75 ring-checkin-ring" : "bg-white ring-line/60"
+        done && !returnTask ? "bg-checkin-bg/40 opacity-75 ring-checkin-ring" : "bg-white ring-line/60"
       }`}
     >
       <span className={`absolute inset-y-0 left-0 w-1 ${done ? "bg-checkin-fg" : accent}`} />
@@ -173,10 +247,10 @@ export const ScheduleCard = memo(function ScheduleCard({
             </button>
             {trade.company && <span className="text-ink-faint">· {trade.company}</span>}
           </div>
-          <div className="mt-0.5 text-[12px] tabular-nums text-ink-mute">{trade.tradeId}</div>
+          <div className="mt-0.5 text-[12px] tabular-nums text-ink-mute">{trade.tradeId}{returnTask && " · 반납 예정일 " + date}</div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        {!internalOnly && <div className="flex shrink-0 items-center gap-2">
           <MyReservationLinkButton tradeId={trade.tradeId} compact />
           {/* PC(넓은 화면)에선 번호 노출 — 보고 폰으로 검 */}
           <span className="hidden text-[13.5px] font-semibold tabular-nums text-ink-soft sm:inline">{trade.customerPhone}</span>
@@ -187,22 +261,34 @@ export const ScheduleCard = memo(function ScheduleCard({
           >
             <Phone className="h-4 w-4" />
           </a>
-        </div>
+        </div>}
       </div>
 
-      {/* 등록된 예약의 관리 진입점은 접힌 카드에서도 항상 보인다. */}
       <div className="px-4 pl-5 pt-3">
-        <TradeActions trade={trade} compact />
+        {returnTask ? (
+          <div className="space-y-2 rounded-xl bg-paper p-3 text-sm leading-relaxed text-ink">
+            {internalOnly && <p className="font-bold text-attention-fg">과거 기록 · 내부 대조만 진행하세요. 고객 연락 금지</p>}
+            {exceptions.length > 0 && <p className="font-bold text-attention-fg">확인할 기록 · {exceptions.join(" / ")}</p>}
+            <p>{alreadyReturned && exceptions.length
+              ? "반납은 이미 마감됐습니다. 실제 회수한 품목만 아래에서 체크하고, 반출하지 않은 품목은 반납 메모에 적어 주세요."
+              : alreadyReturned ? "이미 반납 완료된 건입니다. 추가로 확인한 내용만 반납 메모에 남겨 주세요."
+              : "전부 돌아온 게 확실하면 아래 ‘반납 완료’를 누르세요. 아직 확인 중이면 다음 확인을 남겨 주세요."}</p>
+            {(scheduling || !alreadyReturned || exceptions.length > 0) &&
+              <ReturnFollowUp trade={trade} editing={editingNotes || completing} open={scheduling} setOpen={setScheduling} />}
+          </div>
+        ) : <TradeActions trade={trade} compact />}
       </div>
 
       {!isCheckout && <ReturnOwner key={trade.tradeId} tradeId={trade.tradeId} expanded={open} />}
 
       {/* 전체메모는 접힘 여부와 관계없이 완료 버튼보다 먼저 읽는다. */}
-      <TradeNotes
-        key={`${trade.tradeId}:${phase}`}
-        trade={trade} phase={phase} showAdd={open}
-        onEditingChange={handleNoteEditingChange}
-      />
+      <fieldset disabled={scheduling} className="min-w-0">
+        <TradeNotes
+          key={`${trade.tradeId}:${phase}`}
+          trade={trade} phase={phase} showAdd={open}
+          onEditingChange={handleNoteEditingChange}
+        />
+      </fieldset>
 
       {!completionRecorded && (hasNotes || editingNotes) && (
         <div className="px-4 pl-5 pt-3">
@@ -254,7 +340,7 @@ export const ScheduleCard = memo(function ScheduleCard({
         <button
           type="button"
           onClick={handleDoneToggle}
-          disabled={memoBlocked || completing}
+          disabled={memoBlocked || completing || alreadyReturned || scheduling}
           aria-describedby={memoBlocked ? memoHelpId : undefined}
           className={`tap flex flex-1 items-center justify-center gap-2 rounded-xl py-2.5 text-[14px] font-bold ring-1 disabled:cursor-not-allowed disabled:opacity-50 ${
             done
@@ -269,7 +355,7 @@ export const ScheduleCard = memo(function ScheduleCard({
           </span>
           {isCheckout
             ? completing ? "구성 확인 중…" : done ? "반출 완료됨" : "반출 완료"
-            : done ? "반납 완료됨" : "반납 완료"}
+            : done || alreadyReturned ? "반납 완료됨" : "반납 완료"}
         </button>
         <button
           type="button"
@@ -290,7 +376,7 @@ export const ScheduleCard = memo(function ScheduleCard({
           className="tap mx-4 ml-5 mt-2.5 block w-[calc(100%-2.25rem)] rounded-xl bg-attention-bg px-3 py-2.5 text-left ring-1 ring-attention-ring"
         >
           <span className="block text-[12px] font-extrabold text-attention-fg">
-            개별 반납 기록 안내 · 직원 판단으로 완료 가능
+            {returnTask ? "실물과 대조할 품목" : "개별 반납 기록 안내 · 직원 판단으로 완료 가능"}
           </span>
           <span className="mt-1 block text-[12px] font-semibold leading-relaxed text-attention-fg">
             {returnBlockers.slice(0, 3).map((b) => (
@@ -321,7 +407,7 @@ export const ScheduleCard = memo(function ScheduleCard({
       {/* 사진은 완료 카드가 접혀도 항상 접근할 수 있어야 한다. */}
       <div className="px-4 pb-4 pl-5">
         <PhotoStrip tradeId={trade.tradeId} photos={trade.photos} showThumbnails={open} />
-        <PaymentControls trade={trade} />
+        {!returnTask && <PaymentControls trade={trade} />}
       </div>
 
       {customerOpen && <CustomerSheet tradeId={trade.tradeId} name={trade.customerName} phone={trade.customerPhone} onClose={() => setCustomerOpen(false)} />}

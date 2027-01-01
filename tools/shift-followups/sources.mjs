@@ -31,7 +31,7 @@ export async function snapshot(cfg,state,now,db=database(cfg)) {
   const full=state.shift?.key!==shift?.key || !state.shift;
   const tracked=Object.keys(state.cases).filter(validId);
   const recent=new Date(Math.max(state.cutoff,now-7*DAY)).toISOString();
-  const fields='trade_id,return_at,return_done,contract_status,setup_done,note_checkin,deposit_status,amount,payment_warning,return_counts,packed:packing_manifest->counts';
+  const fields='trade_id,customer_name,return_at,return_done,contract_status,setup_done,note_checkin,deposit_status,amount,payment_warning,return_counts,packed:packing_manifest->counts';
   const byIds=async (table,columns,order,ids,extra={})=>{
     const out=[];
     for(let n=0;n<ids.length;n+=120) {
@@ -71,6 +71,18 @@ export async function snapshot(cfg,state,now,db=database(cfg)) {
   const money=new Map(accounts.map(a=>[a.trade_id,a]));
   if (full && !money.size) throw Error('수납 원장 조회 확인 필요');
   const reviewed=new Set(evidence.filter(e=>e.evidence_hash===last.get(e.trade_id)?.evidence_hash).map(e=>e.trade_id));
+  // Only fetch item names for unreviewed exceptions, never infer items from a memo.
+  const flagged=new Map(trades.filter(t=>validId(t.trade_id) && !reviewed.has(t.trade_id) &&
+    Object.values(t.return_counts||{}).some(c=>c?.reportedMissing>0||c?.damaged>0||c?.lost>0))
+    .map(t=>[t.trade_id,t]));
+  try {
+    const items=await byIds('schedule_items','trade_id,schedule_id,actual_name,name','trade_id,schedule_id',[...flagged.keys()],{removed_at:'is.null'});
+    for (const item of items) {
+      const t=flagged.get(item.trade_id);
+      if (!t || !Object.hasOwn(t.return_counts,item.schedule_id)) continue;
+      (t.itemNames??=new Map()).set(item.schedule_id,item.actual_name||item.name);
+    }
+  } catch { /* Missing optional labels must not hide an assignment. */ }
   return {trades,money,actors,blocked,reviewed,full};
 }
 
