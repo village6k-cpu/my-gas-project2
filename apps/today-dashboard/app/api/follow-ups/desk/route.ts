@@ -33,6 +33,8 @@ export async function GET(req:NextRequest) {
     const { data, error } = await read(start);
     if (error) return reject(error.code,error.message);
     if (!data?.who) return reject("","");
+    // brief에는 total과 cards가 없다. 목록 합치기를 실행하면 요약까지 503이 된다.
+    if (view === "brief") return reply({ ...data, canReview: isInventoryOwner(user) });
     const size = 18;
     const pages = view === "home" && page === 0 && data.view === "staff" ? groupSize : batch;
     const end = Math.min(start + pages, Math.ceil(data.total / size));

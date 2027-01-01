@@ -25,7 +25,7 @@ function route(name,{user=staff,manager=false,onDuty=true,available=true,reply={
   const compiled=ts.transpileModule(readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}});
   const exports={};
   Function('exports','require',compiled.outputText)(exports,key=>{assert.ok(modules[key]);return modules[key];});
-  return {record,post:body=>exports.POST({json:async()=>body}),get:()=>exports.GET({nextUrl:new URL('https://example.invalid')})};
+  return {record,post:body=>exports.POST({json:async()=>body}),get:(query='')=>exports.GET({nextUrl:new URL('https://example.invalid/'+query)})};
 }
 const item={id:staff.id,v:1,note:'고객에게 안내 결과 전달',action:'done'};
 test('원장 전체 조회와 기존 수납 재배정은 대표 전용',async()=>{
@@ -100,4 +100,13 @@ test('입금 문자만 조회할 때 근무 권한과 예약번호를 검증하�
   assert.equal((await r.post({...input,trade:''})).status,400);
   assert.equal((await r.post(input)).status,200);
   assert.deepEqual(r.record,[['service_bank_sms',{p_trade:input.trade,p_actor:staff.id,p_sender:'입금고객'}]]);
+});
+
+test('오늘 일정의 후속업무 요약은 카드가 없어도 한 번에 읽는다', async()=>{
+  const data={who:'staff',counts:{ready:3},invoice:2,issues:1};
+  const r=route('follow-ups/desk',{reply:{data}});
+  const result=await r.get('?view=brief');
+  assert.equal(result.status,200);
+  assert.equal(result.body.invoice,2);
+  assert.equal(r.record.length,1);
 });

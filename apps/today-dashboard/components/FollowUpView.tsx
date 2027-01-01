@@ -9,9 +9,9 @@ import { Refresh } from "@/components/icons";
 import { actionBody, buildInboxView } from "@/lib/followups/inbox-model.mjs";
 import { OwnerTriageView } from "@/components/OwnerTriageView";
 import { AutomationAuditView } from "@/components/AutomationAuditView";
-import dynamic from "next/dynamic";
-
-const InvoiceRequestsView = dynamic(() => import("@/components/InvoiceRequestsView").then(mod => mod.InvoiceRequestsView));
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import { InvoiceRequestsView } from "@/components/InvoiceRequestsView";
 
 type ViewKey = "now" | "snoozed" | "completed";
 type FollowUpSection = ViewKey | "automation" | "invoices" | "owner";
@@ -133,12 +133,10 @@ function caseTone(caseItem: InquiryCase) {
 
 export function FollowUpView({ active: paneActive = true }: { active?: boolean }) {
   const [,updateInvoiceCount]=useState(0);
-  const [sectionKey,setKey]=useState<string|null>(null);
-  useEffect(()=>{if(paneActive)setKey(new URLSearchParams(window.location.search).get("section")||"desk");},[paneActive]);
-  if(sectionKey===null) return null;
+  const sectionKey = useSearchParams().get("section") || "desk";
   if(sectionKey==="history" || sectionKey==="repeats") return <IncidentView active={paneActive} repeatsOnly={sectionKey==="repeats"} />;
   if(sectionKey==="invoices") return <div className="safe-top min-h-screen bg-paper pb-24">
-    <ViewHeader title="계산서 요청"><a href="/follow-ups" className="font-bold text-brand-700">← 근무 후속업무</a></ViewHeader>
+    <ViewHeader title="계산서 요청"><Link href="/follow-ups" className="font-bold text-brand-700">← 근무 후속업무</Link></ViewHeader>
     <InvoiceRequestsView active={paneActive} refreshVersion={0} onCount={updateInvoiceCount} />
   </div>;
   return ["owner","original","automation"].includes(sectionKey)
