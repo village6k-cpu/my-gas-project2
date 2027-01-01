@@ -9,7 +9,7 @@ const proofs = { card: "학생증", enrollment: "재학증명서", not_student: 
 type Proof = keyof typeof proofs;
 type Pending = { status: "pending"; revision: string; student: boolean; missed: boolean; uncertain: boolean };
 type State = Pending | { status: "verified"; proof: Proof; at: string; staff: string | null }
-  | { status: "repeat" } | { status: "error" };
+  | { status: "repeat"; history?: boolean } | { status: "error" };
 const url = "/api/checkout/identity";
 const changed = "pickup-identity-changed";
 const queue = new Map<string, Set<(v: State) => void>>();
@@ -54,16 +54,20 @@ export function usePickupIdentity(t: Trade, enabled: boolean) {
       const request = ++sequence;
       read(t.tradeId, state => { if (sequence === request) set({ key, state }); });
     };
+    const onChange = (event: Event) => {
+      const applies = (event as CustomEvent).detail?.applies;
+      if (!applies || applies((t.customerPhone || "").replace(/\D/g, "").slice(-8))) refresh();
+    };
     const onVisible = () => { if (!document.hidden) refresh(); };
     refresh();
-    window.addEventListener(changed, refresh);
+    window.addEventListener(changed, onChange);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       sequence++;
-      window.removeEventListener(changed, refresh);
+      window.removeEventListener(changed, onChange);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [key, t.tradeId, attempt]);
+  }, [key, t.tradeId, t.customerPhone, attempt]);
   const state = key && key === result?.key ? result.state : undefined;
   return {
     state, active, blocked: active && state?.status !== "verified" && state?.status !== "repeat",
@@ -143,7 +147,10 @@ function CheckForm({ tradeId, pending, identity, afterPickup }: {
 
 export function PickupIdentity({ trade, identity }: { trade: Trade; identity: Identity }) {
   const { state } = identity;
-  if (!identity.active || state?.status === "repeat") return null;
+  if (!identity.active) return null;
+  if (state?.status === "repeat") return state.history && !trade.setupDone
+    ? <p className="mx-5 mt-2 text-[12px] font-semibold text-ink-soft">재방문 · 과거 이용 기록과 이름·연락처 일치</p>
+    : null;
   if (!state) return <p className="mx-5 mt-2 text-xs text-ink-mute">방문 이력 확인 중…</p>;
   if (state.status === "error") return <p role="alert" className={panel}>본인 확인 기록 조회 실패
     <button type="button" onClick={identity.retry} className="ml-3 font-bold underline">다시 조회</button></p>;

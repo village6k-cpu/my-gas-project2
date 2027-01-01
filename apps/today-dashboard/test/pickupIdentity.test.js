@@ -7,12 +7,12 @@ const ts = require('typescript');
 const React = require('react');
 const {renderToStaticMarkup} = require('react-dom/server');
 
-function load(file, mocks) {
+function load(file, mocks, globals = {}) {
   const code = ts.transpileModule(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), {
     compilerOptions: {module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022},
   }).outputText;
   const module = {exports:{}};
-  vm.runInNewContext(code, {module,exports:module.exports,require: n => mocks[n] ?? require(n)});
+  vm.runInNewContext(code, {...globals,module,exports:module.exports,require: n => mocks[n] ?? require(n)});
   return module.exports;
 }
 
@@ -59,6 +59,11 @@ test('student proof cannot be skipped for a flagged general-rate pickup, even on
   assert.match(show(pending), /반출 후 누락 · 반납 때 확인/);
   assert.match(show(pending), /신분증·학생증 미확인/);
   assert.equal(show({status:'repeat'}),'');
+  const match = renderToStaticMarkup(React.createElement(PickupIdentity,{
+    trade:{tradeId,setupDone:false},identity:{active:true,state:{status:'repeat',history:true}},
+  }));
+  assert.match(match,/재방문 · 과거 이용 기록과 이름·연락처 일치/);
+  assert.doesNotMatch(match,/확인 완료|미확인/);
   assert.match(show({status:'error'}),/다시 조회/);
   let i = 0;
   const open = load('components/PickupIdentity.tsx', {
@@ -76,4 +81,34 @@ test('student proof cannot be skipped for a flagged general-rate pickup, even on
   assert.match(form(false),/비학생/);
   assert.match(form(false),/disabled=""[^>]*>직접 확인한 내용 저장/);
   assert.doesNotMatch(form(false),/checked=""|type="file"|type="text"/);
+});
+
+test('a committed pickup refreshes the matching open cards once without a sheet fetch', () => {
+  const hooks = {}, timers = [], seen = [], calls = [];
+  const channel = {
+    on(_, filter, handler) { hooks[filter.table] = handler; return this; },
+    subscribe(fn) { hooks.connect = fn; return this; },
+  };
+  const {subscribeChanges} = load('lib/data/remote.ts', {
+    '../supabase/client':{supabase:{channel:() => channel, removeChannel() {}}},
+    './mappers':{}, '../domain/catalog':{}, '../domain/status':{},
+  }, {
+    window:{dispatchEvent(e) {
+      assert.equal(e.type,'pickup-identity-changed');
+      seen.push(['90908841','90908842','90908843'].filter(e.detail.applies));
+    }},
+    document:{hidden:false}, CustomEvent, setTimeout: fn => timers.push(fn), clearTimeout() {},
+  });
+  const unsubscribe = subscribeChanges(change => calls.push(change.tradeId));
+  hooks.connect('SUBSCRIBED');
+  hooks.trades({new:{trade_id:'991230-960',customer_phone:'010-9090-8841',setup_done:true}});
+  hooks.trades({new:{trade_id:'991230-961',customer_phone:'+82 10 9090 8842'}});
+  assert.equal(timers.length,1);
+  timers.shift()();
+  assert.deepEqual(calls,['991230-960','991230-961']);
+  assert.deepEqual(seen,[['90908841','90908842']]);
+  hooks.connect('SUBSCRIBED');
+  timers.shift()();
+  assert.equal(seen[1].length,3);
+  unsubscribe();
 });

@@ -528,11 +528,30 @@ export function subscribeChanges(onChange: (change: RemoteChange) => void, onRes
   const sb = supabase;
   if (!sb) return () => {};
   let wasSubscribed = false;
+  // A previous pickup may complete on another device while the next card is open.
+  // Coalesce changes on the existing realtime channel. No extra feed or polling.
+  let refresh: ReturnType<typeof setTimeout> | undefined;
+  const touched = new Set<string>();
+  function invalidatePickup(phone?: string) {
+    if (typeof window === "undefined" || document.hidden) return;
+    // Only a refresh hint. Authorization and exact identity matching stay in Postgres.
+    touched.add(String(phone ?? "").replace(/\D/g, "").slice(-8));
+    if (refresh) return;
+    refresh = setTimeout(() => {
+      refresh = undefined;
+      window.dispatchEvent(new CustomEvent("pickup-identity-changed", {
+        detail: { applies: (v: string) => touched.has("") || touched.has(v) },
+      }));
+      touched.clear();
+    }, 500);
+  }
   const ch = sb
     .channel("village-changes")
-    .on("postgres_changes", { event: "*", schema: "village", table: "trades" }, (payload: any) =>
-      onChange({ table: "trades", tradeId: tradeIdFromPayload(payload) })
-    )
+    .on("postgres_changes", { event: "*", schema: "village", table: "trades" }, (payload: any) => {
+      onChange({ table: "trades", tradeId: tradeIdFromPayload(payload) });
+      invalidatePickup(payload.new?.customer_phone);
+      if (payload.old?.customer_phone) invalidatePickup(payload.old.customer_phone);
+    })
     .on("postgres_changes", { event: "*", schema: "village", table: "schedule_items" }, (payload: any) =>
       onChange({ table: "schedule_items", tradeId: tradeIdFromPayload(payload) })
     )
@@ -541,10 +560,11 @@ export function subscribeChanges(onChange: (change: RemoteChange) => void, onRes
     )
     .subscribe((status: string) => {
       if (status !== "SUBSCRIBED") return;
-      if (wasSubscribed) onResync?.();
+      if (wasSubscribed) { invalidatePickup(); onResync?.(); }
       wasSubscribed = true;
     });
   return () => {
+    if (refresh) clearTimeout(refresh);
     sb.removeChannel(ch);
   };
 }
