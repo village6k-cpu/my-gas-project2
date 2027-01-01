@@ -31,7 +31,8 @@ export async function POST(req: NextRequest) {
     if (error) return json({}, 503);
     if (!data) return json({ offer: null });
     const { rate, cap, min, until, state } = data;
-    const notice = /^(optional|requested|sending|delivered)$/.test(data.notice) && /^\d{6}-\d{3}$/.test(trade.tradeId)
+    const notice = state === "available" && /^(optional|requested|sending|delivered)$/.test(data.notice) &&
+      /^\d{6}-\d{3}$/.test(trade.tradeId)
       ? data.notice : undefined;
     return json({ offer: { rate, cap, min, until, state, notice } });
   } catch { return json({}, 503); }
