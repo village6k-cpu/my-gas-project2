@@ -1,9 +1,9 @@
 "use client";
 
 import { useState } from "react";
+import { currentInventory, inquiryPlan, type RiskAlert } from "@/lib/domain/partnerInquiry";
+import { PartnerInquiry } from "./PartnerInquiry";
 
-type RiskBooking = { tid?: string; customer?: string; from?: string; to?: string; qty?: number; name?: string };
-type RiskAlert = { equipment?: string; stock?: number; booked?: number; overBy?: number; severity?: string; kind?: string; reason?: string; start?: string; end?: string; component?: string; candidates?: string[]; bookings?: RiskBooking[] };
 export type InventoryRiskViewData = {
   inventoryAlerts?: RiskAlert[];
   inventoryCoverage?: { start?: string; end?: string; allFuture?: boolean; complete?: boolean; schedules?: number };
@@ -25,7 +25,12 @@ export function InventoryRiskPanel({ data }: { data: InventoryRiskViewData }) {
   const isNameRisk = (a: RiskAlert) => a.kind === "unknown_equipment" || a.kind === "ambiguous_equipment";
   const filtered = alerts.filter(a => filter === "all" || (filter === "conflict" ? a.severity === "conflict" : isNameRisk(a)));
   const monitor = data.inventoryMonitor;
-  const stale = !data.inventoryGeneratedAt || Date.now() - Date.parse(data.inventoryGeneratedAt) > 180_000;
+  const stale = !currentInventory(data.inventoryGeneratedAt);
+  const sourceIssue = alerts.some(a => a.kind === "source_unavailable");
+  const eligible = (a: RiskAlert) => !sourceIssue && !alerts.some(b =>
+    b.kind === "invalid_supply_allocation" && b.equipment === a.equipment);
+  const plans = alerts.filter(a => a.kind === "shortage" && eligible(a))
+    .map(a => inquiryPlan(a)).filter(p => p !== null);
   const monitorLate = !monitor?.lastScanAt || Date.now() - Date.parse(monitor.lastScanAt) > 180_000;
   const clear = data.inventoryCoverage?.complete === true && !alerts.length && !stale;
 
@@ -68,6 +73,10 @@ export function InventoryRiskPanel({ data }: { data: InventoryRiskViewData }) {
                 </p>
               ))}
             </div>
+            {a.severity === "conflict" && a.kind === "shortage" && (
+              <PartnerInquiry alert={a} generatedAt={data.inventoryGeneratedAt}
+                sourceIssue={!eligible(a)} plans={plans} />
+            )}
           </article>
         ))}
       </div>
