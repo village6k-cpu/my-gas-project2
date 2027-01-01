@@ -20,7 +20,14 @@ function loadRoute(name, { rows = [], balances = [], recordError, token = 'termi
     return chain;
   }
   const dependencies = {
-    'next/server': next,
+    'next/server': { ...next, after: cb => { calls.after = cb; } },
+    '@/lib/server/paymentLedgerHandoff': {
+      prepareTerminalLookup: async ids => { calls.prepared = Array.from(ids); },
+      checkTerminalReservation: async id => {
+        calls.claimed = id;
+        return {balances:await dependencies['@/lib/server/paymentLedger'].getPayablePaymentBalances([id]),source:'direct'};
+      },
+    },
     '@supabase/supabase-js': { createClient: () => ({ from: query }) },
     '@/lib/server/gasPublic': { gasPost: async value => { calls.gas.push(value); throw new Error('enabled allocation routes must not blindly mark a full reservation paid/refunded'); } },
     '@/lib/server/phoneNormalize': { normalizePhoneLast8: value => String(value).replace(/\D/g, '').slice(-8) },
@@ -122,5 +129,14 @@ test('only a phone search can use preview. reservation always forces a fresh che
     assert.equal((await lookup(route,query)).status,200);
     assert.equal(calls.balances.length,1);
     assert.equal(!!calls.preview,!query.includes('reservation='));
+    if (query.includes('reservation=')) {
+      assert.equal(calls.claimed,id);
+      assert.equal(calls.after,undefined);
+    } else {
+      assert.equal(calls.claimed,undefined);
+      assert.equal(calls.prepared,undefined);
+      await calls.after();
+      assert.deepEqual(calls.prepared,[id]);
+    }
   }
 });

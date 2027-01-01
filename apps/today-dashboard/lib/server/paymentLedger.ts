@@ -221,11 +221,20 @@ function unmarkedOrUnpaid(status: unknown) {
 }
 
 type PhoneCandidate = { trade_id: string; amount: number | null; contract_status: string };
+export type TerminalRead = { tradeId: string; observedAt: string; eligible: boolean };
 // 정기 수납 동기화 한 주기를 넘기면 단말 조회에서도 원장을 다시 읽는다.
 const PHONE_PREVIEW_MAX_AGE = 12 * 60_000;
 
 // 화면 선택용. 결제 권한이나 응답을 캐시하지 않고 매번 실시간 잔액과 승인 이력을 대조한다.
-async function terminalAccounts(db: Db, tids: string[], preview?: PhoneCandidate[]) {
+async function terminalAccounts(db: Db, tids: string[], preview?: PhoneCandidate[], fresh?: TerminalRead) {
+  // Only the server can supply a one-use, post-click observation. If a
+  // concurrent sync won the race, repeat the authoritative read.
+  if (!preview && fresh && tids.length === 1 && tids[0] === fresh.tradeId) {
+    if (!fresh.eligible) return [];
+    const current = await paymentBalances(tids, db);
+    if (current.length === 1 && current[0].trade_id === fresh.tradeId &&
+        Date.parse(current[0].observed_at) === Date.parse(fresh.observedAt)) return current;
+  }
   if (preview && tids.length) {
     const accounts = await paymentBalances(tids, db);
     const byId = new Map(accounts.map(a => [a.trade_id, a]));
@@ -242,9 +251,9 @@ async function terminalAccounts(db: Db, tids: string[], preview?: PhoneCandidate
   return paymentBalances(currentIds, db);
 }
 
-export async function getPayablePaymentBalances(tids: string[], preview?: PhoneCandidate[]) {
+export async function getPayablePaymentBalances(tids: string[], preview?: PhoneCandidate[], fresh?: TerminalRead) {
   const db = paymentDb();
-  const accounts = await terminalAccounts(db, tids, preview);
+  const accounts = await terminalAccounts(db, tids, preview, fresh);
   // 현장 추가분이나 부분 수납 잔액은 직원 정산 대상이다. 단말에서는 최초 결제만 받는다.
   const unpaid = accounts.filter(a =>
     a.status === "미입금" && unmarkedOrUnpaid(a.deposit_status) && !a.review_required &&

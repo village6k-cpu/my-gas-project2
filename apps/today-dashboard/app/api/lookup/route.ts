@@ -12,7 +12,8 @@
  *   (현재 anon 정책 proto_all 또는 lockdown.sql 실행 여부에 따라 service role 키 필요)
  */
 
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
+import { checkTerminalReservation, prepareTerminalLookup } from "@/lib/server/paymentLedgerHandoff";
 import { createClient } from "@supabase/supabase-js";
 import { gasPost } from "@/lib/server/gasPublic";
 import { getPayablePaymentBalances, paymentLedgerEnabled } from "@/lib/server/paymentLedger";
@@ -207,10 +208,12 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     };
     const trades: Row[] = [];
     const ledger = paymentLedgerEnabled();
-    const [itemResult, balances] = await Promise.all([
+    const [itemResult, payment] = await Promise.all([
       itemQuery,
-      ledger ? getPayablePaymentBalances(candidateIds, reservation ? undefined : candidates) : null,
+      !ledger ? null : reservation ? checkTerminalReservation(candidateIds[0])
+        : getPayablePaymentBalances(candidateIds, candidates).then(balances => ({ balances, source: "preview" })),
     ]);
+    const balances = payment?.balances;
     if (balances) {
       const byId = new Map(balances.map(a => [a.trade_id, a]));
       // 잔액 뷰의 반환 순서는 보장되지 않는다. 반출일 내림차순으로 조회한 예약 순서를 유지한다.
@@ -269,7 +272,13 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       ...(t.billedAmount !== undefined ? { billedAmount: t.billedAmount, paidAmount: t.paidAmount } : {}),
     }));
 
-    return lookupJson({ matches });
+    if (ledger && !reservation) {
+      after(async () => {
+        try { await prepareTerminalLookup(matches.map(t => t.tradeId)); }
+        catch { /* Optional connection only. A normal request still reads the ledger. */ }
+      });
+    }
+    return lookupJson({ matches }, { headers: { "Server-Timing": payment?.source || "direct" } });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error("[lookup] 조회 오류:", msg);
