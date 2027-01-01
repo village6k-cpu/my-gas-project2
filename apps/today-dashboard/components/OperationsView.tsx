@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { koreaDay, addDays } from "@/lib/domain/growth";
 import { reservationDay, timeLabel, timeSortKey } from "@/lib/domain/status";
 import { supabase } from "@/lib/supabase/client";
+import { GrowthPanel } from "./GrowthPanel";
 import { ReferralPanel } from "./ReferralPanel";
 import { authFetch } from "@/lib/data/authFetch";
 import { ViewHeader } from "@/components/ViewHeader";
@@ -139,10 +140,17 @@ export function OperationsView({ active = true }: { active?: boolean }) {
             <Refresh className="h-4 w-4" />
           </button>
         </ViewHeader>
-        {data?.generatedAt && <div className="px-4 pb-1.5 text-[11px] text-ink-faint">마지막 업데이트 {fmtClock(data.generatedAt)}</div>}
+        <div className="flex flex-wrap items-center justify-between gap-x-2 px-4 pb-1.5 empty:hidden">
+          {data?.generatedAt && <span className="text-[11px] text-ink-faint">마지막 업데이트 {fmtClock(data.generatedAt)}</span>}
+          {active && <RepeatIssuesLink />}
+        </div>
       </header>
 
       <main className="flex-1 space-y-3.5 p-3 pb-24">
+        {/* 매출과 소개 할인은 일정·재고 응답을 기다리지 않는다. */}
+        <GrowthPanel active={active} />
+        <ReferralPanel />
+
         {error && <div role="alert" className="rounded-xl bg-attention-bg px-3.5 py-2.5 text-[13px] font-medium text-attention-fg">
           {error} · {data && "직전 조회 결과입니다. "}<button className="underline" disabled={loading} onClick={load}>다시 조회</button>
         </div>}
@@ -208,10 +216,26 @@ export function OperationsView({ active = true }: { active?: boolean }) {
             </div>
           </>
         )}
-        <ReferralPanel />
       </main>
     </div>
   );
+}
+
+function RepeatIssuesLink() {
+  const [canReview, setCanReview] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    authFetch("/api/incidents?access=only", { cache: "no-store", signal: controller.signal })
+      .then(async res => res.ok && (await res.json()).canReview === true)
+      .then(allowed => { if (!controller.signal.aborted) setCanReview(allowed); })
+      .catch(() => { /* 운영자 권한을 확인할 수 없으면 링크를 표시하지 않는다. */ });
+    return () => controller.abort();
+  }, []);
+  return canReview ? (
+    <a className="tap ml-auto py-1 text-[13px] font-bold text-brand-700" href="/follow-ups?section=repeats">
+      반복 문제 품목 →
+    </a>
+  ) : null;
 }
 
 // 전체 장비 점검과 별도로, 로그인한 직원의 오늘 일정에서 필요한 열만 먼저 받는다.

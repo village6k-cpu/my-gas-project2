@@ -61,10 +61,14 @@ test("예약·재고 조회는 인증 후 중복을 합치고 정상 응답만 �
   assert.equal(calls.length, 4);
 });
 
-test("운영판은 오늘 일정을 먼저 표시하고 도구·성장 조회를 시작하지 않는다", async () => {
-  const {readFileSync}=await import("node:fs");
-  const view=readFileSync(new URL("../components/OperationsView.tsx",import.meta.url),"utf8");
-  assert.doesNotMatch(view,/ToolsHub|도구 & 성장|GrowthPanel|incidents\?access/);
-  assert.match(view,/SchedulePreview/);
-  assert.match(view,/data\?\.date === koreaDay\(\)/);
+test("운영판은 매출 개선과 소개 할인을 일정 위에 유지하고 도구 바로가기만 제외한다", async () => {
+  const { readFileSync } = await import("node:fs");
+  const view = readFileSync(new URL("../components/OperationsView.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(view, /ToolsHub|도구 & 성장|href="\/(autopilot|profit|radar|dojang)"/);
+  const main = view.slice(view.indexOf("<main"), view.indexOf("</main>"));
+  assert.match(main, /<GrowthPanel active=\{active\} \/>[\s\S]*<ReferralPanel \/>[\s\S]*<SchedulePreview/);
+  assert.ok(main.indexOf("<ReferralPanel") < main.indexOf("{data && ("));
+  assert.match(view, /data\?\.date === koreaDay\(\)/);
+  assert.match(view, /canReview === true/);
+  assert.match(view, /href="\/follow-ups\?section=repeats"/);
 });
