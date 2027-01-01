@@ -195,10 +195,17 @@ export async function recordFrontPayment(input: Row) {
   if (tradeId && !tradeId.startsWith("manual-") && !receipt.review_reason && receipt.status === "active") {
     const allocations = receipt.allocations ?? [];
     if (allocations.length === 0 && receipt.revision === 1) {
-      await allocatePayment({ receiptId: receipt.id, expectedRevision: receipt.revision,
+      const expectedRevision = receipt.revision;
+      const allocation = await allocatePayment({ receiptId: receipt.id, expectedRevision: receipt.revision,
         allocations: [{ tradeId, amount: receipt.amount }], requestId: `front:${sourceId}`,
         note: "단말에서 선택한 예약의 카드 승인 원본 연결" }, "front_terminal", true, db);
       receipt = checked(await db.from("payment_receipt_balances").select("*").eq("id", receipt.id).single()) as Row;
+      // allocatePayment가 이미 시트 반영과 revision 대조를 마쳤다. 경고·경합 시에만 재시도.
+      if (!allocation.syncWarnings.length && receipt.allocations?.length === 1 &&
+          receipt.allocations[0].trade_id === tradeId && receipt.revision === expectedRevision + 1) {
+        return { ok: true, receiptId: receipt.id, pendingReview: !!receipt.review_reason,
+          allocatedAmount: receipt.allocated_amount, unallocatedAmount: receipt.remaining_amount, syncWarnings: [] };
+      }
     } else if (allocations.length > 0 && !allocations.some((a: Row) => a.trade_id === tradeId)) {
       throw new Error("이 결제는 다른 예약에 연결되어 있습니다. 수납 관리에서 확인해주세요.");
     }
@@ -213,12 +220,31 @@ function unmarkedOrUnpaid(status: unknown) {
   return ["", "미입금"].includes(String(status ?? "").trim());
 }
 
-export async function getPayablePaymentBalances(tids: string[]) {
-  const db = paymentDb();
-  // 과거 누락 행은 제외하고, 이번 시트에서 미수납으로 확인된 예약만 대상으로 삼는다.
+type PhoneCandidate = { trade_id: string; amount: number | null; contract_status: string };
+// 정기 수납 동기화 한 주기를 넘기면 단말 조회에서도 원장을 다시 읽는다.
+const PHONE_PREVIEW_MAX_AGE = 12 * 60_000;
+
+// 화면 선택용. 결제 권한이나 응답을 캐시하지 않고 매번 실시간 잔액과 승인 이력을 대조한다.
+async function terminalAccounts(db: Db, tids: string[], preview?: PhoneCandidate[]) {
+  if (preview && tids.length) {
+    const accounts = await paymentBalances(tids, db);
+    const byId = new Map(accounts.map(a => [a.trade_id, a]));
+    if (preview.length === tids.length && preview.every((trade, index) => {
+      const a = byId.get(trade.trade_id);
+      if (!a || trade.trade_id !== tids[index]) return false;
+      const age = Date.now() - Date.parse(a.observed_at);
+      return age >= 0 && age <= PHONE_PREVIEW_MAX_AGE && !a.needs_projection &&
+        a.billed_amount === trade.amount && a.contract_status === trade.contract_status;
+    })) return accounts;
+  }
+  // 승인 직전 또는 오래되거나 불일치하는 목록은 이번 시트가 확인한 거래만 사용한다.
   const currentIds = await refreshPaymentAccounts(tids, undefined, db, { terminalLookup: true });
-  if (!currentIds.length) return [];
-  const accounts = await paymentBalances(currentIds, db);
+  return paymentBalances(currentIds, db);
+}
+
+export async function getPayablePaymentBalances(tids: string[], preview?: PhoneCandidate[]) {
+  const db = paymentDb();
+  const accounts = await terminalAccounts(db, tids, preview);
   // 현장 추가분이나 부분 수납 잔액은 직원 정산 대상이다. 단말에서는 최초 결제만 받는다.
   const unpaid = accounts.filter(a =>
     a.status === "미입금" && unmarkedOrUnpaid(a.deposit_status) && !a.review_required &&

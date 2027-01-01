@@ -28,6 +28,7 @@ import { gasPost } from "@/lib/server/gasPublic";
 import { paymentLedgerEnabled, recordFrontPayment } from "@/lib/server/paymentLedger";
 
 export const runtime = "nodejs";
+export const preferredRegion = "icn1";
 export const maxDuration = 90;
 
 // ── 환경변수 ──────────────────────────────────────────────────────

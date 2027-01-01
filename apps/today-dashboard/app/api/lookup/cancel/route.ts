@@ -10,6 +10,7 @@ import { gasPost } from "@/lib/server/gasPublic";
 import { paymentLedgerEnabled, recordFrontPayment } from "@/lib/server/paymentLedger";
 
 export const runtime = "nodejs";
+export const preferredRegion = "icn1";
 
 const LOOKUP_TOKEN = process.env.LOOKUP_TOKEN;
 

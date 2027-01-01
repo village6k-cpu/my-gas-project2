@@ -1,7 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { GrowthPanel } from "./GrowthPanel";
+import { koreaDay, addDays } from "@/lib/domain/growth";
+import { reservationDay, timeLabel, timeSortKey } from "@/lib/domain/status";
+import { supabase } from "@/lib/supabase/client";
 import { ReferralPanel } from "./ReferralPanel";
 import { authFetch } from "@/lib/data/authFetch";
 import { ViewHeader } from "@/components/ViewHeader";
@@ -57,7 +59,8 @@ function readOpsCache(): Ops | null {
   if (typeof window === "undefined") return null;
   try {
     const raw = window.sessionStorage.getItem(OPS_CACHE_KEY);
-    return raw ? (JSON.parse(raw) as Ops) : null;
+    const data = raw ? (JSON.parse(raw) as Ops) : null;
+    return data?.date === koreaDay() ? data : null;
   } catch {
     return null;
   }
@@ -84,11 +87,16 @@ export function OperationsView({ active = true }: { active?: boolean }) {
     if (loadingRef.current) return;
     loadingRef.current = true;
     setLoading(true);
-    setError("");
+    setData(previous => previous?.date === koreaDay() ? previous : null);
     try {
       const res = await authFetch("/api/operations");
       const json = await res.json();
-      if (!res.ok || !json.success) throw new Error(json.error || "운영판 불러오기 실패");
+      if (res.status === 401) {
+        setData(null);
+        try { window.sessionStorage.removeItem(OPS_CACHE_KEY); } catch {}
+      }
+      if (!res.ok || !json.success || json.date !== koreaDay()) throw new Error("예약·재고 원장 갱신 실패");
+      setError("");
       setData(json);
       writeOpsCache(json);
     } catch (e) {
@@ -135,17 +143,13 @@ export function OperationsView({ active = true }: { active?: boolean }) {
       </header>
 
       <main className="flex-1 space-y-3.5 p-3 pb-24">
-        {/* 도구 & 성장 — 반출/반납 같은 메인 업무가 아닌 분석·성장·교육 도구 모음 */}
-        <GrowthPanel active={active} />
-        <ToolsHub active={active} />
-        <ReferralPanel />
-
-        {error && <div className="rounded-xl bg-attention-bg px-3.5 py-2.5 text-[13px] font-medium text-attention-fg ring-1 ring-attention-ring">{error}</div>}
-        {!data && !error && <div className="py-16 text-center text-[14px] text-ink-faint">불러오는 중…</div>}
+        {error && <div role="alert" className="rounded-xl bg-attention-bg px-3.5 py-2.5 text-[13px] font-medium text-attention-fg">
+          {error} · {data && "직전 조회 결과입니다. "}<button className="underline" disabled={loading} onClick={load}>다시 조회</button>
+        </div>}
+        {!data && active && <SchedulePreview failed={!!error} />}
 
         {data && (
           <>
-            <InventoryRiskPanel data={data} />
 
             {/* KPI 4칸 */}
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
@@ -154,6 +158,8 @@ export function OperationsView({ active = true }: { active?: boolean }) {
               <Kpi label="미확정 예약" value={s.unconfirmed ?? 0} bar="bg-attention-fg" alert={(s.unconfirmed ?? 0) > 0} />
               <Kpi label="임박 반출" value={s.imminent ?? 0} bar="bg-brand-500" />
             </div>
+
+            <InventoryRiskPanel data={data} />
 
             {/* 건강 지표 2카드 */}
             <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
@@ -202,56 +208,47 @@ export function OperationsView({ active = true }: { active?: boolean }) {
             </div>
           </>
         )}
+        <ReferralPanel />
       </main>
     </div>
   );
 }
 
-// 반출/반납 같은 메인 업무 프로세스가 아닌 분석·성장·교육 도구는 하단탭에서 빼고 여기로 모았다.
-// 각 도구는 자체 라우트(/autopilot·/radar·/profit·/dojang) — 전체 페이지 이동.
-const TOOLS: { href: string; emoji: string; title: string; desc: string; primary?: boolean }[] = [
-  { href: "/autopilot", emoji: "🚀", title: "오토파일럿", desc: "이번 주 할 일 자동 조립", primary: true },
-  { href: "/radar", emoji: "🎯", title: "재방문 레이더", desc: "연락 적기·이탈위험 고객" },
-  { href: "/profit", emoji: "💰", title: "장비 수익 레이더", desc: "효자·노는 장비 분석" },
-  { href: "/dojang", emoji: "🎓", title: "훈련소", desc: "신입 교육 모듈" },
-];
-
-function ToolsHub({active}: {active:boolean}) {
-  const [canReview, setCanReview] = useState(false);
+// 전체 장비 점검과 별도로, 로그인한 직원의 오늘 일정에서 필요한 열만 먼저 받는다.
+function SchedulePreview({ failed }: { failed: boolean }) {
+  const day = koreaDay();
+  const [result, setResult] = useState<{ date: string; out: Row[]; back: Row[]; soon: Imm[] }>();
   useEffect(() => {
-    if (!active) return;
+    if (!supabase) return;
     const controller = new AbortController();
-    authFetch("/api/incidents?access=only", {cache:"no-store",signal:controller.signal})
-      .then(async r => r.ok && (await r.json()).canReview === true)
-      .then(ok => { if (!controller.signal.aborted) setCanReview(ok); })
-      .catch(() => { if (!controller.signal.aborted) setCanReview(false); });
+    const start = new Date(day + "T00:00:00+09:00").toISOString();
+    const end = new Date(addDays(day, 4) + "T00:00:00+09:00").toISOString();
+    const midnight = new Date(addDays(day, 1) + "T00:00:00+09:00").toISOString();
+    void supabase.from("trades").select("trade_id,customer_name,checkout_at,return_at", { count: "exact" })
+      .neq("contract_status", "취소")
+      .or(`and(checkout_at.gt.${start},checkout_at.lte.${end}),and(return_at.gt.${start},return_at.lte.${midnight})`)
+      .abortSignal(controller.signal)
+      .then(({ data, error, count }) => {
+        if (controller.signal.aborted || error || !data || data.length !== count) return;
+        const forDay = (date: string, field: "checkout_at" | "return_at") =>
+          data.filter(t => reservationDay(t[field]) === date)
+            .sort((a,b) => timeSortKey(a[field]) - timeSortKey(b[field]))
+            .map(t => ({ tid: t.trade_id, customer: t.customer_name, time: timeLabel(t[field]), date }));
+        setResult({ date: day, out: forDay(day, "checkout_at"), back: forDay(day, "return_at"),
+          soon: [1,2,3].flatMap(n => forDay(addDays(day,n), "checkout_at")) });
+      });
     return () => controller.abort();
-  }, [active]);
-  return (
-    <section>
-      <div className="mb-2 flex items-baseline justify-between px-1">
-        <h2 className="text-[14px] font-bold text-ink-soft">도구 & 성장</h2>
-        {canReview && <a className="tap py-2 text-[13px] font-bold text-brand-700" href="/follow-ups?section=repeats">반복 문제 품목 →</a>}
-      </div>
-      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-        {TOOLS.map((t) => (
-          <a
-            key={t.href}
-            href={t.href}
-            className={`tap flex flex-col gap-1 rounded-xl p-3 shadow-card transition active:scale-[0.98] ${
-              t.primary
-                ? "bg-brand-600 text-white ring-1 ring-brand-600"
-                : "bg-white text-ink ring-1 ring-line/70 hover:ring-line"
-            }`}
-          >
-            <span className="text-[20px] leading-none">{t.emoji}</span>
-            <span className={`text-[13.5px] font-extrabold leading-tight ${t.primary ? "text-white" : "text-ink"}`}>{t.title}</span>
-            <span className={`text-[11px] leading-snug ${t.primary ? "text-white/85" : "text-ink-mute"}`}>{t.desc}</span>
-          </a>
-        ))}
-      </div>
-    </section>
-  );
+  }, [day]);
+  return <>
+    <p role="status" className="text-[13px] text-ink-mute">오늘 일정 기준 · {failed ? "원장 및 재고 확인 필요" : "미확정 예약과 전체 재고 점검 중…"}</p>
+    {result?.date === day && <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
+      {([["오늘 반출",result.out],["오늘 반납",result.back],["임박 반출",result.soon]] as const).map(([label, rows]) =>
+        <Section key={label} title={label} count={rows.length} empty={label + " 없음"}>
+          {rows.map((r: Imm) => <OpsRow key={r.tid} left={r.date === day ? r.time : md(r.date) + " " + r.time}
+            who={r.customer} tid={r.tid} pill={r.tid} date={r.date} />)}
+        </Section>)}
+    </div>}
+  </>;
 }
 
 function Kpi({ label, value, bar, alert }: { label: string; value: number; bar: string; alert?: boolean }) {

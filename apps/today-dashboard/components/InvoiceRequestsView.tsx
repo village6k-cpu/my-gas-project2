@@ -12,11 +12,11 @@ type Invoice = { tradeId: string; customerName: string; phone: string; checkoutA
   depositStatus: string; purposeType: string; issueStatus: string; issueNote: string; mgtKey: string; fingerprint: string };
 type RequestRow = { id: string; version: number; title: string; summary: string; requestedAt: string; priority: string;
   customerLabel: string; tradeIds: string[]; workState: string; item: Invoice | null; complexReason: string | null;
-  vatPending?: number | null; vatPaid?: number; blockers: string[]; status: 'ready' | 'needs_info' | 'issued'; canIssue: boolean; conversationUrl: string | null };
+  nextStep?: string; followOnly?: boolean; vatPending?: number | null; vatPaid?: number; blockers: string[]; status: 'ready' | 'needs_info' | 'issued'; canIssue: boolean; conversationUrl: string | null };
 type Company = { id: string; name: string };
 type Candidate = { trade_id: string; customer_name: string; checkout_at: string; amount: number | null };
 type Payload = { ok: true; rows: RequestRow[]; buyers: Company[]; observedAt: string };
-type Filter = 'pending' | 'ready' | 'needs_info' | 'issued';
+type Filter = 'pending' | 'ready' | 'needs_info' | 'issued' | 'history';
 const EMPTY_BUYER: Buyer = { corpNum: '', corpName: '', ceoName: '', email: '', addr: '', bizType: '', bizClass: '' };
 const money = (value: number | null | undefined) => value == null ? '금액 확인 필요' : `${value.toLocaleString('ko-KR')}원`;
 function dateLabel(value: string) {
@@ -40,66 +40,98 @@ export function InvoiceRequestsView({ active, refreshVersion, onCount }: { activ
   const [notice, setNotice] = useState('');
   const [filter, setFilter] = useState<Filter>('pending');
   const [search, setSearch] = useState('');
+  const history = filter === 'history';
+  const [past, setPast] = useState<Payload | null>(null);
+  const [preview, setPreview] = useState<RequestRow[] | null>(null);
   const requestId = useRef(0), actions = useRef(0);
-  const load = useCallback(async () => {
-    if (actions.current) return;
+  const inFlight = useRef(0);
+  const load = useCallback(async (force = false) => {
+    if (actions.current || (!force && inFlight.current)) return;
     const current = ++requestId.current;
+    inFlight.current = current;
     setLoading(true);
     try {
-      const response = await authFetch('/api/follow-ups/invoices');
+      const response = await authFetch('/api/follow-ups/invoices' + (history ? '?view=history' : ''), {cache:'no-store'});
       const data = await response.json();
       if (!response.ok || data?.ok !== true || !Array.isArray(data.rows)) throw new Error('load failed');
       if (current !== requestId.current) return;
-      setPayload(data); setUnavailable(false);
-      onCount(invoiceRequestSummary(data.rows).pending);
+      if (history) setPast(data);
+      else { setPayload(data); setPreview(null); }
+      setUnavailable(false);
     } catch {
       if (current === requestId.current) setUnavailable(true);
-    } finally { if (current === requestId.current) setLoading(false); }
-  }, [onCount]);
+    } finally {
+      if (current === requestId.current) setLoading(false);
+      if (inFlight.current === current) inFlight.current = 0;
+    }
+  }, [history]);
   useEffect(() => {
     if (!active) return;
-    void load();
-    const tick = () => { if (!document.hidden) void load(); };
-    const timer = setInterval(tick, 30_000);
+    const controller = new AbortController();
+    if (!history && !payload) {
+      // 먼저 읽기 전용 근무 목록을 표시한다. 실제 발행 버튼은 원장 대조가 끝난 후에만 만든다.
+      void authFetch('/api/follow-ups/invoices?view=preview', {signal:controller.signal, cache:'no-store'})
+        .then(r => r.ok ? r.json() : null)
+        .then(d => { if (!controller.signal.aborted && d?.preview && Array.isArray(d.rows)) setPreview(d.rows); })
+        .catch(() => {});
+    }
+    return () => controller.abort();
+  }, [active, history, payload]);
+  useEffect(() => {
+    if (!active) return;
+    void load(true);
+    const tick = () => { if (!document.hidden && !history) void load(); };
+    const timer = setInterval(tick, 60_000);
     document.addEventListener('visibilitychange', tick);
     return () => { clearInterval(timer); document.removeEventListener('visibilitychange', tick); requestId.current++; };
-  }, [active, refreshVersion, load]);
-  useEffect(()=>{const refresh=()=>{if(active)void load();};window.addEventListener('bank-matched',refresh);return ()=>window.removeEventListener('bank-matched',refresh);},[active,load]);
+  }, [active, refreshVersion, load, history]);
+  useEffect(()=>{const refresh=()=>{if(active)void load(true);};window.addEventListener('bank-matched',refresh);return ()=>window.removeEventListener('bank-matched',refresh);},[active,load]);
   const updateRow = useCallback((row: RequestRow, message?: string) => {
     requestId.current++;
     setLoading(false);
-    setPayload(current => current ? { ...current, rows: current.rows.map(r => r.id === row.id ? row : r) } : current);
+    (history ? setPast : setPayload)(current => current ? { ...current, rows: current.rows.map(r => r.id === row.id ? row : r) } : current);
     if (message) setNotice(message);
-  }, []);
+  }, [history]);
   const summary = useMemo(() => invoiceRequestSummary(payload?.rows || []), [payload]);
   useEffect(() => { if (payload) onCount(summary.pending); }, [payload, summary.pending, onCount]);
-  const rows = useMemo(() => (payload?.rows || []).filter(row => {
-    const pending = !['resolved', 'dismissed'].includes(row.workState) && row.status !== 'issued';
-    if (filter === 'pending' ? !pending : filter === 'issued' ? row.status !== 'issued' : !pending || row.status !== filter) return false;
-    return !search.trim() || [row.title, row.customerLabel, row.item?.tradeId, row.item?.buyer.corpName, row.item?.buyer.corpNum]
+  const current = history ? past : payload;
+  const pendingCount = payload ? summary.pending : preview?.filter(row => !row.followOnly).length;
+  const followCount = (payload?.rows ?? preview)?.filter(row => row.followOnly || row.status === 'issued').length;
+  const rows = useMemo(() => (current?.rows || []).filter(row => {
+    const follow = row.followOnly || row.status === 'issued';
+    const pending = !['resolved', 'dismissed'].includes(row.workState) && !follow;
+    if (filter === 'pending' ? !pending : filter === 'issued' ? !follow :
+        filter !== 'history' && (!pending || row.status !== filter)) return false;
+    return !search.trim() || [row.title, row.customerLabel, ...row.tradeIds, row.item?.buyer.corpName, row.item?.buyer.corpNum]
       .some(value => value?.toLowerCase().includes(search.trim().toLowerCase()));
-  }), [payload, filter, search]);
+  }), [current, filter, search]);
   return <section aria-label="계산서 요청 작업대" className="flex-1 p-3 pb-24 lg:p-4">
     <div className="mb-4 flex flex-wrap items-end justify-between gap-2">
       <div><h2 className="text-lg font-extrabold text-ink">계산서 요청</h2><p className="mt-1 text-[13px] text-ink-mute">발행처·금액·청구 또는 영수 구분을 확인하세요. 필요한 경우 아래 입금 확인에서 대조하세요. 발행 후에는 전달 여부까지 확인해 주세요.</p></div>
-      <span className="text-[11px] text-ink-faint">{payload ? `원장 확인 ${dateLabel(payload.observedAt)}` : '원장 확인 중'}</span>
+      <span className="text-[11px] text-ink-faint">{current ? `원장 확인 ${dateLabel(current.observedAt)}` : unavailable ? '원장 확인 실패' : '원장 확인 중'}</span>
     </div>
     <div className="mb-4 grid grid-cols-3 gap-2">
-      {([['ready', '바로 발행 가능', summary.ready], ['needs_info', '정보 확인 필요', summary.needsInfo], ['issued', '발행 완료', summary.issued]] as const).map(([key, label, count]) =>
+      {([['ready', '바로 발행 가능', summary.ready], ['needs_info', '정보 확인 필요', summary.needsInfo], ['issued', '발행 후 확인', followCount]] as const).map(([key, label, count]) =>
         <button type="button" key={key} onClick={() => setFilter(key)} className={`tap rounded-xl border p-3 text-left ${filter === key ? 'border-brand-600 bg-brand-50' : 'border-line bg-white'}`}>
-          <span className="block text-[12px] font-semibold text-ink-mute">{label}</span><strong className="mt-1 block text-2xl tabular-nums text-ink">{count}</strong>
+          <span className="block text-[12px] font-semibold text-ink-mute">{label}</span><strong className="mt-1 block text-2xl tabular-nums text-ink">{payload || key === 'issued' ? count ?? '—' : '—'}</strong>
         </button>)}
     </div>
     <div className="mb-3 flex flex-wrap gap-2">
-      <button type="button" onClick={() => setFilter('pending')} className={`tap rounded-full px-3 py-2 text-[13px] font-bold ${filter === 'pending' ? 'bg-ink text-white' : 'bg-white ring-1 ring-line'}`}>처리 대기 {summary.pending}</button>
+      <button type="button" onClick={() => setFilter('pending')} className={`tap rounded-full px-3 py-2 text-[13px] font-bold ${filter === 'pending' ? 'bg-ink text-white' : 'bg-white ring-1 ring-line'}`}>처리 대기 {pendingCount ?? '—'}</button>
+      <button type="button" onClick={() => setFilter('history')} className={`tap rounded-full px-3 py-2 text-[13px] font-bold ${history ? 'bg-ink text-white' : 'bg-white ring-1 ring-line'}`}>이전 기록·완료</button>
       <input aria-label="계산서 요청 검색" placeholder="고객·발행처·거래번호 검색" value={search} onChange={e => setSearch(e.target.value)} className="min-w-0 flex-1 rounded-xl border border-line bg-white px-3 py-2 text-sm" />
     </div>
     {unavailable && <div role="alert" className="mb-3 rounded-xl bg-attention-bg p-3 text-sm font-bold text-attention-fg">원장을 불러오지 못했습니다. 마지막 내용을 표시하며 발행은 잠시 중지합니다. <button type="button" onClick={() => void load()} className="underline">다시 확인</button></div>}
     {notice && <p role="status" className="mb-3 rounded-xl bg-checkin-bg p-3 text-sm font-bold text-checkin-fg">{notice}</p>}
-    {loading && !payload ? <p className="rounded-xl bg-white p-8 text-center text-ink-mute">계산서 요청과 발행 원장을 대조하고 있습니다…</p>
-      : <div className="grid gap-3 xl:grid-cols-2">{rows.map(row => <InvoiceCard key={row.id} row={row} buyers={payload?.buyers || []} disabled={unavailable}
+    {!current && !history && (filter === 'pending' || filter === 'issued') && preview && <div className="mb-3 divide-y rounded-xl bg-white px-4">
+      {preview.filter(r => Boolean(r.followOnly) === (filter === 'issued') && [r.title,...r.tradeIds].join(' ').includes(search.trim())).map(r => <div key={r.id} className="py-3 text-sm">
+        <strong>{r.title}</strong><p className="mt-1 text-ink-mute">{r.nextStep || r.summary}</p>
+      </div>)}
+    </div>}
+    {loading && !current ? <p className="rounded-xl bg-white p-8 text-center text-ink-mute">계산서 요청과 발행 원장을 대조하고 있습니다…</p>
+      : <div className="grid gap-3 xl:grid-cols-2">{rows.map(row => <InvoiceCard key={row.id} row={row} buyers={current?.buyers || []} disabled={unavailable}
         onUpdate={updateRow} onBusy={busy => { actions.current += busy ? 1 : -1; if (busy) requestId.current++; }} />)}</div>}
-    {!loading && payload && !rows.length && <p className="rounded-xl border border-dashed border-line bg-white p-10 text-center font-bold text-ink-mute">{search ? '검색 결과가 없습니다' : filter === 'issued' ? '확인된 발행 완료 건이 없습니다' : '표시할 계산서 요청이 없습니다'}</p>}
+    {!loading && current && !rows.length && <p className="rounded-xl border border-dashed border-line bg-white p-10 text-center font-bold text-ink-mute">{search ? '검색 결과가 없습니다' : filter === 'issued' ? '발행 후 확인할 건이 없습니다' : '표시할 계산서 요청이 없습니다'}</p>}
   </section>;
 }
 
@@ -149,6 +181,13 @@ function InvoiceCard({ row, buyers, disabled, onUpdate, onBusy }: { row: Request
       onUpdate(data.row); setDraft(data.row.item.buyer);
     });
   }
+  if (row.followOnly) return <article className="rounded-2xl border bg-white p-4 text-sm shadow-sm">
+    <span className="font-bold text-checkin-fg">발행 기록 있음 · 재발행 금지</span>
+    <h3 className="mt-2 font-bold">{row.title}</h3>
+    <p className="mt-1 text-ink-mute">{item?.tradeId} · {money(item?.amount)} · {item?.buyer.corpName}</p>
+    <p className="my-3">{row.nextStep || '전달 및 전송 상태를 확인해 주세요.'}</p>
+    <a href="/follow-ups" className="font-bold text-brand-700">후속업무에서 확인 결과 기록 →</a>
+  </article>;
   const tone = row.status === 'issued' ? 'bg-checkin-bg text-checkin-fg' : row.status === 'ready' ? 'bg-brand-50 text-brand-700' : 'bg-warn-bg text-warn-fg';
   return <article className={`rounded-2xl border bg-white p-4 shadow-sm ${row.priority === 'p0' ? 'border-attention-ring' : 'border-line'}`} aria-label={`${row.customerLabel} 계산서 요청`}>
     <div className="flex items-start justify-between gap-2">
@@ -156,6 +195,7 @@ function InvoiceCard({ row, buyers, disabled, onUpdate, onBusy }: { row: Request
       <span className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-extrabold ${tone}`}>{row.status === 'issued' ? '발행완료' : row.status === 'ready' ? '발행가능' : '확인필요'}</span>
     </div>
     <p className="mt-3 text-[13px] font-semibold leading-relaxed text-ink-soft">{row.title}</p>
+    {row.nextStep && <p className="mt-1 text-[13px] text-ink-mute">{row.nextStep}</p>}
     {item && <>
       <div className="mt-3 rounded-xl bg-paper p-3">
         <div className="flex items-center justify-between gap-2"><strong className="text-xl tabular-nums text-ink">{money(item.amount)}</strong><span className="rounded-md bg-white px-2 py-1 text-xs font-bold text-ink-soft">{item.purposeType} · VAT 포함</span></div>
