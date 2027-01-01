@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 
-type Offer = { rate: number; cap: number; min: number; until: string | null; notice?: "optional" | "requested" | "sending" | "delivered"; state: "preview" | "available" | "applied" | "applying" };
+type Offer = { rate: number; cap: number; min: number; until: string | null; state: "preview" | "available" | "applied" | "applying" };
 const panel = "mb-4 rounded-xl border border-brand-100 bg-brand-50 p-4 text-sm leading-relaxed text-ink";
 
 export function ReturnOffer({ token, kakaoUrl }: { token: string; kakaoUrl?: string }) {
@@ -38,33 +38,6 @@ export function ReturnOffer({ token, kakaoUrl }: { token: string; kakaoUrl?: str
       <p className="mt-1 text-[13px]">다음 예약 때 결제 전에 말씀해 주세요. 다른 쿠폰과 함께 쓸 수 없어요.</p>
       {!preview && kakaoUrl && <a href={kakaoUrl} target="_blank" rel="noopener noreferrer"
         className="tap mt-3 block rounded-lg bg-[#FEE500] p-3 text-center font-bold text-[#191919]">카톡으로 재대여 문의하기</a>}
-      {!preview && offer.notice === "optional" && <RequestNotice token={token} />}
-      {!preview && offer.notice && offer.notice !== "optional" && <p className="mt-2 font-bold">
-        {offer.notice === "delivered" ? "혜택 알림톡 발송 완료" : "혜택 알림톡 신청 완료"}
-      </p>}
     </> : <p className="font-bold">재방문 할인 {offer.state === "applied" ? "사용 완료" : "적용 확인 중"}</p>}
   </section>;
-}
-
-function RequestNotice({ token }: { token: string }) {
-  const [mobile, setMobile] = useState("");
-  const [state,setState] = useState<"ready"|"sending"|"done"|"error">("ready");
-  if (state === "done") return <p role="status" className="mt-2 font-bold">혜택 알림톡을 신청했어요.</p>;
-  return <details className="mt-3">
-    <summary className="tap cursor-pointer font-bold">사용 기한을 알림톡으로 받기 (선택)</summary>
-    <p className="mt-2 text-xs">이미 받은 혜택의 사용 조건과 기한을 예약한 휴대폰으로 한 번 보내드려요. 알림을 받지 않아도 할인은 사용할 수 있어요.</p>
-    <input type="tel" autoComplete="tel" aria-label="예약한 휴대폰 번호" placeholder="예약한 휴대폰 번호" maxLength={13}
-      className="my-2 w-full rounded border p-2 text-base" value={mobile} onChange={e=>setMobile(e.target.value)}/>
-    <button type="button" className="tap block w-full rounded-lg bg-[#FEE500] p-3 font-bold text-[#191919]"
-      disabled={state==="sending" || !/^010\d{8}$/.test(mobile.replace(/[- ]/g,""))} onClick={async()=>{
-        setState("sending");
-        try {
-          const res=await fetch("/api/my/return-offer",{method:"POST",headers:{"Content-Type":"application/json"},
-            body:JSON.stringify({token,request:true,mobile}),cache:"no-store",referrerPolicy:"no-referrer"});
-          if(!res.ok || !(await res.json()).requested) throw new Error();
-          setMobile(""); setState("done");
-        } catch { setState("error"); }
-      }}>{state==="sending" ? "신청 중…" : "예약한 휴대폰으로 알림톡 한 번 받기"}</button>
-    {state==="error" && <p role="alert">신청 여부를 확인할 수 없어요. 예약한 번호와 내 예약 화면을 다시 확인해 주세요.</p>}
-  </details>;
 }

@@ -3,7 +3,7 @@ import unittest
 from datetime import datetime, timezone
 from types import SimpleNamespace as Obj
 from unittest.mock import Mock, patch
-from provider import CHANNEL, TEMPLATE, REVISIT, bank_snapshot, invoke
+from provider import CHANNEL, TEMPLATE, REVISIT, REVISIT_CODE, bank_snapshot, invoke
 
 
 class AdapterTest(unittest.TestCase):
@@ -30,11 +30,17 @@ class AdapterTest(unittest.TestCase):
     @patch("provider.datetime")
     def test_revisit_explicit_template_and_original_receipt(self, clock):
         clock.now.return_value = datetime(2027, 1, 1, 11, 0)
+        self.req["code"] = REVISIT_CODE
+        self.tpl.templateCode = REVISIT_CODE
+        self.api.getATSTemplate.return_value = self.tpl
         args = dict(kind="revisit", until="2027-01-31", request="VO1-" + self.req["trade"])
         self.assertIsNone(self.op("approved")["revisitCode"])
         with self.assertRaises(ValueError):
             self.op("send", **args)
         self.tpl.template = REVISIT
+        for n, status in [(2, "pending"), (4, "rejected"), (5, "unknown"), (3, "approved")]:
+            self.tpl.state = n
+            self.assertEqual(self.op("approved")["revisitStatus"], status)
         self.assertEqual(self.op("approved")["revisitCode"], self.req["code"])
         for bad in [dict(request=self.req["request"]), dict(until="2026-12-31"), dict(balance=100)]:
             with self.assertRaises(ValueError):
@@ -48,12 +54,18 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(self.op("send", **args)["receipt"], "receipt")
         sent = self.api.sendATS.call_args.args
         self.assertEqual(sent[4:7], (None, None, None))
-        self.assertIn("신청하신", sent[3])
+        self.assertNotIn("신청", sent[3])
+        self.assertIn("반납과 결제가 완료", sent[3])
         self.assertIn("2027-01-31", sent[3])
         self.assertNotIn("#", sent[3])
         msg = Obj(state=3, result=100, receiveNum=self.req["phone"], content=sent[3])
         self.api.getMessagesRN.return_value = Obj(templateCode=self.req["code"], msgs=[msg])
         self.assertEqual(self.op("status", **args)["result"], "delivered")
+        for n, expected in [(622, "unknown"), (623, "non_delivery"), (624, "unknown"),
+                            (631, "blocked"), (681, "blocked"), (999, "unknown")]:
+            msg.result = n
+            self.assertEqual(self.op("status", **args)["result"], expected)
+        msg.result = 623
         msg.receiveNum = "01000009999"
         self.assertEqual(self.op("status", **args)["result"], "unknown")
         self.api.sendATS.assert_called_once()

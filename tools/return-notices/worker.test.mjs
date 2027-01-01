@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {mobile,processNotice,processRevisit} from './worker.mjs';
+import {channelAction} from './channel.mjs';
 import {createRequire} from 'node:module';
 import {resolve} from 'node:path';
 const require=createRequire(import.meta.url);
@@ -212,7 +213,7 @@ test('30분 재조회 후 새 입금이 보이거나 원장이 불명확하면 �
   }
 });
 
-test('no unsolicited message, one claimed send and status-only resolution after timeout',async()=>{
+test('one eligible return has one claimed send and status-only resolution after timeout',async()=>{
  const base={kind:'revisit',trade,code,request:'VO1-'+trade,phone:'01000004321',op:'send',until:'2027-01-31'};
  let next=null;
  const ops=[];
@@ -232,4 +233,45 @@ test('no unsolicited message, one claimed send and status-only resolution after 
  next={...base,op:'status'};
  assert.equal(await processRevisit({...env,code:null}),'delivered');
  assert.deepEqual(ops,['send','status']);
+});
+
+test('definite failure alone becomes a channel task, blocks and uncertain receipts stay closed',async()=>{
+ const job={kind:'revisit',trade,code,request:'VO1-'+trade,phone:'01000004321',op:'status',until:'2027-01-31'};
+ for(const [result,want] of [['non_delivery','channel_ready'],['unknown','unknown'],['blocked','blocked'],['delivered','delivered']]) {
+   let saved;
+   const env={code,now,checked:now,db:async(path,data,method)=>{
+     if(method==='PATCH'){saved=data;return [data];}
+     return job;
+   },provider:async()=>({result})};
+   assert.equal(await processRevisit(env),want);
+   assert.equal(saved.state,want);
+   assert.equal(saved.route_reason,want==='channel_ready'?'delivery_failed':undefined);
+ }
+});
+
+test('fallback releases the fixed message only after a unique verified room is claimed',async()=>{
+ const id='12345678-1234-1234-1234-123456789012', room='chat:1234567';
+ let locked=false;
+ const row={dispatch_id:id,trade_id:trade,phone:'01000004321',customer_name:'가상대여',route_reason:'template_rejected',expires:'2027-01-31'};
+ const db=async(path,data,method)=>{
+  if(path==='rpc/claim_return_offer_channel'){
+   assert.deepEqual(data,{p_dispatch:id,p_room:room});if(locked)return false;locked=true;return true;
+  }
+  if(method==='PATCH'){
+   assert.ok(path.includes('state=eq.channel_sending&room_key=eq.chat%3A1234567'));
+   return [{dispatch_id:id,...data}];
+  }
+  return locked?[]:[row];
+ };
+ assert.equal((await channelAction(db,['inspect',id])).body,undefined);
+ await assert.rejects(channelAction(db,['claim',id,room]),/review/);
+ await assert.rejects(channelAction(db,['claim',id,'preview:bad','verified-customer-chat']),/review/);
+ const r=await channelAction(db,['claim',id,room,'verified-customer-chat']);
+ assert.equal(r.claimed,true);
+ assert.match(r.body,/^\(광고\).*빌리지/);
+ assert.match(r.body,/무료 수신거부/);
+ assert.match(r.body,/2027-01-31/);
+ assert.ok(!r.body.includes(row.phone)&&!r.body.includes(row.customer_name));
+ assert.equal((await channelAction(db,['claim',id,room,'verified-customer-chat'])).body,undefined);
+ assert.equal((await channelAction(db,['sent',id,room])).state,'channel_delivered');
 });

@@ -6,11 +6,12 @@ import {parseEnv} from 'node:util';
 import {fileURLToPath} from 'node:url';
 
 const minute = 60000;
+const revisitTemplate = '027010000030';
 const folder = join(homedir(),'Library/Application Support/Village');
 const bin = fileURLToPath(new URL('.',import.meta.url));
 const stamp = ms => new Date(ms).toISOString();
 
-function connect() {
+export function connect() {
   const cfg = JSON.parse(readFileSync(join(folder,'shift-followups/settings.json'),'utf8'));
   const {NEXT_PUBLIC_SUPABASE_URL:url,SUPABASE_SERVICE_ROLE_KEY:key} = parseEnv(readFileSync(cfg.dashboardEnv,'utf8'));
   if (!key || new URL(url).hostname !== 'tedffwpijiylklfuzkua.supabase.co') throw Error('config');
@@ -119,7 +120,7 @@ export async function processNotice(job, {db, provider, domain, mapper, code, pa
   return 'accepted';
 }
 
-// This path cannot create requests. Only signed customer bookings can opt in.
+// This RPC automatically enqueues only verified, fully paid first returns.
 // A lost acknowledgement always goes through the original request-number lookup.
 export async function processRevisit({db,provider,code,checked,now}) {
   const job = await db('rpc/next_return_offer_notice',{p_code:checked && now-checked < 15*minute ? code : null});
@@ -134,8 +135,9 @@ export async function processRevisit({db,provider,code,checked,now}) {
     if(!result?.receipt) return 'sending';
     change={receipt:result.receipt};
   } else {
-    if(!['delivered','failed','unknown'].includes(result?.result)) return 'sending';
-    change={state:result.result,finished_at:stamp(now)};
+    if(!['delivered','blocked','non_delivery','unknown'].includes(result?.result)) return 'sending';
+    change=result.result==='non_delivery' ? {state:'channel_ready',route_reason:'delivery_failed'}
+      : {state:result.result,finished_at:stamp(now)};
   }
   const saved=await db(path,change,'PATCH');
   if(saved.length!==1 || Object.entries(change).some(([k,v])=>k!=='finished_at' && saved[0][k]!==v))
@@ -155,15 +157,16 @@ async function main() {
   try { last=JSON.parse(readFileSync(statusPath,'utf8')); } catch {}
   const pending=due.some(j=>['queued','held'].includes(j.state));
   let checked=last?.checked||0, code=last?.code||null, paymentCode=last?.paymentCode||null, errors=0;
-  let revisitCode=last?.revisitCode||null;
+  let revisitCode=last?.revisitCode||null, revisitStatus=last?.revisitStatus||'unknown';
   const installed=statSync(fileURLToPath(import.meta.url)).mtimeMs;
   if (mode==='preview' || pending || !checked || checked<installed || now-checked>=10*minute) {
-    code=null; paymentCode=null; revisitCode=null;
+    code=null; paymentCode=null; revisitCode=null; revisitStatus='unknown';
     try {
       const status=popbill({op:'approved'});
       code=status.code;
       paymentCode=status.paymentCode||null;
-      revisitCode=status.revisitCode||null;
+      revisitStatus=status.revisitStatus||'unknown';
+      revisitCode=revisitStatus==='approved' && status.revisitCode===revisitTemplate ? revisitTemplate : null;
       if (code && mode==='tick') await db('rpc/return_notice_ready',{p_code:code});
       checked=now;
     } catch { errors++;code=null;paymentCode=null;checked=0; }
@@ -187,13 +190,15 @@ async function main() {
   if(mode==='tick') {
     try {
       if(checked && last?.checked!==checked) {
-        await db('return_offer_gate?singleton=is.true&enabled=is.true',{code:revisitCode,checked_at:stamp(checked)},'PATCH');
+        await db('return_offer_gate?singleton=is.true',{
+          code:revisitStatus==='unknown'?null:revisitTemplate,template_state:revisitStatus,checked_at:stamp(checked)
+        },'PATCH');
       }
       const state=await processRevisit({db,provider:provide,code:revisitCode,checked,now:Date.now()});
       if(state) states['revisit_'+state]=1;
     } catch { errors++; }
   }
-  const report={at:stamp(now),mode,checked,code,paymentCode,revisitCode,waitingForApproval:!code && !errors,due:due.length,states,errors};
+  const report={at:stamp(now),mode,checked,code,paymentCode,revisitCode,revisitStatus,waitingForApproval:!code && !errors,due:due.length,states,errors};
   if (mode==='tick') {
     writeFileSync(statusPath+'.tmp',JSON.stringify(report),{mode:0o600});
     renameSync(statusPath+'.tmp',statusPath);
