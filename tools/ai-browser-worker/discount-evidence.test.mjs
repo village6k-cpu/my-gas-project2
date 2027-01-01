@@ -59,3 +59,24 @@ for (const stored of ['', '일반']) {
   assert.equal(result.calculations[0].discountType,stored || '학생');
  });
 }
+
+test('revisit reply is draft-only for a current, exact customer inquiry, KST inclusive',async()=>{
+ const current='10% · 최대 2만원';
+ const row=(until,offer=current,name='현재고객')=>({c:[{v:phone},{v:name},{v:'학생'},{v:offer},{v:until}]});
+ const fresh=row('2027-01-31');
+ const get=async(rows,number=phone,name='현재고객',now='2027-01-31T14:59:59Z')=>{
+   const result=await lookupCustomerDbDiscountForRequest({customerName:name,phone:number},{},{
+    now: Date.parse(now), fetchImpl:async url=>{assert.match(decodeURIComponent(url),/A,B,I,P,Q/);
+     return {ok:true,text:async()=>JSON.stringify({table:{rows}})};}
+   });
+   return result.revisit;
+ };
+ const draft=await get([fresh]);
+ assert.equal(draft.draftOnly,true);
+ assert.match(draft.reply,/2027\.01\.31.*10%.*2만/);
+ assert.doesNotMatch(draft.reply,/현재고객|010|학생/);
+ for(const rows of [[fresh,fresh],[fresh,row('', '', '다른이름')],[row('2027-01-30')],[row('')],[row('2027-02-31')],[row('2027-01-31','사용 · 거래')]]) assert.equal(await get(rows),undefined);
+ for(const n of ['','11112222','1011112222','01000000000']) assert.equal(await get([fresh],n),undefined);
+ assert.equal(await get([fresh],phone,'다른이름'),undefined);
+ assert.equal(await get([fresh],phone,'현재고객','2027-01-31T15:00:00Z'),undefined);
+});

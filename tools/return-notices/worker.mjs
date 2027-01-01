@@ -119,6 +119,30 @@ export async function processNotice(job, {db, provider, domain, mapper, code, pa
   return 'accepted';
 }
 
+// This path cannot create requests. Only signed customer bookings can opt in.
+// A lost acknowledgement always goes through the original request-number lookup.
+export async function processRevisit({db,provider,code,checked,now}) {
+  const job = await db('rpc/next_return_offer_notice',{p_code:checked && now-checked < 15*minute ? code : null});
+  if (!job) return null;
+  if (job.kind!=='revisit' || !/^\d{6}-\d{3}$/.test(job.trade) || !mobile(job.phone) ||
+      job.request!=='VO1-'+job.trade || !['send','status'].includes(job.op) ||
+      (job.op==='send' && (!code || job.code!==code || job.receipt))) throw Error('revisit binding');
+  const result=await provider(job);
+  const path='return_offer_requests?state=eq.sending&trade_id=eq.'+job.trade;
+  let change;
+  if (job.op==='send') {
+    if(!result?.receipt) return 'sending';
+    change={receipt:result.receipt};
+  } else {
+    if(!['delivered','failed','unknown'].includes(result?.result)) return 'sending';
+    change={state:result.result,finished_at:stamp(now)};
+  }
+  const saved=await db(path,change,'PATCH');
+  if(saved.length!==1 || Object.entries(change).some(([k,v])=>k!=='finished_at' && saved[0][k]!==v))
+    throw Error('revisit receipt');
+  return change.state || 'sending';
+}
+
 async function main() {
   const mode=process.argv[2];
   if (!['tick','preview'].includes(mode)) throw Error('mode');
@@ -131,13 +155,15 @@ async function main() {
   try { last=JSON.parse(readFileSync(statusPath,'utf8')); } catch {}
   const pending=due.some(j=>['queued','held'].includes(j.state));
   let checked=last?.checked||0, code=last?.code||null, paymentCode=last?.paymentCode||null, errors=0;
+  let revisitCode=last?.revisitCode||null;
   const installed=statSync(fileURLToPath(import.meta.url)).mtimeMs;
   if (mode==='preview' || pending || !checked || checked<installed || now-checked>=10*minute) {
-    code=null; paymentCode=null;
+    code=null; paymentCode=null; revisitCode=null;
     try {
       const status=popbill({op:'approved'});
       code=status.code;
       paymentCode=status.paymentCode||null;
+      revisitCode=status.revisitCode||null;
       if (code && mode==='tick') await db('rpc/return_notice_ready',{p_code:code});
       checked=now;
     } catch { errors++;code=null;paymentCode=null;checked=0; }
@@ -158,7 +184,16 @@ async function main() {
       } catch { errors++; }
     }
   }
-  const report={at:stamp(now),mode,checked,code,paymentCode,waitingForApproval:!code && !errors,due:due.length,states,errors};
+  if(mode==='tick') {
+    try {
+      if(checked && last?.checked!==checked) {
+        await db('return_offer_gate?singleton=is.true&enabled=is.true',{code:revisitCode,checked_at:stamp(checked)},'PATCH');
+      }
+      const state=await processRevisit({db,provider:provide,code:revisitCode,checked,now:Date.now()});
+      if(state) states['revisit_'+state]=1;
+    } catch { errors++; }
+  }
+  const report={at:stamp(now),mode,checked,code,paymentCode,revisitCode,waitingForApproval:!code && !errors,due:due.length,states,errors};
   if (mode==='tick') {
     writeFileSync(statusPath+'.tmp',JSON.stringify(report),{mode:0o600});
     renameSync(statusPath+'.tmp',statusPath);
