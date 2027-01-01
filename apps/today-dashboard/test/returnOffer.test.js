@@ -5,12 +5,12 @@ const vm = require("node:vm");
 const ts = require("typescript");
 const source = fs.readFileSync(__dirname + "/../app/api/my/return-offer/route.ts", "utf8");
 const code = ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
-function setup({valid=true,success=true,status="반납완료",limited=false,fail=false}={}) {
-  const calls=[], module={exports:{}}, offer={rate:10,cap:20000,min:0,until:"2027-01-31",state:"available"};
+function setup({valid=true,success=true,status="반납완료",limited=false,fail=false,offerState="available",notice}={}) {
+  const calls=[], module={exports:{}}, offer={rate:10,cap:20000,min:0,until:"2027-01-31",state:offerState};
   const db={rpc:async(name,args)=>{
     calls.push([name,args]);
     if(name==='request_return_offer') return {data:args.p_mobile==='01099118877',error:fail};
-    return {data:{...offer, phone:"private",name:"private",proof:"private",staff:"private",trade:"private",source:"private"},error:fail};
+    return {data:{...offer, notice, phone:"private",name:"private",proof:"private",staff:"private",trade:"private",source:"private"},error:fail};
   }};
   const mocks={"next/server":{NextResponse:Response},
     "@/lib/server/gasPublic":{rateLimited:()=>limited,clientIp:()=>"a"},
@@ -34,6 +34,17 @@ test("expired links, cancelled trades, and excessive requests never query offers
   }
   assert.equal((await setup({fail:true}).post()).status,503);
 });
+test("a premature or used benefit never exposes notice controls, even with a stale optional flag",async()=>{
+  for(const state of ["preview","applying","applied"]) {
+    const h=setup({offerState:state,notice:"optional"});
+    const {offer}=await (await h.post()).json();
+    assert.equal(offer.state,state);
+    assert.equal(offer.notice,undefined);
+  }
+  const h=setup({notice:"optional"});
+  assert.equal((await (await h.post()).json()).offer.notice,"optional");
+});
+
 test("only an explicit application with a complete mobile can request a single notice",async()=>{
   const h=setup();
   assert.equal((await h.post({request:true,mobile:'8877'})).status,400);
