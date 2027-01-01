@@ -6,6 +6,9 @@ import { getPayablePaymentBalances, paymentDb, refreshPaymentAccounts, type Term
 // a pending connection is shared. Each tap creates a new, single-use request.
 const TABLE = "terminal_lookup_handoff";
 const WAIT_MS = 15_000;
+// In Seoul the post-click read normally completes in 2.5–4 s. A worker
+// failure discards its ticket immediately. Only hedge a stalled connection.
+const HEDGE_MS = 4_000;
 const TRADE_ID = /^\d{6}-\d{3,6}$/;
 const since = (ms: number) => new Date(Date.now() - ms).toISOString();
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -107,13 +110,13 @@ export async function checkTerminalReservation(id: string) {
   const prepared = claimTerminalLookup(id).catch(() => undefined);
   const direct = async () => ({ balances: await getPayablePaymentBalances([id]), source: "direct" });
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const delayed = new Promise<"slow">(resolve => { timer = setTimeout(() => resolve("slow"), 1_600); });
+  const delayed = new Promise<"slow">(resolve => { timer = setTimeout(() => resolve("slow"), HEDGE_MS); });
   const first = await Promise.race([prepared, delayed]);
   clearTimeout(timer);
   if (!first) return direct();
   if (first !== "slow") return { balances: await getPayablePaymentBalances([id], undefined, first), source: "prepared" };
   const fallback = direct();
   return Promise.race([fallback, prepared.then(async read => read
-    ? { balances: await getPayablePaymentBalances([id], undefined, read), source: "prepared" }
+    ? { balances: await getPayablePaymentBalances([id], undefined, read), source: "prepared-overlap" }
     : fallback)]);
 }
