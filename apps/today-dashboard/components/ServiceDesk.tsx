@@ -1,4 +1,5 @@
 "use client";
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { authFetch } from "@/lib/data/authFetch";
 import { ChevronRight, Plus, Search, Refresh } from "./icons";
@@ -218,7 +219,7 @@ export function TaskRow({ t, d, open, room }: { t: Task; d: Inbox; open: Open; r
       {allowed && !legacy && (invoice||t.kind==="payment_check"||t.tid) && <BankCheck key={t.tid||t.id} tradeId={t.tid}/>}
     </div>
     {allowed && <div className="flex flex-wrap items-center gap-2">
-      {invoice && !decision && <a className={primary} href={invoices}>계산서 처리</a>}
+      {invoice && !decision && <Link className={primary} href={invoices}>계산서 처리</Link>}
       {main && <button className={primary} onClick={() => open(main,t)}>{labels[main]}</button>}
       {!decision && <button className={style} onClick={()=>open("checked",t)}>이미 처리됨</button>}
       <select aria-label="다른 처리 방법" value="" onChange={e => open(e.target.value,t)}
@@ -445,7 +446,7 @@ export function ServiceDesk({ active, initial }: { active: boolean; initial:stri
       </ViewHeader>
     </header>
     <main className="mx-auto max-w-2xl space-y-3 px-3 pt-4 sm:px-5">
-      {error && <p role="alert" className="rounded-xl bg-warn-bg p-4 text-warn-fg">{error} · <a href={invoices} className="underline">계산서 보기</a></p>}
+      {error && <p role="alert" className="rounded-xl bg-warn-bg p-4 text-warn-fg">{error} · <Link href={invoices} className="underline">계산서 보기</Link></p>}
       {finding && <form onSubmit={e => {e.preventDefault();setPage(0);setSearch(q.trim());}} className="flex gap-2">
         <input className={input+" flex-1"} aria-label="현재 목록 검색" placeholder={d?.canReview && d.view==="staff" ? "고객명, 거래번호, 장비명, 기록" : "고객명, 거래번호, 대화방"} maxLength={70} value={q} onChange={e=>setQ(e.target.value)}/>
         <button className={primary}>검색</button>
@@ -473,9 +474,9 @@ export function ServiceDesk({ active, initial }: { active: boolean; initial:stri
             className={"tap min-h-11 border-b-2 " + (d.view===v?"border-ink text-ink":"border-transparent text-ink-mute")}>
             {tabs[v]}{v==="decision" && d.counts.decision>0 ? " "+d.counts.decision : ""}</button>)}
           {d.canReview && <a className="tap py-3 text-ink-mute" href="/follow-ups?section=history">이력</a>}
-          <a className="ml-auto inline-flex min-h-11 items-center gap-1 text-sm text-brand-700" href={invoices}>
+          <Link className="ml-auto inline-flex min-h-11 items-center gap-1 text-sm text-brand-700" href={invoices}>
             계산서{d.invoice>0 && " "+d.invoice}<ChevronRight className="h-3.5 w-3.5" />
-          </a>
+          </Link>
         </nav>
         {!nav.includes(d.view) && <h2 className="px-1 font-bold">{tabs[d.view]}</h2>}
         {d.view==="staff" && !d.manager && !canEnter(d) && <p className="px-1 text-[13px] text-ink-mute">
