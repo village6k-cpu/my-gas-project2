@@ -40,6 +40,8 @@ export async function prepareTerminalLookup(ids: string[]) {
   const trades = [...new Set(ids.filter(id => TRADE_ID.test(id)))].slice(0, 20);
   if (!trades.length) return;
   const db = paymentDb();
+  // No warm Apps Script worker is needed while per-tap version checks are online.
+  if (await revisionOnline(db).catch(() => false)) return;
   await db.from(TABLE).delete().lt("created_at", since(60_000));
   const pending = await db.from(TABLE).select("ticket").is("request_id", null)
     .contains("trade_ids", trades).gte("created_at", since(10_000)).limit(1);
@@ -104,9 +106,48 @@ export async function claimTerminalLookup(id: string): Promise<TerminalRead | un
   }
 }
 
+async function revisionOnline(db: Db) {
+  const {data}=await db.from("terminal_revision_health").select("ready")
+    .eq("singleton",true).gte("heartbeat",since(45_000)).abortSignal(AbortSignal.timeout(300)).maybeSingle();
+  return data?.ready===true;
+}
+
+// Only an internal worker can bind the unchanged sheet versions to this tap.
+// The preview, older challenges and client input are never revision evidence.
+export async function readTerminalRevision(id: string): Promise<TerminalRead | undefined> {
+  if (!TRADE_ID.test(id)) return;
+  const db=paymentDb(), ticket=randomUUID();
+  const signal=AbortSignal.timeout(1250);
+  const {data:stage,error}=await db.rpc("open_terminal_revision",{p_trade:id,p_id:ticket}).abortSignal(signal);
+  if(error || stage==="offline") return;
+  if(stage==="busy") return {tradeId:id,observedAt:"",eligible:false};
+  if(stage!=="waiting") return;
+  // Wait for the metadata round trip without occupying a database connection.
+  await delay(270);
+  while(!signal.aborted) {
+    const result=await db.from("terminal_revision_checks").select("id,trade_id,checked,amount,contract_status")
+      .eq("id",ticket).eq("trade_id",id).abortSignal(signal).maybeSingle();
+    const r=result.data;
+    if(result.error || !r || r.id!==ticket || r.trade_id!==id || r.checked===false) return;
+    if(r.checked===true) {
+      if(!Number.isSafeInteger(r.amount) || r.amount<=0 || !r.contract_status ||
+         ["취소","계약누락"].includes(r.contract_status)) return;
+      return {tradeId:id,observedAt:"",eligible:true,
+        revision:{amount:r.amount,contractStatus:r.contract_status}};
+    }
+    await delay(26);
+  }
+}
+
 // Do not wait for a disconnected warm worker and then start another full GAS
 // round trip. Both contenders must read the ledger after this request began.
 export async function checkTerminalReservation(id: string) {
+  const version=await readTerminalRevision(id).catch(() => undefined);
+  if(version) {
+    if(!version.eligible) return {balances:[],source:"busy"};
+    const balances=await getPayablePaymentBalances([id],undefined,version);
+    return {balances,source:"revision"};
+  }
   const prepared = claimTerminalLookup(id).catch(() => undefined);
   const direct = async () => ({ balances: await getPayablePaymentBalances([id]), source: "direct" });
   let timer: ReturnType<typeof setTimeout> | undefined;

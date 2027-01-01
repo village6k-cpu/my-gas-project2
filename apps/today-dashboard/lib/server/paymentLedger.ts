@@ -221,7 +221,8 @@ function unmarkedOrUnpaid(status: unknown) {
 }
 
 type PhoneCandidate = { trade_id: string; amount: number | null; contract_status: string };
-export type TerminalRead = { tradeId: string; observedAt: string; eligible: boolean };
+export type TerminalRead = { tradeId: string; observedAt: string; eligible: boolean;
+  revision?: { amount: number; contractStatus: string } };
 // 정기 수납 동기화 한 주기를 넘기면 단말 조회에서도 원장을 다시 읽는다.
 const PHONE_PREVIEW_MAX_AGE = 12 * 60_000;
 
@@ -232,8 +233,15 @@ async function terminalAccounts(db: Db, tids: string[], preview?: PhoneCandidate
   if (!preview && fresh && tids.length === 1 && tids[0] === fresh.tradeId) {
     if (!fresh.eligible) return [];
     const current = await paymentBalances(tids, db);
-    if (current.length === 1 && current[0].trade_id === fresh.tradeId &&
-        Date.parse(current[0].observed_at) === Date.parse(fresh.observedAt)) return current;
+    if (current.length === 1 && current[0].trade_id === fresh.tradeId) {
+      const account = current[0];
+      if (fresh.revision) {
+        // A matching Drive revision proves the indexed billing and contract
+        // fields are unchanged. Payment state and approvals still come from live DB.
+        if (account.billed_amount === fresh.revision.amount &&
+            account.contract_status === fresh.revision.contractStatus && !account.needs_projection) return current;
+      } else if (Date.parse(account.observed_at) === Date.parse(fresh.observedAt)) return current;
+    }
   }
   if (preview && tids.length) {
     const accounts = await paymentBalances(tids, db);

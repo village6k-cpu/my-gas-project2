@@ -299,3 +299,17 @@ test('one-time sheet response must match the reservation and the exact refreshed
   const partial=harness({accounts:[{...open,paid_amount:500}]});
   assert.equal((await partial.api.getPayablePaymentBalances([id],undefined,ready)).length,0);
 });
+
+test('current sheet versions must match the live account, with approvals and payment checks still enforced',async()=>{
+  const id='261020-001';
+  const proof={tradeId:id,observedAt:'',eligible:true,revision:{amount:100000,contractStatus:'예약'}};
+  for(const [patch,approved,gas,expected] of [
+    [{},false,0,1],[{},true,0,0],[{paid_amount:500},false,0,0],
+    [{credit:500},false,0,0],[{review_required:true},false,0,0],[{deposit_status:'입금완료'},false,0,0],
+    [{billed_amount:80000},false,1,0],[{contract_status:'취소'},false,1,0],[{needs_projection:true},false,1,0]
+  ]){
+    const h=harness({accounts:[account(patch)],snapshotAccounts:[],receipts:approved?[receipt({explicit_trade_id:id})]:[]});
+    assert.equal((await h.api.getPayablePaymentBalances([id],undefined,proof)).length,expected);
+    assert.equal(h.calls.gas.length,gas);
+  }
+});
