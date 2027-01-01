@@ -97,3 +97,23 @@ test('blank maintenance never makes a repair-state or unknown-state item availab
  for(const maintenance of ['미확인',-1,2])assert.ok(report(data([row()],[item({stock:1,maintenance,status:'정상'})])).alerts.some(a=>a.kind==='unknown_stock'));
  assert.ok(report(data([row()],[item({stock:'',maintenance:'',status:'정상'})])).alerts.some(a=>a.kind==='unknown_stock'));
 });
+test('expanded kit checks read unrelated schedules only during the shared passes',()=>{
+ const sets=[{name:'FX3 세트',components:[{name:'FX3 바디',quantity:1}]}];
+ const equipment=[item({aliases:['FX3 세트','FX3 바디'],stock:0})];
+ const check=(count)=>{
+  let reads=0;
+  const unrelated=row({id:'old',tradeId:'old',status:'취소'});
+  Object.defineProperty(unrelated,'setName',{enumerable:true,get(){reads++;return '';}});
+  const rows=[unrelated];
+  for(let i=0;i<count;i++){
+   const tradeId='kit'+i, setName='FX3 세트';
+   rows.push(row({id:'header'+i,tradeId,setName,name:setName}),
+     row({id:'body'+i,tradeId,setName,name:'FX3 바디',status:i===0?'대기':'제외'}));
+  }
+  const risks=conflicts(report(data(rows,equipment,sets)));
+  assert.equal(risks.length,1);
+  assert.deepEqual(risks[0].bookings.map(b=>b.scheduleId),['body0']);
+  return reads;
+ };
+ assert.equal(check(32),check(1));
+});

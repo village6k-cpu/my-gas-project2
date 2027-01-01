@@ -2216,6 +2216,19 @@ function getOperationsData_(targetDate, skipCache) {
 
   var ss = SpreadsheetApp.getActiveSpreadsheet();
 
+  // 한 예약의 여러 품목에 같은 일시가 반복된다. 요청 내에서만 형식별로 재사용한다.
+  function cachedFormatter(format) {
+    var values = new Map();
+    return function(cell) {
+      if (!(cell instanceof Date)) return format(cell, tz);
+      var stamp = cell.getTime();
+      if (!values.has(stamp)) values.set(stamp, format(cell, tz));
+      return values.get(stamp);
+    };
+  }
+  var formatDay = cachedFormatter(operationsDateStr_);
+  var formatTime = cachedFormatter(operationsTimeStr_);
+
   // ── 스케줄상세: 오늘 출고/회수 + 임박 반출 ──
   var schedSh = ss.getSheetByName("스케줄상세");
   var schedLast = schedSh ? schedSh.getLastRow() : 0;
@@ -2246,10 +2259,10 @@ function getOperationsData_(targetDate, skipCache) {
 
     var coCell = row[5];
     var ciCell = row[7];
-    var coDate = operationsDateStr_(coCell, tz);
-    var ciDate = operationsDateStr_(ciCell, tz);
-    var coTime = operationsTimeStr_(row[6], tz);
-    var ciTime = operationsTimeStr_(row[8], tz);
+    var coDate = formatDay(coCell);
+    var ciDate = formatDay(ciCell);
+    var coTime = formatTime(row[6]);
+    var ciTime = formatTime(row[8]);
     var customer = String(row[12] || "");
     var opItem = operationsScheduleItem_(row);
 
@@ -2327,8 +2340,8 @@ function getOperationsData_(targetDate, skipCache) {
     if (hConfirm === "확인") continue;
 
     if (!unconfirmedMap[reqID]) {
-      var rDate = operationsDateStr_(r[1], tz);
-      var rTime = operationsTimeStr_(r[2], tz);
+      var rDate = formatDay(r[1]);
+      var rTime = formatTime(r[2]);
       unconfirmedMap[reqID] = {
         reqID: String(reqID),
         customer: String(r[10] || ""),
@@ -2367,7 +2380,7 @@ function getOperationsData_(targetDate, skipCache) {
     allTids.push(sTid);
     tidCustomerMap[sTid] = String(c[1] || "");
 
-    var ccoDate = operationsDateStr_(c[4], tz);
+    var ccoDate = formatDay(c[4]);
     if (ccoDate && ccoDate >= weekRange.start && ccoDate <= weekRange.end) {
       weeklyTids[sTid] = true;
     }

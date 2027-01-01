@@ -134,7 +134,10 @@ function buildInventoryRiskReport_(snapshot, options) {
   (snapshot.schedules || []).forEach(function(row){
     var setKey=inventoryRiskNameKey_(row.setName);
     if(sets[setKey] && inventoryRiskNameKey_(row.name)!==setKey) {
-      var key=groupKey(row,setKey);expanded[key]=true;
+      var key=groupKey(row,setKey);
+      // Keep every explicit row, including returned/excluded items, so each header
+      // can inspect just its own booking and period without rescanning the sheet.
+      (expanded[key] || (expanded[key]=[])).push(row);
       if(['제외','반납완료'].indexOf(String(row.status || ''))>=0 || row.returned===true)
         (omitted[key] || (omitted[key]=[])).push(row.name);
     }
@@ -204,7 +207,7 @@ function buildInventoryRiskReport_(snapshot, options) {
       if(!headerItem && group.set.components.some(function(c){
         return c.tracked!==false && !c.allocations && !identity.resolve(c.name).item;
       })) risk('catalog_stock_missing',row,{setName:group.set.name});
-      var physicalComponents=expanded[row.setGroup]?(snapshot.schedules || []).filter(function(r){return groupKey(r,inventoryRiskNameKey_(r.setName))===row.setGroup&&inventoryRiskNameKey_(r.name)!==inventoryRiskNameKey_(row.name);}):group.set.components;
+      var physicalComponents=expanded[row.setGroup] || group.set.components;
       var mainExpanded=headerItem && physicalComponents.some(function(r){
         var definition=group.set.components.find(function(c){return inventoryRiskNameKey_(c.name)===inventoryRiskNameKey_(r.name);});
         if(definition?.tracked===false)return false;
