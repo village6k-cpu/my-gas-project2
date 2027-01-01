@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { awaitTerminalLookup } from "@/lib/server/paymentLedgerHandoff";
 import { reconcileBank, acknowledgePaymentProjections, ingestPayment, paymentBalances, paymentDb, projectPaymentBalances, projectionItem, refreshPaymentAccounts, validPaymentInternalKey } from "@/lib/server/paymentLedger";
 
 export const dynamic = "force-dynamic";
@@ -10,6 +11,9 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("요청 형식 오류");
     const db = paymentDb();
+    if (body.action === "awaitTerminalLookup") {
+      return json(await awaitTerminalLookup(db, body.ticket));
+    }
     if (body.action === "bankSweep") {
       const outcome = await reconcileBank(db);
       return json({ success: true, enabled: outcome.enabled, matched: outcome.matched, pending: outcome.warnings.length });

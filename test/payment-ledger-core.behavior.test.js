@@ -279,3 +279,23 @@ test('only a recent matching phone preview skips GAS. approval rechecks the shee
   assert.equal((await blocked.api.getPayablePaymentBalances([row.trade_id],preview)).length,0);
   assert.equal(blocked.calls.gas.length,0);
 });
+
+test('one-time sheet response must match the reservation and the exact refreshed balance and still exclude approvals',async()=>{
+  const id='261020-001',observedAt=new Date().toISOString();
+  const ready={tradeId:id, observedAt,eligible:true};
+  const open=account({observed_at:observedAt});
+  for(const [result, count, gas] of [
+    [ready,1,0],[{...ready,eligible:false},0,0],
+    [{...ready,tradeId:'261020-002'},1,1],
+    [{...ready,observedAt:'2025-01-01T00:00:00Z'},1,1],
+  ]) {
+    const h=harness({accounts:[open]});
+    assert.equal((await h.api.getPayablePaymentBalances([id],undefined,result)).length,count);
+    assert.equal(h.calls.gas.length,gas);
+  }
+  const paid=harness({accounts:[open],receipts:[receipt({source:'front',explicit_trade_id:id})]});
+  assert.equal((await paid.api.getPayablePaymentBalances([id],undefined,ready)).length,0);
+  assert.equal(paid.calls.gas.length,0);
+  const partial=harness({accounts:[{...open,paid_amount:500}]});
+  assert.equal((await partial.api.getPayablePaymentBalances([id],undefined,ready)).length,0);
+});
