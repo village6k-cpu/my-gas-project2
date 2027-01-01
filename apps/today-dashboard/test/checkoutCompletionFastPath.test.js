@@ -367,7 +367,7 @@ test('실제 사고 구성: 체크가 하나라도 빠지면 구성 확정과 �
 });
 test('완료 거절 이유는 카드 오류로 표시하며 처리 중 잠금은 반드시 해제한다',async()=>{
   const source=sourceFunction(read('components/ScheduleCard.tsx'),'async function handleDoneToggle()','\n  // 완료되면 상세 자동 접힘');
-  const calls=[];const ctx={memoBlocked:false,isCheckout:true,completing:false,trade:{tradeId:'T-1'},toggleSetup:async()=>({ok:false,error:'구성품 수량 확인 필요'}),
+  const calls=[];const ctx={memoBlocked:false,identityBlocked:false,isCheckout:true,completing:false,trade:{tradeId:'T-1'},toggleSetup:async()=>({ok:false,error:'구성품 수량 확인 필요'}),
     setCompleting:value=>calls.push(['busy',value]),setCompletionError:value=>calls.push(['error',value]),setOpen:value=>calls.push(['open',value]),Error};
   vm.runInNewContext(source+'\nthis.run=handleDoneToggle;',ctx);await ctx.run();
   assert(calls.some(([kind,value])=>kind==='error'&&value==='구성품 수량 확인 필요'));

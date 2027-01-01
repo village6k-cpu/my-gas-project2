@@ -10,7 +10,9 @@ class Req extends Request { get nextUrl() { return new URL(this.url); } }
 function harness(leaseError, authed=true, gasResult={setupDone:true,completionRevision:1,setupDoneAt:'2026-10-28T00:00:00Z'}) {
   let gasCalls=0, releases=0, authorityCalls=0; const tokens=[],calls=[]; const loaded={exports:{}};
   const db={rpc:async(name,args)=>{
-    if(name==='lock_packing_completion'){tokens.push(args.p_token);return {data:!leaseError,error:leaseError};}
+    if(name==='lock_packing_completion'||name==='lock_checked_checkout'){
+      assert.equal(name,args.p_kind==='setup' && args.p_done?'lock_checked_checkout':'lock_packing_completion');
+      tokens.push(args.p_token);return {data:!leaseError,error:leaseError};}
     calls.push({name,args});authorityCalls++; return {data:{done:true,doneAt:'2026-10-28T00:00:00Z',revision:1}};
   },from:()=>({update:()=>({eq:()=>({eq:async()=>{releases++;return {error:null};}})})})};
   const deps={'next/server':{NextRequest:Req,NextResponse:Response},'next/cache':{revalidateTag:()=>{},unstable_cache:f=>f},'node:crypto':crypto,
@@ -22,6 +24,13 @@ function harness(leaseError, authed=true, gasResult={setupDone:true,completionRe
 test('draft/shortage rejection never calls GAS, including legacy GET',async()=>{
   const h=harness({code:'P0001',message:'구성품 준비 미확정'});
   assert.equal((await h.post()).status,409);assert.equal((await h.get()).status,409);assert.equal(h.gasCalls(),0);
+});
+test('missing ID is a final rejection before any sheet or completion write',async()=>{
+  const h=harness({code:'P1001',message:'본인 확인 필요'});
+  const res=await h.post();
+  assert.equal(res.status,409);
+  assert.deepEqual(await res.json(),{error:'본인 확인 필요',code:'PICKUP_ID_REQUIRED',retryable:false});
+  assert.equal(h.gasCalls(),0);assert.equal(h.authorityCalls(),0);
 });
 test('busy and network failures remain retryable; explicit inspection rejection is final',async()=>{
   for(const code of ['55P03','', 'PGRST000']){

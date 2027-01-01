@@ -24,6 +24,7 @@ import {
   ymd,
 } from "@/lib/domain/status";
 import { ScheduleCard } from "@/components/ScheduleCard";
+import { MissedPickup } from "@/components/PickupIdentity";
 import { ViewHeader } from "@/components/ViewHeader";
 import { HandoverBoard } from "@/components/HandoverBoard";
 import { ClosingView } from "@/components/ClosingView";
@@ -295,6 +296,8 @@ export function TodayView() {
 
       {/* 본문 */}
       <main className="flex-1 space-y-3 px-4 pb-24 pt-3">
+        {!searching && tab === "checkout" && doneList.map(t =>
+          <MissedPickup key={t.tradeId} trade={t} show={setQ} />)}
         {/* 확인필요 새 출발: 최근 7일+향후만 전면에 두고, 사유 숫자는 실제 필터 버튼으로 쓴다. */}
         {!searching && tab === "attention" && counts.attention > 0 && attnBreakdown && (
           <div className="rounded-xl2 bg-white p-3 shadow-card ring-1 ring-line/70">
