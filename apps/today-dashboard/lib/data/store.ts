@@ -2569,7 +2569,7 @@ export type ToggleReturnResult =
   | { ok: true; blockers: []; warning?: string }
   | { ok: false; blockers: ReturnCompletionBlocker[]; error: string };
 
-export async function toggleReturn(tradeId: string, opts?: { force?: boolean }): Promise<ToggleReturnResult> {
+export async function toggleReturn(tradeId: string, opts?: { force?: boolean }, intent: "toggle" | "complete" = "toggle"): Promise<ToggleReturnResult> {
   try {
     await awaitPendingOnsiteAdds_(tradeId);
   } catch (error) {
@@ -2587,6 +2587,9 @@ export async function toggleReturn(tradeId: string, opts?: { force?: boolean }):
   const current = state.trades.find((t) => t.tradeId === tradeId);
   if (!current) return { ok: false, blockers: [], error: "거래를 찾을 수 없습니다" };
 
+  // Recheck after pending writes. The shift link must never turn a completed return back off.
+  if (intent === "complete" && current.contractStatus === "취소") return { ok: false, blockers: [], error: "취소된 예약입니다" };
+  if (intent === "complete" && (current.returnDone || current.contractStatus === "반납완료")) return { ok: true, blockers: [] };
   const on = !current.returnDone;
   const force = !!opts?.force;
   const packingPending = packingBlockers(current.packing);

@@ -41,6 +41,8 @@ export function TodayView() {
   const [date, setDate] = useState("");
   const [tab, setTab] = useState<TabKey>("checkout");
   const [q, setQ] = useState("");
+  const [returnTask, setReturnTask] = useState<{ id: string; internal: boolean } | null>(null);
+  const [lookupDone, setLookupDone] = useState(false);
   const [attentionQuery, setAttentionQuery] = useState("");
   const [showDone, setShowDone] = useState(false);
   const [attentionFacet, setAttentionFacet] = useState<AttentionFacet | null>(null);
@@ -59,8 +61,14 @@ export function TodayView() {
     const today = ymd(new Date());
     setDate(today);
     loadDay(today);
-    const tid = new URLSearchParams(window.location.search).get("tid");
-    if (tid) setQ(tid);
+    const params = new URLSearchParams(window.location.search);
+    const id = params.get("returnTask");
+    if (id !== null) {
+      const valid = /^\d{6}-\d{3,5}$/.test(id);
+      setReturnTask({ id: valid ? id : "", internal: window.location.hash === "#internal" });
+      if (valid) setQ(id);
+      else setLookupDone(true);
+    } else if (params.get("tid")) setQ(params.get("tid")!);
   }, []);
 
   const go = (d: string) => {
@@ -93,9 +101,12 @@ export function TodayView() {
 
   useEffect(() => {
     if (!searching) return;
-    const timer = setTimeout(() => repairSearchResults(q), 350);
-    return () => clearTimeout(timer);
-  }, [q, searching]);
+    if (returnTask && data.remoteStatus === "loading") return;
+    let active = true;
+    const finish = () => { if (active && returnTask) setLookupDone(true); };
+    const timer = setTimeout(() => repairSearchResults(q).then(finish, finish), returnTask ? 0 : 350);
+    return () => { active = false; clearTimeout(timer); };
+  }, [q, searching, returnTask, data.remoteStatus]);
 
   useEffect(() => {
     if (attentionSearching) setShowAttentionArchive(true);
@@ -153,6 +164,27 @@ export function TodayView() {
         >
           다시 시도
         </button>
+      </div>
+    );
+  }
+
+  // A search also matches partial IDs and memos. Only open the exact check-in event.
+  const checkin = searchEvents.find(e => e.phase === "checkin" && e.trade.tradeId === q.trim());
+  if (returnTask) {
+    return (
+      <div className="safe-top min-h-screen bg-paper pb-32">
+        <ViewHeader title="반납 확인"><a className="tap p-2 text-sm font-bold text-brand-700" href="/">오늘 일정</a></ViewHeader>
+        <div className="mx-auto max-w-xl px-3 pt-3">
+          {checkin && checkin.trade.tradeId === returnTask.id ? (
+            <ScheduleCard key={checkin.key} trade={checkin.trade} date={checkin.date} tab="checkin"
+              returnTask internalOnly={returnTask.internal} defaultOpen />
+          ) : (
+            <p role="status" className="py-8 text-center text-sm text-ink-mute">
+              {lookupDone ? "이 반납 건을 찾을 수 없습니다. 계약번호와 취소 여부를 확인해 주세요." : "반납 기록을 불러오는 중…"}
+            </p>
+          )}
+        </div>
+        <Toast />
       </div>
     );
   }
@@ -337,6 +369,10 @@ export function TodayView() {
         {searching && (
           <div className="text-[12.5px] font-semibold text-ink-mute">
             검색 결과 {searchEvents.length}건 — “{q.trim()}”
+            {checkin && <a href={"/?returnTask=" + encodeURIComponent(checkin.trade.tradeId)}
+              className="tap mt-2 block rounded-xl bg-checkin-bg px-4 py-3 text-center text-sm font-bold text-checkin-fg">
+              {checkin.trade.customerName} · 반납 카드 바로 열기
+            </a>}
           </div>
         )}
 
