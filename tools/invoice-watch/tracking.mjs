@@ -141,6 +141,15 @@ export function track(previous,report,now,control={}) {
     if(pin&&status!=='conflict'&&!(pin.type!=='conflict'&&status==='confirmed'&&amounts.length===1&&amounts[0]===pin.amount)){
       status=pin.type;reason=pin.reason;
     }
+    if(pin?.correction){
+      const match=rows.length===1&&rows[0].r.key==='ledger:'+key;
+      if(match&&rows[0].state==='waiting'&&base.reason==='수정발급 완료 · 국세청 전송 결과 대기'&&
+         !prev?.lastProof?.length&&amounts.length===1&&amounts[0]===pin.amount&&status==='review'){
+        reason=base.reason;
+      }else if(status!=='confirmed'||!match||ref(base.proofs[0])!==ref({approval:pin.correction.replacement})){
+        status='conflict';reason='수정발급 원본·차감·정정 불일치 · 재발행 금지';
+      }
+    }
     if(key.startsWith('request:')&&signalTrades.has(key.slice(8))&&!rows.length){
       status='linked';reason='동일 단서의 거래별 추적 전환';
     }

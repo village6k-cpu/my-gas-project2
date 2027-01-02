@@ -114,3 +114,41 @@ with tempfile.TemporaryDirectory() as d:
  else:raise AssertionError('blocked recipient accepted')
 `],{cwd:new URL('.',import.meta.url)});
 });
+
+test('a correction stays under review until the exact replacement approval is confirmed',()=>{
+ const row={...req,key:'ledger:'+a,ids:[a],amount:100,waiting:true,reason:'수정발급 완료 · 국세청 전송 결과 대기'};
+ const c={holds:{[a]:{first:now,amount:100,buyer:'after',type:'review',reason:row.reason,
+   correction:{replacement:doc('2').approval}}}};
+ const wait=step(null,R([row]),c);assert.equal(wait.records[a].status,'review');
+ const good=inv({...row,waiting:false},[{...doc('2'),recipient:'after'}]);
+ const complete=step(wait,R([],[good]),c);assert.equal(complete.confirmed,1);
+ assert.equal(step(complete,R([row]),c).records[a].status,'conflict');
+ for(const bad of [inv(row,[{...doc('1'),recipient:'after'}]),inv(row,[{...doc('2'),recipient:'before'}])]){
+  assert.equal(step(wait,R([],[bad]),c).records[a].status,'conflict');
+ }
+ assert.equal(step(wait,R(),c).records[a].status,'conflict');
+});
+test('all three documents need matching tax, original, buyer, amounts and final NTS status',()=>{
+ execFileSync('python3',['-B','-c',`
+from provider import check_correction,Hold
+from types import SimpleNamespace
+svc=SimpleNamespace(seller='s',detail=lambda r:r)
+t='261101-001'
+rule=dict(before='a',after='b',date='20261101',customer='예시',amount=110,original='orig',reversal='rev',replacement='new')
+job=dict(ids=[t],key='ledger:'+t,amount=110,item=dict(customerName='예시',buyer=dict(corpNum='b'),
+  issueStatus='발행완료',proofType='세금계산서',amount=110,tradeId=t))
+def make(k,b,n):
+ return dict(ntsconfirmNum=k,invoiceeCorpNum=b,invoicerCorpNum='s',taxType='과세',purposeType='영수',
+    writeDate='20261101',issueDT='20270102000000',ntssendErrCode='SUC001',stateCode=304,
+    supplyCostTotal=100*n,taxTotal=10*n,invoicerMgtKey=k,**({} if k=='orig' else dict(modifyCode=1,orgNTSConfirmNum='orig')))
+rows=[make('orig','a',1),make('rev','a',-1),make('new','b',1)]
+def check(r):return check_correction(svc,job,rule,{t:r},{x['ntsconfirmNum']:x for x in r})
+assert check(rows)['proofs'][0]['approval']=='new'
+assert check([*rows[:2],dict(rows[2],stateCode=300)])['waiting']
+for bad in [rows[1:],rows[:2],rows+[make('extra','a',-1)]]+[[*rows[:2],dict(rows[2],**k)] for k in
+   [dict(invoiceeCorpNum='a'),dict(orgNTSConfirmNum='other'),dict(stateCode=305),dict(taxTotal=9,supplyCostTotal=101)]]:
+ try:check(bad)
+ except Hold:continue
+ raise AssertionError('incomplete or altered chain')
+`],{cwd:new URL('.',import.meta.url)});
+});

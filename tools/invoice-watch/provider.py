@@ -623,6 +623,45 @@ def load_settlements(directory):
     return plans,parents
 
 
+def check_correction(service,job,rule,index,docs):
+    """Check one recorded correction chain. This branch can only read existing documents."""
+    reason='수정발급 원본·차감·정정 불일치 · 재발행 금지'
+    tid=job['ids'][0]
+    item=job.get('item') or {}
+    amount=rule['amount']
+    require(job['key']=='ledger:'+tid and item.get('tradeId')==tid
+            and item.get('amount')==amount==job.get('amount') and amount>0
+            and item.get('customerName')==rule['customer'] and item.get('proofType')=='세금계산서'
+            and item.get('issueStatus')=='발행완료' and rule['before']!=rule['after']
+            and (item.get('buyer') or {}).get('corpNum')==rule['after'],reason)
+    ids=[rule[k] for k in ('original','reversal','replacement')]
+    require(len(set(ids))==3 and all(ids),reason)
+    rows=index.get(tid,[])
+    require(len(rows)==3 and {r.get('ntsconfirmNum') for r in rows}==set(ids),reason)
+    # Detect subsequent corrections even if their remarks omitted the rental ID.
+    extra=[r for r in docs.values() if r.get('ntsconfirmNum') not in ids and
+           (r.get('orgNTSConfirmNum') in ids or
+            (r.get('invoiceeCorpNum') in (rule['before'],rule['after']) and
+             service.detail(r).get('orgNTSConfirmNum') in ids))]
+    require(not extra,reason)
+    by_id={r['ntsconfirmNum']:r for r in rows}
+    originals=[]
+    for i,(approval,buyer,n) in enumerate(zip(ids,[rule['before'],rule['before'],rule['after']],
+                                             [amount,-amount,amount])):
+        row=by_id[approval]
+        doc=service.detail(row)
+        require(proof_ok(row,service.seller) and row.get('invoiceeCorpNum')==doc.get('invoiceeCorpNum')==buyer
+                and doc.get('writeDate')==rule['date'] and gross(row)==gross(doc)==n
+                and doc.get('ntsconfirmNum')==approval and doc.get('purposeType')=='영수'
+                and (not doc.get('modifyCode') and not doc.get('orgNTSConfirmNum') if i==0 else
+                     str(doc.get('modifyCode'))=='1' and doc.get('orgNTSConfirmNum')==ids[0]),reason)
+        originals.append(doc)
+    require(all(int(z[k])==(-1 if i==1 else 1)*int(originals[0][k])
+                for i,z in enumerate(originals) for k in ('supplyCostTotal','taxTotal')),reason)
+    if not all(r['stateCode']==304 for r in rows):
+        return dict(reason='수정발급 완료 · 국세청 전송 결과 대기',waiting=True)
+    return dict(proofs=[receipt(by_id[ids[2]])],resolve=False)
+
 def main():
     os.umask(0o077)
     socket.setdefaulttimeout(18)
@@ -663,6 +702,13 @@ def main():
     for job in sorted(jobs,key=lambda x:x['key'] not in parents):
         try:
             key=job['key']
+            corrected=[t for t in job['ids'] if rules.get('holds',{}).get(t,{}).get('correction')]
+            if corrected:
+                t=corrected[0]
+                if job['ids']!=[t] or key!='ledger:'+t:
+                    raise Hold('기존 수정발급 거래와 새 요청 충돌 · 재발행 금지')
+                result[key]=check_correction(service,job,rules['holds'][t]['correction'],index,docs)
+                continue
             if key not in parents and blocked.intersection(job['ids']):
                 raise Hold('대표 보류 거래와 신규 요청 충돌')
             if key in plans and not any((service.log/(t+'.json')).exists() for t in job['ids']):
