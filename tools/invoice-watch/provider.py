@@ -47,8 +47,49 @@ def references(detail):
                     for k in ['invoicerMgtKey','remark1','remark2','remark3','itemName','spec','remark'])
     return set(re.findall(r'(?<!\d)(\d{6})-?(\d{3})(?!\d)',text))
 
+def tracking_data(root):
+    path=root/'proof-tracking.json'
+    policy=root/'tracking-controls.json'
+    rules=load(policy) if policy.exists() else {}
+    book=load(path) if path.exists() else {}
+    if not policy.exists() and not path.exists():
+        require(not (root/'state.json').exists() or not load(root/'state.json').get('trackingVersion'),
+                '추적 기록 누락 · 발행 보류')
+    if policy.exists() or book.get('requiresControls'):
+        require(rules.get('version')==1 and isinstance(rules.get('holds'),dict),'추적 보류 설정 확인')
+    if path.exists() or rules.get('requireTracking'):
+        require(book.get('version')==1 and isinstance(book.get('records'),dict)
+                and len(book['records'])==book.get('count') and isinstance(book.get('openIds'),list)
+                and all(k==v.get('key') and v.get('status') for k,v in book['records'].items()),
+                '추적 기록 확인')
+    return rules,book
+
+def guard_recipient(root,tid,customer,buyer,room=None,amount=None):
+    rules,book=tracking_data(root)
+    old=book.get('records',{}).get(tid,{})
+    require(tid not in rules.get('holds',{}) and tid not in rules.get('readbacks',{})
+            and not old.get('lastProof') and not old.get('observed') and not old.get('hadEvidence')
+            and old.get('status') in (None,'open','waiting')
+            and (not old.get('amount') or old['amount']==amount),'기존 발행·보류 또는 금액 변경 확인')
+    number=buyer.get('corpNum','')
+    require(valid_number(number) and number not in rules.get('blockedBuyerNumbers',[]),'사업자등록증 충돌 · 발행 보류')
+    def same_customer(b):
+        return simple(customer) in [simple(n) for n in [b['customer'],*b.get('aliases',[])]]
+    matches=[b for b in rules.get('bindings',[]) if
+             (room and b.get('room')==room) or same_customer(b)
+             or (b.get('email') and simple(b['email'])==simple(buyer.get('email'))) or b['corpNum']==number]
+    if matches:
+        require(len(matches)==1 and matches[0].get('verifiedAt') and matches[0].get('evidence')=='registration'
+                and same_customer(matches[0]) and (not matches[0].get('room') or matches[0]['room']==room)
+                and all(simple(buyer.get(k))==simple(matches[0].get(k)) for k in
+                        ('corpNum','corpName','ceoName','email')), '등록증과 대여자·수취인 불일치')
+    else:
+        require(customer and simple(customer)==simple(buyer.get('ceoName')),
+                '대여자와 대표자가 다름 · 거래별 사업자등록증 대조 필요')
+
 def receipt(info):
     return dict(key=info['invoicerMgtKey'],amount=gross(info),state=info['stateCode'],
+                approval=info.get('ntsconfirmNum'),recipient=info.get('invoiceeCorpNum'),
                 issuedAt=info['issueDT'],date=info['writeDate'],nts=info.get("ntssendErrCode",""))
 
 def proof_ok(info, seller):
@@ -288,6 +329,10 @@ class Service:
         tid=item['tradeId']
         file=self.log/(tid+'.json')
         require(not file.exists(), "발행 시도 있음 · 결과 재조회")
+        def guard():
+            guard_recipient(getattr(self,'directory',self.log.parent),tid,item.get('customerName'),
+                            buyer,job.get('room'),item['amount'])
+        guard()
         date=self.paid(job,item,buyer,payer,group)
         self.duplicate_guard(tid,buyer,item['amount'],group)
         invoice=self.invoice(item,buyer,date)
@@ -300,6 +345,7 @@ class Service:
             with connection(self) as db:
                 require(not db.execute('select 1 from finance.tax_invoices_issued where tid=%s limit 1',
                                        (tid,)).fetchone(), '정산 후 발행 기록 발견 · 확인 필요')
+        guard()
         require(self.claim_invoice(job,tid), "기존 발행 시도 또는 근무자 대조 중 · 재발행 보류")
         record=dict(work=job['key'],signals=sorted(job['signals']),amount=item['amount'],date=date,
                     buyer=buyer,key=mgt_key(tid),status="attempt")
@@ -407,7 +453,7 @@ def classify(service, job, case, sales, index, jobs=()):
                     and (item.get('buyer') or {}).get('corpNum') in (*EMPTY,h['buyer']),
                     "홈택스 직접 발급 거래·금액·사업자 확인")
             proof=dict(source='hometax',key='hometax:'+approval,date=h['writeDate'],
-                       amount=portion,verifiedAt=h['verifiedAt'],state='verified')
+                       amount=portion,verifiedAt=h['verifiedAt'],recipient=h['buyer'],state='verified')
             if 'tradeAmounts' in h:
                 proof.update(invoiceTotal=h['total'],tradeAmounts=h['tradeAmounts'])
             return dict(proofs=[proof],external=True,resolve=False)
@@ -584,6 +630,7 @@ def main():
     service=Service(load(Path(sys.argv[1])),directory,sys.argv[3:] == ['--issue'])
     cases=load(directory/'reviewed.json')
     jobs=json.load(sys.stdin)
+    rules,_=tracking_data(directory)
     # Re-read status from the provider, even for tasks already closed in the inbox.
     since=min([service.today.replace(month=1,day=1)]+[stamp(j['first']).date() for j in jobs]+[
         stamp(j['item']['checkoutAt']).date() for j in jobs if j.get('item') and j['item'].get('checkoutAt')]+[
@@ -594,7 +641,21 @@ def main():
     for row in docs.values():
         for pair in references(service.detail(row)):
             index.setdefault('-'.join(pair),[]).append(row)
-    result={}
+    # An owner hold always blocks issuing. Independently recheck a previously
+    # observed HomeTax original without passing it through the issue path.
+    readbacks={}
+    for tid,h in rules.get('readbacks',{}).items():
+        rows=index.get(tid,[])
+        active=[d for d in rows if d['stateCode']!=600]
+        if h.get('otherApproval'):
+            if not (len(active)==1 and proof_ok(active[0],service.seller)
+                    and active[0]['ntsconfirmNum']==h['otherApproval']
+                    and active[0]['invoiceeCorpNum']!=h['buyer']):continue
+        elif active:continue
+        if (h.get('seller')==service.seller and h.get('tradeId')==tid and valid_number(h.get('buyer',''))
+                and h.get('approval','')[:8]==h.get('writeDate') and h.get('verifiedAt')):
+            readbacks[tid]=h['approval']
+    result={'_readbacks':readbacks}
     plans,parents=load_settlements(directory)
     blocked={tid for p in parents.values() for tid in p.get('ownerHolds',{})}
     # Resolve only with the provider index read before this pass. Group

@@ -7,6 +7,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {getVillageGasInternalKey} from '../../apps/today-dashboard/lib/server/gasInternalKey.mjs';
 import {applyProvider,checkProvider,recordProofs} from './provider.mjs';
+import {track,controls,loadTracking,commitTracking,addTrackingAlerts,auditFlags,checkedOriginals} from './tracking.mjs';
 import {notifyOwner} from './notices.mjs';
 import {digest,scan,day,withdrawals} from './capture.mjs';
 import {reconcile,targets,overviewKey,plan} from './model.mjs';
@@ -20,7 +21,7 @@ export function monitorRows(rows,flags,previous) {
   const linked=new Set(rows.flatMap(w=>invoiceWorkReferences(w).ids));
   const result=[...rows];
   for (const p of previous) {
-    if (p.gap||existing.has(p.key)||p.key.startsWith('ledger:')) continue;
+    if (p.gap||existing.has(p.key)||p.key.startsWith('ledger:')||p.key.startsWith('tracking:')) continue;
     result.push({id:p.key,room_key:p.room,title:p.title,state:'dismissed',auditOnly:true,missingSource:true,
       first_opened_at:p.first,last_activity_at:p.latest,due_at:p.due,payload:{business_key:p.ids.join(' ')}});
   }
@@ -189,6 +190,7 @@ export async function publish(db,rows,report,now,start) {
   const changed=[];
   for (const r of report.pending) {
     const w=rows.find(x=>x.id===r.key);
+    if (r.trackingOnly) continue;
     if (r.restore) {
       const existing=await db.request({room_key:'eq.'+r.room,work_type:'eq.tax_invoice',state:'in.(open,in_progress,snoozed)'});
       if (!existing.length) changed.push((await db.write(null,recovery(r,now),now)).id);
@@ -235,13 +237,25 @@ export async function run({envFile,queue,output,publishLive=false,now=new Date()
     for(const f of prev.ledgerFlags||[])if(!savedFlags.has(f.trade_id))savedFlags.set(f.trade_id,f);
     // Keep old closed requests, even after reinstallation. A missing row must never authorize issuance.
     const history=prev.obligations||prev.pending||[];
-    const select=all=>monitorRows(all,[...savedFlags.values()],history);
+    stage='ledger';
+    const control={...controls(output),withdrawn};
+    const last=read(path.join(output,'report.json'),null);
+    const prior=loadTracking(output) || (last && track(null,last,last.checkedAt,control));
+    let tracking;
+    const auditFlagsNow=[...auditFlags(prior,control,history)];
+    const select=all=>monitorRows(all,[...savedFlags.values(),...auditFlagsNow],history);
+    if((prior||prev.trackingVersion)&&!enabled)throw Error('tracking_policy_missing');
     let rows=select(await db.list());
     let results;
     const compare=items=>{
-      const report=applyProvider(reconcile({rows,items,signals,previous:prev.pending?.filter(p=>!p.key.startsWith('ledger:')),now}),results);
+      const report=applyProvider(reconcile({rows,items,signals,previous:prev.pending?.filter(p=>!p.key.startsWith('ledger:')&&!p.key.startsWith('tracking:')),now}),results);
       if(results)for(const r of report.verified)if(r.external)r.reason='홈택스 발행 대조 완료';
-      return bindReceipts(report,rows,audit.notes,results);
+      const bound=bindReceipts(report,rows,audit.notes,results);
+      if(!results)return bound;
+      tracking=track(prior,bound,now,{...control,originals:checkedOriginals(control,items,results)});
+      // Recipient identifiers are only used for the local comparison.
+      for(const row of bound.verified)row.proofs=row.proofs.map(({recipient,...p})=>p);
+      return addTrackingAlerts(bound,tracking);
     };
     // Every production run needs a fresh ledger. The shorter cache is preview-only.
     const fingerprint=digest([targets(rows),rows.map(w=>[w.id,w.version,w.state,w.updated_at]),source.signals]);
@@ -259,6 +273,7 @@ export async function run({envFile,queue,output,publishLive=false,now=new Date()
       report=compare(snapshot.items);
       if (Object.values(results).some(r=>r.error)) failed=true;
     }
+    if(tracking)commitTracking(dir,tracking);
     let delivery;
     if (publishLive) {
       stage='notify';
@@ -266,25 +281,27 @@ export async function run({envFile,queue,output,publishLive=false,now=new Date()
       stage='publish';
       changed=await publish(db,rows,report,now,start);
       if (results) changed.push(...await recordProofs(db,rows.filter(w=>!w.auditOnly),
-        {verified:report.verified.filter(r=>!r.external)},now));
+        {verified:report.verified.filter(r=>!r.external&&r.ids.length&&
+          r.ids.every(t=>tracking.records[t]?.status==='confirmed'))},now));
       if (changed.length) {
         rows=select(await db.list());
         if (!changed.every(id=>rows.some(w=>w.id===id))) throw Error('inbox_readback_failed');
         report=compare(snapshot?.items||[]);
+        if(tracking)commitTracking(dir,tracking);
       }
       const candidate=plan(report,now);
       if (candidate||!failed) ownerCard=await db.overview(candidate,now);
     }
     stage='save';
-    const health={delivery,status:failed?(enabled?'provider_failed':'ledger_failed'):delivery?.status==='pending'?'delivery_failed':'ok',checkedAt:now,ledgerAt:snapshot?.at||null,
+    const health={delivery,tracking:report.tracking,status:failed?(enabled?'provider_failed':'ledger_failed'):delivery?.status==='pending'?'delivery_failed':'ok',checkedAt:now,ledgerAt:snapshot?.at||null,
       latestJournal:source.latestJournal,allChatsVerified:false,withdrawn:withdrawn.size,signals:source.signals.length,tracked:rows.filter(w=>!w.auditOnly).length,ledgerReviews:rows.filter(w=>w.auditOnly).length,
       provider:!!results,auto:report.verified.filter(r=>r.auto).length,excluded:report.excluded?.length||0,
       ntsWaiting:report.verified.filter(r=>r.proofs?.some(p=>p.source!=='hometax'&&p.state!==304)).length,
       verified:report.verified.length,pending:report.pending.length,unlinked:report.pending.filter(x=>x.gap).length,
       repeat:report.pending.filter(x=>x.repeat).length,overdue:report.pending.filter(x=>x.overdue).length,
       changed:changed.length,ownerCard};
-    save(stateFile,{start,source,snapshot,watched:rows.filter(w=>!w.auditOnly).map(w=>w.id),ledgerFlags:[...savedFlags.values()],
-      obligations:[...report.pending,...report.verified].filter(x=>!x.gap).map(({key,room,title,ids,first,latest,due})=>({key,room,title,ids,first,latest,due})),pending:report.pending});
+    save(stateFile,{start,trackingVersion:tracking?.version,source,snapshot,watched:rows.filter(w=>!w.auditOnly).map(w=>w.id),ledgerFlags:[...savedFlags.values()],
+      obligations:[...report.pending,...report.verified].filter(x=>!x.gap&&!x.key.startsWith('tracking:')).map(({key,room,title,ids,first,latest,due})=>({key,room,title,ids,first,latest,due})),pending:report.pending});
     save(path.join(dir,'report.json'),{...health,...report,changed});
     save(healthFile,health);
     return health;

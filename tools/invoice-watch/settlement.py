@@ -9,7 +9,7 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
-from provider import (Service, KST, Hold, atomic, load, require, references, proof_ok,
+from provider import (tracking_data, guard_recipient, Service, KST, Hold, atomic, load, require, references, proof_ok,
                       simple, valid_number, gross, mgt_key, stamp)
 
 ROOT = Path.home()/'Library/Application Support/Village/invoice-watch'
@@ -339,6 +339,7 @@ def context(args,root,selected,rows=None):
     # Use timestamps only to skip files which predate every pending request.
     # A delayed worker must still find older requests after an outage.
     pending={k:r for k,r in pending.items() if r['ids'] and r.get('signals') and not r.get('reviewed')
+             and not r.get('ownerHold') and not r.get('trackingOnly')
              and re.fullmatch('[0-9a-f-]{36}',k) and not (root/'settlements'/(k+'.json')).exists()}
     if not pending:return {}
     earliest=min(stamp(r['latest']).timestamp() for r in pending.values())-120
@@ -363,21 +364,37 @@ def pending_report(args,root):
         return (len(rows)!=len(r['ids']) or any(i.get('proofType')!='세금계산서'
                 or i.get('issueStatus')!='발행완료' for i in rows))
     candidates=intake_rows(args,root,report['pending'])
+    rules,book=tracking_data(root)
+    records=book.get('records',{})
     active={k:len(z) for k,z in context(args,root,None,candidates).items()}
     review=[]
     for r in candidates:
         key=r['key']
-        if r.get('reviewed') or r.get('ownerHold'):continue
+        history=[records.get(t,{}) for t in r['ids']]
+        if history and all(h.get('status')=='confirmed' for h in history) and (
+                not r.get('latest') or stamp(r['latest'])<=stamp(book['checkedAt'])):continue
+        monitored=bool(r.get('reviewed') or r.get('ownerHold') or r.get('trackingOnly')
+            or any(t in rules.get('holds',{}) or t in rules.get('readbacks',{}) for t in r['ids'])
+            or any(h.get('hadEvidence') or h.get('status') not in (None,'open','waiting') for h in history))
         queued=bool(re.fullmatch('[a-f0-9-]{36}',key)) and (root/'settlements'/(key+'.json')).exists()
-        if queued and r.get('waiting') and not r.get('repeat'):continue
+        if queued and r.get('waiting') and not r.get('repeat'):monitored=True
         # Return even incomplete context. The AI must inspect the original thread,
         # and is never allowed to infer clearance from an empty matches list.
-        review.append(dict(work=key,ids=r['ids'],pairs=active.get(key,0),
-          queued=queued,
+        review.append(dict(work=key,ids=r['ids'],pairs=0 if monitored else active.get(key,0),
+          queued=queued,trackingOnly=monitored,ownerHold=bool(r.get('ownerHold')),
           waiting=r.get('waiting',False),reason=r['reason']))
-    return dict(checkedAt=report['checkedAt'],health=load(root/'health.json')['status'],review=review,
+    shown={t for r in review for t in r['ids']}
+    for tid in book.get('openIds',[]):
+        if tid not in shown:
+            review.append(dict(work='tracking:'+tid,ids=[tid],pairs=0,queued=False,trackingOnly=True,
+                               waiting=False,reason=book['records'][tid]['reason']))
+    status={k:book.get(k) for k in ('checkedAt','openIds','unlinked','confirmed')}
+    status['unlinkedKeys']=[k for k,v in records.items() if k.startswith('request:')
+        and v['status'] not in ('linked','withdrawn','excluded','confirmed')]
+    return dict(tracking=status,checkedAt=report['checkedAt'],health=load(root/'health.json')['status'],review=review,
         held=sum(bool(r.get('ownerHold')) for r in report['pending']),
-        writeback=[r['ids'] for r in report['verified'] if r.get('auto') and missing(r)])
+        writeback=[r['ids'] for r in report['verified'] if r.get('auto') and missing(r)
+            and r['ids'] and all(records.get(t,{}).get('status')=='confirmed' for t in r['ids'])])
 
 def execute(args,opt):
     partsfile=ROOT/'settlements'/(opt.work+'.json')
@@ -405,6 +422,8 @@ def execute(args,opt):
             '이후 대화·추가 요청 재검토')
     data=ledger(args,ids)
     lines,buyer=verify_sheet(data,ids)
+    for tid in ids:
+        guard_recipient(ROOT,tid,lines[tid]['customerName'],buyer,row['room'],lines[tid]['amount'])
     require(buyer['corpName']==company and opt.amounts==amounts_of(lines),'AI 제안과 원장 불일치')
     total=verify_chat(j,w,lines,company)
     verify_history(v,lines,buyer)
