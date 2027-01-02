@@ -3,7 +3,7 @@ import {refreshKakaoConversationWithoutDraft} from './stale-conversation-refresh
 import {exactExternalSupplyReadback} from './external-supply-allocation.mjs';
 import { validateConfirmationBatchDecision, executeConfirmationBatch } from './confirmation-batch.mjs';
 import {reservationClarificationConfigured, freshReservationJob, pendingReservationReply, RESERVATION_DATE_POLICY, RESERVATION_PRIORITY_POLICY, RESERVATION_REPLY_POLICY} from './reservation-intake-guard.mjs';
-import { automaticQuoteRequest, deliverStatementOnce, deliverStatementsOnce, completeVerifiedPricingWork, verifiedPricingConfigured, verifiedPricingFreshJob, verifiedPricingIssue, pricingDocumentRequested, quoteNeedsSeparateVerification, sendAutomaticPricingDocument, sendAutomaticPricingDocuments } from './verified-pricing.mjs';
+import { verifyPeriodPrices, automaticQuoteRequest, deliverStatementOnce, deliverStatementsOnce, completeVerifiedPricingWork, verifiedPricingConfigured, verifiedPricingFreshJob, verifiedPricingIssue, pricingDocumentRequested, quoteNeedsSeparateVerification, sendAutomaticPricingDocument, sendAutomaticPricingDocuments } from './verified-pricing.mjs';
 import {documentWorkflowErrors, documentClarificationConfigured, verifyDocumentPlan, DOCUMENT_WORKFLOW_PROMPT} from './document-workflow.mjs';
 import fs from 'node:fs';
 import { exactRegisteredCancellationReadback } from './reservation-cancellation-readback.mjs';
@@ -756,6 +756,7 @@ export function buildHermesPrompt(job, options = {}) {
 - 고객이 재대여·혜택을 문의한 대화에서는 고객이 이 대화에서 알려 준 이름과 전체 번호가 모두 있을 때 village_read customer로 조회한다. revisit.reply가 있으면 기한·한도·중복 불가를 유지해 답변 초안에 담고 직원에게 결제 전 확인을 맡긴다. 자동 발송, 선제 연락, 할인가 확약, 가격·할인유형 수정은 하지 않는다. 이름으로 찾은 번호나 다른 고객의 정보로 조회해 혜택을 안내하지 않는다.
 - village_read is the native read-only tool; use it in this turn instead of unavailable terminal/file tools. request.kind=catalog with query finds exact 세트마스터 names and G-column prices; customer with name/phone reads 고객DB; reservations with query=customer name reads contracts and RQs; request/trade with query=exact ID reads that record. Results can be truncated: narrow the query before deciding absence or completeness. Reads do not consume the mutation lease.
 - Read shop terminology/defaults with village_read(request={kind:"knowledge",question:"context and question"}), or skills reading village-operations equipment references. Verify exact names in the current catalog. Knowledge cannot prove stock, price, identity or booking authority; historical procedures cannot override current policy.
+- When the customer asks for the amount only (금액만, 얼마일까요) for two or more pickup dates, use the latest corrected groups. Read kind=quote separately for EVERY period. For a proposed change use exact catalog quotes from the final request, not the old unmodified trade. For an already split booking use the matching live trade IDs. Set price_quote={source:"periods",quotes:[exact quote objects in order]}, classification="price", sensitive_commitment, authoritative_sheet, requiresRag=false, high confidence, auto_send, owner_review_required=false if fully verified. For this text-only intent omit document_requests, statement_request, attachmentKeys and quote_send tasks even if an earlier turn mentioned a PDF. Give only "요청하신 일정 기준 대여료는 부가세 포함 총 N원입니다." using the sum of the verified individual VAT totals. No availability, confirmation or change claim. If a registered split is not yet applied retain ONE staff reservation_review task with the original trade ID, exact item groups, pickup/return times and remaining action. Do not duplicate it as schedule_check or reply_needed. Do not skip a verified independent price just because that task is pending. A failed or partial mutation still blocks sending.
 - For a price question, resolve the exact billable equipment and period from conversation plus village_read, then call kind=quote with quote={source:"catalog",customer_name,phone,discount_type,start_date,start_time,end_date,end_time,items:[{name,quantity}]}. Dates are YYYY-MM-DD, times HH:mm, phone may be empty, and items contain every billable set/standalone item once (not included accessories). Or use quote={source:"request"|"trade",id:the exact live ID}. For catalog quotes, use the conversation-supported discount_type, or an empty string when absent for identity-safe DB fallback. The tool applies that resolved discount, rental days, long-term discount and VAT; copy that exact quote object into FINAL_JSON.price_quote for fresh send-time verification.
 - If quote.complete=true, answer the customer's actual price question now using totalVatIncluded, clearly saying 부가세 포함. Use classification="price", sensitive_commitment, authoritative_sheet, requiresRag=false. Do not substitute "확인해볼게요/견적 확인 후 안내드릴게요" for a lookup you can do in this turn, or repeat an earlier empty acknowledgement. If a billable item/period is genuinely unresolved, ask the one specific missing question; never present a partial sum as the total. Requested VAT-inclusive quotations/statements use the host execution protocol below; a computed price is not proof of delivery. Do not separately call village_document_send.
 - A successful inquiry receipt can require schedule review while its independent, complete price answer is still auto-sendable with price_quote. Keep the schedule review follow-up, but do not claim availability or registration in the price reply. Failed/partial mutations still require no-send owner review.
@@ -3384,7 +3385,9 @@ export async function buildAuthoritativePriceVerification(config = {}, decision 
   }
   if (decision.price_quote) {
     try {
-      const result = await executeVillageReadOnlyLookup(config, {kind:'quote', quote:decision.price_quote});
+      const result = decision.price_quote.source==='periods'
+        ? await verifyPeriodPrices(decision.price_quote, quote=>executeVillageReadOnlyLookup(config,{kind:'quote',quote}))
+        : await executeVillageReadOnlyLookup(config, {kind:'quote', quote:decision.price_quote});
       return enforceRequestedReferralDiscount(decision, {required:true, ...result});
     } catch {
       return { required: true, complete: false, reason: 'price_quote_lookup_failed', totalVatIncluded: null };
@@ -8023,6 +8026,17 @@ export function canAutoSendCustomerAnswer(decision = {}, config = {}, context = 
     }
     const expectedTotal = Number(verification.totalVatIncluded);
     const replyAmounts = currencyAmountsInReply(textValue);
+    if (decision.price_quote?.source==='periods') {
+      if (!verifiedPricingConfigured(config,decision) || quoteNeedsSeparateVerification(decision)
+        || replyAttachmentKeys(decision).length || verifiedPricingIssue(verification,decision.price_quote)
+        || verification.calculations[0]?.customer?.trim() !== decision.customer?.name?.trim()
+        || replyAmounts.length!==1 || replyAmounts[0]!==expectedTotal
+        || !/부가세\s*포함/.test(textValue) || /(변경|확정|등록|예약|입금|계좌|결제|환불|발송|첨부|견적서|가능)/.test(textValue))
+        return {allowed:false,reason:'period_price_reply_mismatch'};
+      // Render a total only from fresh evidence, never interpolate unverified line items.
+      return {allowed:true,reason:safetyClass,text:'요청하신 일정 기준 대여료는 부가세 포함 총 '+expectedTotal.toLocaleString('ko-KR')+'원입니다.',
+        replyMode:mode,confidence,safetyClass,grounding};
+    }
     const documentTotals = Array.isArray(decision.document_requests)
       ? [...new Set(verification.documents.map(item => item.verification.totalVatIncluded))] : [];
     // A multi-period answer may state every verified period separately instead

@@ -20,7 +20,56 @@ export function verifiedPricingFreshJob(config = {}, job = {}) {
   return Number.isFinite(cutoff) && Number.isFinite(detected) && detected >= cutoff;
 }
 
+// A text total is a different intent from an order for one PDF per period.
+export async function verifyPeriodPrices(quote, lookup) {
+  const parts = quote.quotes;
+  if (Object.keys(quote).some(k => !['source','quotes'].includes(k))
+    || !Array.isArray(parts) || parts.length < 2 || parts.length > 8
+    || !['catalog','trade','request'].includes(parts[0]?.source)
+    || parts.some(p => p?.source !== parts[0].source)
+    || new Set(parts.map(p => p.id || [p.start_date,p.start_time,p.end_date,p.end_time].join(' '))).size !== parts.length)
+    throw Error('invalid_price_periods');
+  const results = await Promise.all(parts.map(p => lookup(p)));
+  const periods = results.map((verification,i) => ({sourceKey:priceSourceKey(parts[i]),verification}));
+  const proof = {required:true,complete:results.every(r=>r.complete === true),periods,
+    totalVatIncluded:results.reduce((sum,r)=>sum+r.totalVatIncluded,0),
+    calculations:results.flatMap(r=>r.calculations || []),unresolved:results.flatMap(r=>r.unresolved || [])};
+  const issue = periodPriceIssue(proof,quote);
+  return issue ? {required:true,complete:false,reason:issue,totalVatIncluded:null} : proof;
+}
+
+function periodPriceIssue(proof,quote) {
+  const parts=quote.quotes;
+  if (!Array.isArray(parts) || parts.length<2 || parts.length>8 || proof.periods?.length!==parts.length
+    || !proof.complete || !Number.isSafeInteger(proof.totalVatIncluded)) return 'price_incomplete';
+  const identities=new Set(), spans=new Set(), seen=new Map();
+  let total=0;
+  for (const [i,part] of parts.entries()) {
+    const checked=proof.periods[i], v=checked?.verification;
+    if (!part || !v || part.source!==parts[0].source || !['catalog','trade','request'].includes(part.source)
+      || checked.sourceKey!==priceSourceKey(part) || verifiedPricingIssue(v,part)) return 'price_period_mismatch';
+    const c=v.calculations[0], catalog=part.source==='catalog';
+    if (!c.customer?.trim() || c.payment.finalVatIncluded!==v.totalVatIncluded
+      || (catalog ? c.customer!==part.customer_name : part.id!==(c.tradeId || c.reqID))
+      || /취소|거절|폐기/.test(c.status||'')) return 'price_period_mismatch';
+    identities.add(JSON.stringify([c.customer.trim(),String(catalog?part.phone:c.phone).replace(/\D/g,''),c.discountType]));
+    const [from,to]=catalog?[part.start_date+' '+part.start_time,part.end_date+' '+part.end_time]:String(c.period).split(' ~ ');
+    if (![from,to].every(t=>/^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(t)) || to<=from || spans.has(from+'~'+to))
+      return 'price_period_mismatch';
+    spans.add(from+'~'+to);
+    for (const item of [...c.pricedItems,...(c.includedItems||[])]) {
+      const key=item.name.trim().toLowerCase().replace(/\s+/g,'');
+      const prior=seen.get(key)||[];
+      if (!key || prior.some(([a,b])=>a<to&&b>from)) return 'price_overlapping_item';
+      prior.push([from,to]); seen.set(key,prior);
+    }
+    total+=v.totalVatIncluded;
+  }
+  return identities.size===1 && total===proof.totalVatIncluded ? null : 'price_period_mismatch';
+}
+
 export function verifiedPricingIssue(verification = {}, quote = {}) {
+  if (quote?.source === 'periods') return periodPriceIssue(verification,quote);
   if (Array.isArray(quote)) {
     if (documentWorkflowErrors({document_requests:quote}).length || !Array.isArray(verification.documents)
       || verification.documents.length !== quote.length) return 'invalid_document_plan';
@@ -54,6 +103,8 @@ export function pricingDocumentRequested(decision = {}) {
 
 // A single price source cannot authorize or close a request for several quotes.
 export function quoteNeedsSeparateVerification(decision = {}) {
+  if (decision.price_quote?.source === 'periods') return pricingDocumentRequested(decision)
+    || decision.document_clarification != null || (decision.follow_up_items||[]).some(item=>item.type==='contract_document');
   if (decision.document_requests != null) return documentWorkflowErrors(decision).length > 0;
   const tasks = (decision.follow_up_items || []).filter(item => item.type === 'quote_send');
   if (!tasks.length) return false;
