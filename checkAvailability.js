@@ -31,6 +31,7 @@ function onOpen() {
   ui.createMenu("📋 빌리지 스케줄")
     .addItem("🔍 가용 확인 (수동 전체)", "manualProcessAll")
     .addItem("✅ 예약 등록 (수동)", "manualRegister")
+    .addItem("반출일 나누기", "splitPickupFromMenu")
     .addItem("📄 계약서 생성/재생성", "createContractFromMenu")
     .addItem("🐞 가용확인 디버그 (선택행)", "debugCheckAvailForSelected")
     .addItem("⚡ 가용확인 강제 재실행 (선택행 reqID)", "forceRerunCheckAvailForSelected")
@@ -23727,4 +23728,226 @@ function repairTradeContractStatus(tid, status) {
     return { success: true, tradeId: tid, row: row, previousStatus: prev, status: status };
   }
   return { error: '거래 없음: ' + tid };
+}
+
+// 계약마스터 한 건에 회차가 하나이므로, 세트 전체를 별도 거래로 이동한다.
+// 스프레드시트 편집자용 메뉴에서만 시작한다. 메시지나 PDF를 전송하지 않는다.
+function splitPickupFromMenu() {
+  const ui = SpreadsheetApp.getUi();
+  const input = ui.prompt('반출일 나누기', '기존 거래번호를 입력하세요.', ui.ButtonSet.OK_CANCEL);
+  if (input.getSelectedButton() !== ui.Button.OK) return;
+  const id = input.getResponseText().trim();
+  try {
+    const src = splitPickupSource_(id);
+    const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    const options = src.groups.map(g => '<label><input type="checkbox" name="move" value="'+esc(g.id)+'"> '+esc(g.name)+' × '+g.qty+'</label>').join('');
+    const html = `<!doctype html><meta charset="utf-8"><style>
+      body{font:15px/1.6 system-ui;color:#252525;margin:12px}label{display:block;padding:5px 0}
+      button,input{font:inherit}button{padding:9px 16px;border:none;border-radius:8px;background:#191919;color:white}
+      #out{white-space:pre-line;margin:12px 0}button:disabled{opacity:.55}
+      fieldset{border:1px solid #ddd;border-radius:10px;margin:12px 0;max-height:180px;overflow:auto}
+    </style><b>${esc(src.source.name)} · ${id}</b>
+    <form><label>첫 반출　 <input required type="datetime-local" id="first" value="${src.start.replace(' ','T')}"></label>
+    <label>둘째 반출 <input required type="datetime-local" id="second"></label>
+    <label>일괄 반납 <input required type="datetime-local" id="end" value="${src.end.replace(' ','T')}"></label>
+    <fieldset><legend>둘째 날 받을 장비만 선택</legend>${options}</fieldset>
+    세트 구성품은 함께 이동합니다. 나머지는 첫날 반출됩니다.
+    <label><input type="checkbox" required> 고객의 최종 요청, 구성품 재고, 미수납 상태를 확인했습니다.</label>
+    <button>변경 내용 확인</button></form><div role="status" id="out"></div>
+    <script>
+    const by=id=>document.getElementById(id),form=document.querySelector('form'),out=by('out'),btn=form.querySelector('button');
+    form.onsubmit=e=>{
+      e.preventDefault();
+      const move=[...form.querySelectorAll('input[name=move]')],selected=move.filter(x=>x.checked);
+      if(!selected.length || selected.length===move.length){out.textContent='반출일마다 장비가 하나 이상 있어야 합니다.';return}
+      let msg='';for(const [day,later] of [['first',false],['second',true]])msg+=by(day).value.replace('T',' ')+'  '+move.filter(x=>x.checked===later).map(x=>x.parentElement.textContent.trim()).join(', ')+'\\n';
+      if(!confirm(msg+'함께 반납 '+by('end').value.replace('T',' ')+'\\n예약을 두 건으로 나눌까요?'))return;
+      btn.disabled=true;out.textContent='저장 후 계약서와 금액을 확인하고 있습니다. 다시 등록하지 마세요.';
+      google.script.run.withSuccessHandler(r=>{form.hidden=true;out.textContent=r})
+        .withFailureHandler(err=>{out.textContent=err.message+'  원장을 확인한 뒤 다시 열어 주세요.'})
+        .applySplitPickup({id:'${id}',digest:'${src.digest}',times:['first','second','end'].map(k=>by(k).value.replace('T',' ')),move:selected.map(x=>x.value)});
+    };</script>`;
+    ui.showModalDialog(HtmlService.createHtmlOutput(html).setWidth(470).setHeight(570),'반출일 나누기');
+  } catch(e) { ui.alert(e.message); }
+}
+
+function splitPickupGroups_(rows, id) {
+  const groups=[], used=new Set(), byName=new Map();
+  for (const r of rows) {
+    const [sid,trade,set,name,qty]=r;
+    if (trade!==id || !/^\d{6}-\d{3}-\d+$/.test(sid) || !sid.startsWith(id+'-') || used.has(sid)
+      || !name || !Number.isSafeInteger(+qty) || +qty<1 || r[9]!=='대기'
+      || /외부조달|상위대체|단가확인필요/.test(r[10]) || hasPendingSchedulePrice_(r))
+      throw Error('장비 상태·단가·수량을 먼저 확인해 주세요.');
+    used.add(sid);
+    if (!set || name===set) {
+      if (!(+r[11]>0) && !String(r[10]).includes('[단가확정:무상]')) throw Error(name+' 단가 또는 무상 여부를 확인해 주세요.');
+      if(byName.has(name))throw Error('중복된 장비 묶음을 확인해 주세요.');
+      const group={name,qty,id:sid,rows:[r]};
+      groups.push(group);byName.set(name,group);
+    }
+  }
+  for (const r of rows) if (r[2] && r[2]!==r[3]) {
+    if (!byName.has(r[2])) throw Error('세트 본품을 찾을 수 없습니다.');
+    byName.get(r[2]).rows.push(r);
+  }
+  if (groups.length<2) throw Error('나눌 수 있는 장비가 두 종류 이상이어야 합니다.');
+  return groups;
+}
+
+function splitPickupSource_(id) {
+  if(!/^\d{6}-\d{3}$/.test(id))throw Error('거래번호를 확인해 주세요.');
+  const ss=SpreadsheetApp.getActiveSpreadsheet(), source=cloneResolveSourceTrade_(ss,'',id);
+  if(!source.success)throw Error('예약 한 건을 특정하지 못했습니다.');
+  const c=source.contractValues;
+  if(c[9]!=='예약'|| /승인회차|기간확정견적|분리 반출/.test(c[11]) || verifiedReferralDiscountRate_(ss,id,c[2])>0)
+    throw Error('이미 나눈 거래나 할인 특약이 있는 거래는 따로 확인해 주세요.');
+  const start=registeredTradeCorrectionDate_(c[4])+' '+registeredTradeCorrectionTime_(c[5],source.contractDisplay[5]);
+  const end=registeredTradeCorrectionDate_(c[6])+' '+registeredTradeCorrectionTime_(c[7],source.contractDisplay[7]);
+  const rows=source.scheduleRows;
+  if(rows.some(r=>registeredTradeCorrectionDate_(r[5])+' '+registeredTradeCorrectionTime_(r[6])!==start
+    || registeredTradeCorrectionDate_(r[7])+' '+registeredTradeCorrectionTime_(r[8])!==end))
+    throw Error('기존 계약과 장비 일정이 다릅니다.');
+  return {source,start,end,groups:splitPickupGroups_(rows,id),digest:cloneDigest_([cloneSourceFingerprint_(source),rows.map(r=>r[0])])};
+}
+
+function splitPickupPlan_(src,input,newId) {
+  if (!input || src.digest!==input.digest || !Array.isArray(input.times) || input.times.length!==3 || !Array.isArray(input.move))
+    throw Error('예약이 변경되었습니다. 다시 확인해 주세요.');
+  const [first,second,end]=input.times.map(s=>{
+    const point=cloneParseDateTime_(s,'일시');
+    if (point.error || Utilities.formatDate(point.dateTime,'Asia/Seoul','yyyy-MM-dd HH:mm')!==s) throw Error('날짜와 시각을 확인해 주세요.');
+    return point;
+  });
+  if(first.dateTime.getTime()<=Date.now() || first.date!==src.start.slice(0,10)
+    || first.date>=second.date || second.dateTime>=end.dateTime || end.text>src.end)
+    throw Error('첫 반출일은 유지하고 둘째 반출은 다음 날 이후, 일괄 반납은 기존 반납 시각 이내로 지정해 주세요.');
+  const move=new Set(input.move), groups=src.groups;
+  if(!move.size || move.size!==input.move.length || move.size>=groups.length || groups.filter(g=>move.has(g.id)).length!==move.size)
+    throw Error('둘째 날 받을 세트나 단품만 선택해 주세요.');
+  const removed=groups.filter(g=>move.has(g.id)).flatMap(g=>g.rows.map(r=>r[0]));
+  const selected=new Set(removed);let n=0;
+  const rows=src.source.scheduleRows.map(r=>{
+    const later=selected.has(r[0]), start=later?second:first;
+    const line=r.slice();
+    if(later){line[0]=newId+'-'+String(++n).padStart(2,'0');line[1]=newId;}
+    line.splice(5,4,start.date,start.time,end.date,end.time);
+    return line;
+  });
+  return {rows,removed,first,second,end};
+}
+
+function applySplitPickup(input) {
+  const id=String(input.id||'').trim();
+  if(!/^\d{6}-\d{3}$/.test(id)) throw Error('거래번호를 확인해 주세요.');
+  const lock=LockService.getScriptLock();
+  if(!lock.tryLock(8000))throw Error('다른 예약을 처리하고 있습니다.');
+  const ss=SpreadsheetApp.getActiveSpreadsheet(), props=villageScriptProperties_();
+  const key='splitPickup_v1_'+id;
+  let saved, plan, other;
+  try {
+    if(props.getProperty(key))throw Error('이 거래는 이미 분리했거나 확인 중입니다. 기존 거래의 비고를 확인하세요.');
+    const blocked=dashboardTradeMutationLeaseError_(props,id,'splitPickup','');
+    if(blocked || props.getProperty('contractDirectRegen_v1_'+id))throw Error('변경 중인 거래입니다.');
+    const src=splitPickupSource_(id), source=src.source, original=source.scheduleRows;
+    const master=ss.getSheetByName('계약마스터'), schedule=ss.getSheetByName('스케줄상세');
+    const ledger=openTradeLedgerContext_().sheet;
+    const cash=getPaymentLedgerSnapshot_([id],{ledger,contracts:master});
+    const account=cash.accounts[0];
+    if(cash.duplicateTradeIds.length || !account || account.customer_name!==source.name
+      || account.payment_method || !['','미입금','미결제'].includes(account.deposit_status))throw Error('거래내역과 기존 수납을 먼저 확인해 주세요.');
+    ensureRegisteredTradeLedgerRow_(id,{dryRun:true,mustExist:true});
+    const checkout=supaGetCheckoutBaselineState_(id), state=supaGetScheduleItemCheckoutStateMap_([id]);
+    if(!checkout.ok || !checkout.tradeFound || checkout.started || !state.ok ||
+       original.some(r=>state.byScheduleId[r[0]]!=='pending'))throw Error('이미 출고 준비 중이거나 반출 상태를 확인할 수 없습니다.');
+    other=cloneNextTradeId_(master,ledger);
+    if(!/^\d{6}-\d{3}$/.test(other) || other.endsWith('-000'))throw Error('새 거래번호 발급 실패');
+    plan=splitPickupPlan_(src,input,other);
+    const start=cloneParseDateTime_(src.start,'반출');
+    if(start.error || start.dateTime.getTime()<=Date.now())throw Error('기존 반출 시각이 지났습니다.');
+    const scheduleData=getScheduleData(schedule);
+    if(scheduleData.some(s=>s.contractID===other))throw Error('이미 사용 중인 거래번호입니다.');
+    // The second rental is a subset of the interval already booked. Only the
+    // earlier pickup adds demand. No silent substitutions or external supply.
+    if(plan.first.text<src.start) {
+      const wanted=clonePhysicalAvailabilityItems_(plan.rows.filter(r=>r[1]===id));
+      const stock=checkAvailabilityForAddCached_(wanted,plan.first.dateTime,start.dateTime,
+        buildDashboardEquipmentMeta_(ss.getSheetByName('장비마스터')),scheduleData.filter(s=>s.contractID!==id));
+      const issues=(stock.conflicts||[]).concat((stock.warnings||[]).filter(w=>w.kind==='upgrade_allocated'));
+      if(!stock.ok || issues.length) throw Error('앞당긴 시간에 재고 확인 필요 · '+issues.map(v=>v.message).join(', '));
+      if((stock.warnings||[]).some(w=>src.groups.some(g=>g.name===w.equipment && +g.rows[0][11]>0)))
+        throw Error('미등록 본품의 재고를 확인해 주세요.');
+    }
+    const all=schedule.getRange(2,1,schedule.getLastRow()-1,2).getValues();
+    if(all.some(r=>r[1]===other || String(r[0]).startsWith(other+'-')))throw Error('중복된 스케줄 번호입니다.');
+    const indexes=[];all.forEach((r,i)=>{if(r[1]===id)indexes.push(i+2);});
+    if(indexes.length!==original.length || indexes.some((n,i)=>n!==indexes[0]+i || all[n-2][0]!==original[i][0]))
+      throw Error('취소되거나 떨어져 있는 장비 행이 있습니다. 원장을 확인하세요.');
+    const range=schedule.getRange(indexes[0],1,original.length,13), old=master.getRange(source.contractRow,1,1,12);
+    if(cloneDigest_(range.getValues())!==cloneDigest_(original) || cloneDigest_(old.getValues()[0])!==cloneDigest_(source.contractValues)
+       || range.getFormulas().some(row=>row.some(Boolean)) || old.getFormulas()[0].some(Boolean))throw Error('원본 변경 또는 수식이 감지됐습니다.');
+    if(scheduleData.some(s=>s.contractID!==id && s.contractName===source.name && s.status!=='취소' &&
+      s.startDT<plan.end.dateTime && s.endDT>plan.first.dateTime))throw Error('같은 이름으로 겹치는 예약이 있습니다. 중복 여부를 확인하세요.');
+    const next=master.getLastRow()+1;
+    if(next>master.getMaxRows())master.insertRowsAfter(next-1,1);
+    const added=master.getRange(next,1,1,12);
+    if(!added.isBlank())throw Error('새 거래 행을 다시 확인하세요.');
+    const contract=(tid,point,link)=>[tid,...source.contractValues.slice(1,4),point.date,point.time,plan.end.date,
+      plan.end.time,cloneRentalRounds_(point,plan.end),'예약',source.contractValues[10],
+      (tid===id && source.contractValues[11]?source.contractValues[11]+'\n':'')+'분리 반출 · '+link+' 연계'];
+    const first=contract(id,plan.first,other),second=contract(other,plan.second,id);
+    if([first,second,...plan.rows].some(r=>r.some(v=>typeof v==='string'&&v.startsWith('='))))throw Error('수식 형태의 값이 있습니다.');
+    saved={other,stage:'기록 중',at:Date.now(),moved:plan.removed,digest:src.digest};
+    props.setProperty(key,JSON.stringify(saved));
+    try {
+      added.setValues([second]);
+      old.offset(0,4,1,8).setValues([first.slice(4)]);
+      range.offset(0,0,original.length,9).setValues(plan.rows.map(r=>r.slice(0,9)));
+      SpreadsheetApp.flush();
+      const rows=range.getValues();
+      if(!cloneSignaturesEqual_(rows,original) || rows.some((r,i)=>r[0]!==plan.rows[i][0]||r[1]!==plan.rows[i][1]
+         ||registeredTradeCorrectionDate_(r[5])!==plan.rows[i][5]||registeredTradeCorrectionTime_(r[6])!==plan.rows[i][6]
+         ||registeredTradeCorrectionDate_(r[7])!==plan.end.date||registeredTradeCorrectionTime_(r[8])!==plan.end.time)
+        || [old,added].some((cell,i)=>{
+           const row=cell.getValues()[0], expected=i?second:first;
+           return row[0]!==expected[0] || row[1]!==source.name || clonePhoneKey_(row[2])!==source.phone
+             || registeredTradeCorrectionDate_(row[4])!==expected[4] || registeredTradeCorrectionTime_(row[5])!==expected[5]
+             || registeredTradeCorrectionDate_(row[6])!==expected[6] || registeredTradeCorrectionTime_(row[7])!==expected[7]
+             || +row[8]!==expected[8] || row[9]!=='예약' || row[10]!==expected[10];
+        }))throw Error('변경 결과가 요청과 다릅니다.');
+    } catch(err) {
+      if(old.getCell(1,1).getValue()!==id || !['',other].includes(added.getCell(1,1).getValue()) ||
+         range.getValues().some((r,i)=>![original[i][0],plan.rows[i][0]].includes(r[0])))throw Error('동시 변경 감지. 거래번호 '+id+' / '+other+' 대조 필요');
+      range.offset(0,0,original.length,9).setValues(original.map(r=>r.slice(0,9)));
+      old.offset(0,4,1,8).setValues([source.contractValues.slice(4)]);
+      added.clearContent(); SpreadsheetApp.flush();
+      if(cloneDigest_(range.getValues())===cloneDigest_(original) && cloneDigest_(old.getValues()[0])===cloneDigest_(source.contractValues) && added.isBlank()) props.deleteProperty(key);
+      throw err;
+    }
+    saved.stage='예약 저장';props.setProperty(key,JSON.stringify(saved));
+    scheduleDashboardStructureProjectionUnderLock_(id,{syncStructure:true,removeScheduleIds:plan.removed});
+    scheduleDashboardStructureProjectionUnderLock_(other,{syncStructure:true,addedScheduleIds:plan.rows.filter(r=>r[1]===other).map(r=>r[0])});
+  } catch (err) {
+    if(saved && props.getProperty(key))throw Error('중복 등록 금지 · '+id+' / '+other+' 원장 확인 필요 · '+err.message);
+    throw err;
+  } finally {lock.releaseLock();}
+  try {
+    ensureDashboardStructureProjectionTrigger_();
+    const amounts=[other,id].map(tid=>{
+      const result=repairMissingTradeLedgerRow({tradeId:tid,dryRun:false,regenerateContract:true});
+      const c=result.contract;
+      if (!result.success || !c || c.pricingPending || c.tradeId!==tid || !Number.isSafeInteger(+c.finalAmount) || +c.finalAmount<=0
+        || Number(String(c.summary.finalAmount).replace(/[,₩원\s]/g,''))!==+c.finalAmount)throw Error('최종 금액 확인 필요');
+      return +c.finalAmount;
+    });
+    const accounts=getPaymentLedgerSnapshot_([id,other]);
+    if(accounts.duplicateTradeIds.length || accounts.accounts.length!==2 || accounts.accounts.some(a=>
+       amounts[a.trade_id===id?1:0]!==a.billed_amount))throw Error('정산 원장 금액 대조 필요');
+    const sum=amounts[0]+amounts[1];
+    saved.stage='계약서·거래내역 확인';saved.total=sum;props.setProperty(key,JSON.stringify(saved));
+    return id+' · '+amounts[1].toLocaleString('ko-KR')+'원\n'+other+' · '+amounts[0].toLocaleString('ko-KR')+
+      '원\n부가세 포함 총 '+sum.toLocaleString('ko-KR')+'원\n두 출고 목록과 카톡 답변 여부를 확인하세요. 이 메뉴는 메시지를 보내지 않습니다.';
+  } catch(err) {
+    throw Error('예약은 분리됐습니다. 재등록 금지 · '+id+' / '+other+' 계약서와 금액 확인 필요 · '+err.message);
+  }
 }

@@ -201,3 +201,42 @@ test('concurrent overlapping statement batches have only one transport effect',(
   assert.equal((await deliverStatementsOnce({config,receipts:[...receipts].reverse(),replyText,send})).documentDeliveryReplayed,true);
   assert.equal(sends,1);
 }));
+
+test('분리 반출 금액만 한 번 안내하고 미반영 예약 업무를 유지',()=>runtime(async({config,job})=>{
+  const {verifyPeriodPrices}=await import('./verified-pricing.mjs');
+  const period={source:'periods',quotes:[{source:'trade',id:id1},{source:'trade',id:id2}]};
+  const parts=id=>{
+    const v=verification(id),c=v.calculations[0];
+    c.payment.finalVatIncluded=v.totalVatIncluded;
+    if(id===id2){c.period='2026-11-14 11:00 ~ 2026-11-15 11:00';c.pricedItems[0].name='삼각대';}
+    return v;
+  };
+  const checked=await verifyPeriodPrices(period,q=>parts(q.id));
+  assert.equal(verifiedPricingIssue(checked,period),null);
+  const current={...decision,document_requests:null,price_quote:period,follow_up_items:[{...task(id1),type:'reservation_review',route:'schedule'}]};
+  const check=(d,v=checked)=>canAutoSendCustomerAnswer(d,config,{priceVerification:v}).allowed;
+  assert.equal(check(current),true);
+  for(const text of ['부가세 포함 총 23,100원입니다. 예약 변경 완료','부가세 포함 총 7,700원입니다.','부가세 포함 총 23,100원 + 30원입니다.'])
+    assert.equal(check({...current,reply_decision:{...reply,text}}),false);
+  assert.equal(check({...current,customer:{name:'다른 고객'}}),false);
+  assert.equal(check({...current,follow_up_items:[task(id1)]}),false);
+  assert.equal(check({...current,owner_review_required:true}),false);
+  assert.equal(check(current,{...checked,totalVatIncluded:23000}),false);
+  await assert.rejects(verifyPeriodPrices({...period,quotes:[period.quotes[0],period.quotes[0]]},()=>{throw Error('unreachable')}),/invalid_price_periods/);
+  for(const mutate of [c=>c.customer='다른 고객',c=>c.pricedItems[0].name='렌즈',c=>c.payment=null,
+    c=>c.discountType='',c=>c.unresolvedItems=[{name:'미확인'}],c=>c.period=parts(id1).calculations[0].period]){
+    const invalid=await verifyPeriodPrices(period,q=>{const v=parts(q.id);if(q.id===id2)mutate(v.calculations[0]);return v;});
+    assert.equal(invalid.complete,false);
+  }
+  let sends=0,doc=0;
+  const args={config,decision:current,job:{...job,previewText:job.previewText.replace('견적서 보내주세요','금액만 부탁드립니다')},dependencies:{
+    buildAuthoritativePriceVerification:async()=>checked,assertFreshBeforeSend:async()=>{},
+    sendAutomaticPricingDocuments:async()=>{doc++;throw Error('PDF forbidden')},
+    sendKakaoMessage:async text=>{sends++;assert.equal(text,'요청하신 일정 기준 대여료는 부가세 포함 총 23,100원입니다.');
+      return {sent:true,readback_confirmed:true,observed_reply_hash:autoReplyTextHash(text)};}}};
+  const result=await maybeAutoSendReply(args);
+  assert.equal(result.sent,true,JSON.stringify(result));
+  assert.equal(completeVerifiedPricingWork({decision:current},result).decision.follow_up_items[0].type,'reservation_review');
+  assert.equal((await maybeAutoSendReply(args)).sent,false);
+  assert.equal(sends,1);assert.equal(doc,0);
+}));
